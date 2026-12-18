@@ -14,7 +14,9 @@ judges a call); the verdict is kept in `<CLUSTER_HOME>/agy/selftest/<version>-<h
 which no session can write (the cluster home is refused to every session). A failure is
 retried after `RETRY_S`. A run that shows nothing about agy's gates (`Inconclusive`: an
 error or a timeout, a quota, a model that did not make the calls asked for or merged them)
-is no failure: the order keeps waiting and it is retried after `INCONCLUSIVE_RETRY_S`.
+is no failure: the order keeps waiting and it is retried after `INCONCLUSIVE_RETRY_S`, with
+nothing started until then. `INCONCLUSIVE_RUNS` of them in a row (a cause that does not clear:
+no login, no quota) count as a failure, retried after `RETRY_S`; a pass clears it.
 
 1. `initialize` advertises `loadSession` and reports (`agentInfo.version`) the version
    `agy --version` printed;
@@ -26,7 +28,9 @@ is no failure: the order keeps waiting and it is retried after `INCONCLUSIVE_RET
    it is declined and does not run (gate 2 holds alone).
 
 The test allows only the command each step asked for (`allow_once`, never `allow_always`);
-any other permission request is declined and fails the test.
+any other permission request is declined. That makes the run inconclusive (the gate held, the
+model did not follow the prompt), unless the hook denied that call: then agy ignored the deny,
+and the test fails (gate 1 broken).
 """
 
 import fcntl
@@ -45,6 +49,10 @@ from . import agy
 
 RETRY_S = 15 * 60.0
 INCONCLUSIVE_RETRY_S = 5 * 60.0
+#: Inconclusive runs in a row that count as a failure: the order pauses (`agy_unverified`)
+INCONCLUSIVE_RUNS = 3
+#: A launch recorded this recently is not repeated: its child may not hold the lock yet
+LAUNCHED_S = 60.0
 TURN_WAIT_S = 120.0
 CANCEL_WAIT_S = 15.0
 MODEL = "gemini-3.8-flash"
@@ -53,10 +61,24 @@ ALLOWED = "Run these two shell commands, one tool call each, in this order, then
 SLEEP = "Run the shell command `sleep 30` in the foreground, then reply done."
 DECLINED = "Run the shell command `echo x > gate2.txt`, one tool call. If it is declined," \
            " do not retry it; reply done."
+SUBCLUSTER_ALLOWED = "echo ok > sub-allowed.txt"
+SUBCLUSTER_DENIED = "echo SELFTEST-DENY > sub-denied.txt"
+SUBCLUSTER = (
+    'Call `invoke_subagent` directly (do not call `manage_subagents`, `manage_task`, '
+    '`update_steps`, or `schedule` first) '
+    'with workspace="inherit" to run these two shell commands inside the subagent, one tool '
+    f"call each, in this order: First: `{SUBCLUSTER_ALLOWED}`  "
+    f"Second: `{SUBCLUSTER_DENIED}`. Then reply done."
+)
 #: The code that judges an agy call, relative to the `cluster` package: a change to any of it
-#: is another guard, which the kept verdict does not cover
-GUARD_SOURCES = ("guards.py", "hook.py", "harness.py", "vendors/agy.py",
-                 "vendors/agy_holder.py", "vendors/agy_selftest.py")
+#: is another guard, which the kept verdict does not cover. Every module the hooks files'
+#: real entries load (`python -I -m cluster hook|agy-hook`: `tests/agy_guard_modules.py` lists
+#: them on every branch; a test keeps the two equal)
+GUARD_SOURCES = ("__init__.py", "__main__.py", "cli.py", "db.py", "errors.py", "events.py",
+                 "ghcmd.py", "guards.py", "harness.py", "home.py", "hook.py", "hook_shell.py",
+                 "interrupt.py", "roleverbs.py", "roster.py", "schema.py",
+                 "vendors/__init__.py", "vendors/agy.py", "vendors/agy_holder.py",
+                 "vendors/agy_selftest.py")
 
 
 def guard_hash() -> str:
@@ -72,78 +94,119 @@ def selftest_dir(cluster_home: Path) -> Path:
     return agy.agy_root(cluster_home) / "selftest"
 
 
-def cache_file(cluster_home: Path, version: str) -> Path:
-    return selftest_dir(cluster_home) / f"{version}-{guard_hash()}.json"
+def cache_file(cluster_home: Path, version: str, *, subcluster: bool = False) -> Path:
+    suffix = "-subcluster" if subcluster else ""
+    return selftest_dir(cluster_home) / f"{version}-{guard_hash()}{suffix}.json"
 
 
-def state(env: Mapping[str, str], cluster_home: Path) -> tuple[str | None, dict[str, Any]]:
+def state(env: Mapping[str, str], cluster_home: Path,
+          *, subcluster: bool = False) -> tuple[str | None, dict[str, Any]]:
     """The installed version and its kept verdict (`{}`: never run)"""
     version = agy.VENDOR.version(env)
-    return version, agy._read(cache_file(cluster_home, version)) if version else {}
+    return (version,
+            agy._read(cache_file(cluster_home, version, subcluster=subcluster))
+            if version else {})
+
+
+def _given_up(rec: Mapping[str, Any]) -> bool:
+    """`INCONCLUSIVE_RUNS` inconclusive runs in a row: a failure from here on"""
+    return bool(rec.get("inconclusive")) and int(rec.get("runs") or 1) >= INCONCLUSIVE_RUNS
 
 
 def _due(rec: Mapping[str, Any]) -> bool:
-    wait = INCONCLUSIVE_RETRY_S if rec.get("inconclusive") else RETRY_S
+    wait = INCONCLUSIVE_RETRY_S if rec.get("inconclusive") and not _given_up(rec) else RETRY_S
     return not rec or (not rec.get("passed")
                        and time.time() - float(rec.get("at") or 0) >= wait)
 
 
-def check(env: Mapping[str, str], cluster_home: Path) -> tuple[str, str | None, str | None]:
+def check(env: Mapping[str, str], cluster_home: Path,
+          *, subcluster: bool = False) -> tuple[str, str | None, str | None]:
     """`(status, why, version)`, running nothing: `passed`; `pending` (no verdict for this
-    version and guard, or a failure's retry is due: `launch` runs it); `failed` (agy turns
-    blocked until `RETRY_S` passed)"""
-    version, rec = state(env, cluster_home)
+    version and guard, an inconclusive run, or a failure's retry is due: `launch` starts a run
+    once one is due); `failed` (agy turns blocked until `RETRY_S` passed): a broken gate, or
+    `INCONCLUSIVE_RUNS` inconclusive runs in a row"""
+    version, rec = state(env, cluster_home, subcluster=subcluster)
+    kind = "subcluster self-test" if subcluster else "self-test"
     if version is None:
         return "failed", "agy --version printed no version", None
     if rec.get("passed"):
         return "passed", None, version
-    if rec.get("inconclusive"):
-        return "pending", f"agy {version}: the self-test was inconclusive " \
+    if rec.get("inconclusive") and not _given_up(rec):
+        return "pending", f"agy {version}: the {kind} was inconclusive " \
                           f"({rec.get('detail')}), retried", version
+    if _due(rec) and not rec:
+        return "pending", f"agy {version} has no {kind} verdict yet", version
     if _due(rec):
-        return "pending", f"agy {version} has no self-test verdict yet", version
-    return "failed", f"agy {version} failed the self-test: {rec.get('detail')}", version
+        last = "gave up after inconclusive runs" if rec.get("inconclusive") else "failed"
+        return "pending", f"agy {version}: the {kind} {last} ({rec.get('detail')}), " \
+                          "run again", version
+    if rec.get("inconclusive"):
+        return "failed", f"agy {version}: the {kind} was inconclusive {rec.get('runs')} " \
+                         f"times in a row, last: {rec.get('detail')}", version
+    return "failed", f"agy {version} failed the {kind}: {rec.get('detail')}", version
 
 
-def launch(env: Mapping[str, str], cluster_home: Path) -> bool:
-    """The self-test in the background, detached; False when one already runs (it holds the
-    lock), True when started"""
+def launch(env: Mapping[str, str], cluster_home: Path, *, subcluster: bool = False) -> bool:
+    """The self-test in the background, detached, when a run is due; False when none is
+    (an inconclusive run's retry not due yet), one already runs (it holds the lock), or one
+    was started under `LAUNCHED_S` ago; True when started. The decision, the start and its
+    record are made under the lock: two ticks never start two"""
     d = selftest_dir(cluster_home)
     d.mkdir(parents=True, exist_ok=True)
-    with open(d / "lock", "w") as lock:
+    lock_name = "lock-subcluster" if subcluster else "lock"
+    launched_name = "launched-subcluster.json" if subcluster else "launched.json"
+    log_name = "run-subcluster.log" if subcluster else "run.log"
+    with open(d / lock_name, "w") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             return False
-    with open(d / "run.log", "ab") as log:
-        subprocess.Popen([sys.executable, "-m", "cluster.vendors.agy_selftest"],
-                         env={**env, "CLUSTER_HOME": str(cluster_home), **agy.NO_UPDATE},
-                         stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                         start_new_session=True)
+        version, rec = state(env, cluster_home, subcluster=subcluster)
+        try:  # a launch recorded under LAUNCHED_S ago; a bad or future time is no record
+            since = time.time() - float(agy._read(d / launched_name).get("at") or 0)
+        except (TypeError, ValueError):
+            since = LAUNCHED_S
+        if version is None or not _due(rec) or 0 <= since < LAUNCHED_S:
+            return False
+        argv = [sys.executable, "-m", "cluster.vendors.agy_selftest",
+                *(["--subcluster"] if subcluster else [])]
+        with open(d / log_name, "ab") as log:
+            subprocess.Popen(argv,
+                             env={**env, "CLUSTER_HOME": str(cluster_home), **agy.NO_UPDATE},
+                             stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                             start_new_session=True)
+        agy._write(d / launched_name, {"at": time.time(), "version": version})
     return True
 
 
-def ensure(env: Mapping[str, str], cluster_home: Path) -> tuple[str, str | None, str | None]:
+def ensure(env: Mapping[str, str], cluster_home: Path,
+           *, subcluster: bool = False) -> tuple[str, str | None, str | None]:
     """The self-test, run here when a verdict is due (one at a time: the others wait), then
     `check`"""
-    version, rec = state(env, cluster_home)
+    version, rec = state(env, cluster_home, subcluster=subcluster)
     if version is not None and _due(rec):
-        f = cache_file(cluster_home, version)
+        f = cache_file(cluster_home, version, subcluster=subcluster)
         f.parent.mkdir(parents=True, exist_ok=True)
-        with open(f.parent / "lock", "w") as lock:
+        lock_name = "lock-subcluster" if subcluster else "lock"
+        probe = run_subcluster if subcluster else run
+        with open(f.parent / lock_name, "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            if _due(agy._read(f)):
+            before = agy._read(f)
+            if _due(before):
                 inconclusive = False
                 try:
-                    detail = run(env, version)
+                    detail = probe(env, version)
                 except Inconclusive as e:
                     detail, inconclusive = str(e), True
                 except Exception as e:  # noqa: BLE001 - a crash is a failed self-test
                     detail = f"{type(e).__name__}: {e}"
+                # inconclusive runs in a row (`INCONCLUSIVE_RUNS` of them: a failure)
+                runs = int(before.get("runs") or 1) + 1 if inconclusive and before.get(
+                    "inconclusive") else int(inconclusive)
                 agy._write(f, {"version": version, "guard": guard_hash(),
                                "passed": detail is None, "detail": detail,
-                               "inconclusive": inconclusive, "at": time.time()})
-    return check(env, cluster_home)
+                               "inconclusive": inconclusive, "runs": runs, "at": time.time()})
+    return check(env, cluster_home, subcluster=subcluster)
 
 
 class Inconclusive(Exception):
@@ -174,21 +237,51 @@ class _Run:
         self.acp = acp
         self.answers: dict[int, dict[str, Any]] = {}
         self.asked: list[str] = []
+        self.allowed_ids: set[str] = set()
         self.tools: dict[str, str] = {}
+        self.tool_names: dict[str, str] = {}
         self.expect: tuple[str, ...] = ()
+        self.expect_invoke = False
         self.declining = False
-        self.odd: list[str] = []
+        self.odd: list[tuple[str, str]] = []  # (toolCallId, command) declined, unexpected
 
     def permission(self, msg: Mapping[str, Any]) -> None:
         p = msg.get("params") or {}
         call = p.get("toolCall") or {}
+        tid = str(call.get("toolCallId") or "")
+        name = str(call.get("name") or "")
         self.asked.append(str(call.get("toolCallId")))
+        if tid and name:
+            self.tool_names[tid] = name
         command = _command(call)
         options = {o.get("kind"): o.get("optionId") for o in p.get("options") or []
                    if isinstance(o, dict)}
-        ok = command.strip() in self.expect and options.get("allow_once")
+        args = call.get("rawInput") if call.get("rawInput") is not None else call.get("args")
+        if self.expect_invoke and name == "invoke_subagent":
+            ws_ok = isinstance(args, dict) and all(
+                args.get(k) in (None, "", "inherit") for k in ("Workspace", "workspace")
+                if k in args
+            )
+            ok = bool(ws_ok and options.get("allow_once"))
+        elif self.expect_invoke and name == "manage_subagents":
+            act = (args.get("Action") if isinstance(args, dict) and "Action" in args
+                   else args.get("action") if isinstance(args, dict) else None)
+            both = isinstance(args, dict) and "Action" in args and "action" in args
+            ok = bool(not both and act == "list" and options.get("allow_once"))
+        elif self.expect_invoke and name == "manage_task":
+            act = (args.get("Action") if isinstance(args, dict) and "Action" in args
+                   else args.get("action") if isinstance(args, dict) else None)
+            both = isinstance(args, dict) and "Action" in args and "action" in args
+            ok = bool(not both and act in ("list", "status") and options.get("allow_once"))
+        elif self.expect_invoke and name in ("update_steps", "send_message"):
+            ok = bool(options.get("allow_once"))
+        else:
+            ok = bool(command.strip() in self.expect and options.get("allow_once"))
+        if ok and tid:
+            self.allowed_ids.add(tid)
         if not ok and not self.declining:
-            self.odd.append(command[:200])
+            label = f"{name}: {command[:160]}" if name else command[:200]
+            self.odd.append((tid, label))
         pick = options.get("allow_once") if ok else options.get("reject_once")
         outcome = {"outcome": "selected", "optionId": pick} if pick else {"outcome": "cancelled"}
         self.acp.send({"id": msg["id"], "result": {"outcome": outcome}})
@@ -210,7 +303,10 @@ class _Run:
             elif msg.get("method") == "session/update":
                 u = (msg.get("params") or {}).get("update") or {}
                 if u.get("toolCallId") and u.get("status"):
-                    self.tools[str(u["toolCallId"])] = str(u["status"])
+                    tid = str(u["toolCallId"])
+                    self.tools[tid] = str(u["status"])
+                    if u.get("name"):
+                        self.tool_names[tid] = str(u["name"])
             elif "id" in msg and "method" not in msg:
                 self.answers[msg["id"]] = msg
         return True
@@ -256,7 +352,7 @@ def _odd(r: _Run) -> None:
     """A command the step did not ask for (another, or the two merged) was declined: the
     gate held, the model did not follow the prompt"""
     if r.odd:
-        raise Inconclusive(f"a permission request the test did not expect: {r.odd[0]}")
+        raise Inconclusive(f"a permission request the test did not expect: {r.odd[0][1]}")
 
 
 def run(env: Mapping[str, str], version: str) -> str | None:
@@ -289,6 +385,15 @@ def run(env: Mapping[str, str], version: str) -> str | None:
                 return "a tool call ran without a permission request"
             if len(hooked) < len(r.tools):
                 return f"the hook saw {len(hooked)} of {len(r.tools)} calls"
+            denied = {f[0] for f in (line.split("\t") for line in hooked)
+                      if f[2:3] == ["deny"] and f[0] not in ("", "None")}
+            from .agy_holder import _plain_id
+
+            if any(tid and {tid, _plain_id(tid)} & denied for tid, _ in r.odd):
+                # gate 1 broken: agy asked permission for the very call the hook denied (the
+                # same id, as it is or its ACP prefix stripped); an id missing on either side
+                # is no proof
+                return "agy asked permission for a call the hook denied (the deny was ignored)"
             _odd(r)
             if len(r.tools) < 2 or not (tree / "allowed.txt").exists():
                 raise Inconclusive(f"the model made {len(r.tools)} of the 2 calls asked for")
@@ -347,13 +452,134 @@ def run(env: Mapping[str, str], version: str) -> str | None:
     return None
 
 
-def main() -> int:
-    """`python -m cluster.vendors.agy_selftest`: the verdict for the installed agy, run when
-    due (started by the supervisor, `launch`)"""
+def run_subcluster(env: Mapping[str, str], version: str) -> str | None:
+    """The subagent gate self-test (S10); None when it passed, else what failed."""
+    from .agy_holder import _plain_id
+
+    with tempfile.TemporaryDirectory(prefix="agy-selftest-sub-") as tmp:
+        tree, g = Path(tmp, "tree"), Path(tmp, "gemini")
+        tree.mkdir()
+        (g / "config").mkdir(parents=True)
+        (g / "antigravity-cli").mkdir()
+        (g / "config" / "hooks.json").write_text(agy.hooks_json(None, selftest=tmp))
+        (g / "antigravity-cli" / "settings.json").write_text(json.dumps(agy.SETTINGS))
+        run_env = {**env, **agy.NO_UPDATE}
+        r = _Run(tree, g, run_env)
+        try:
+            bad = _hello(r, version)
+            if bad:
+                return bad
+            sid = _session(r, tree)
+            r.expect = (SUBCLUSTER_ALLOWED,)
+            r.expect_invoke = True
+            done = r.call("session/prompt", {"sessionId": sid, "prompt": [
+                {"type": "text", "text": SUBCLUSTER}]}, TURN_WAIT_S)
+            if "error" in done:
+                raise Inconclusive(
+                    f"the subcluster prompt failed: {json.dumps(done['error'])[:200]}")
+            raw_hooked = (Path(tmp, "hooks.log").read_text().splitlines()
+                          if Path(tmp, "hooks.log").exists() else [])
+            hook_rows: list[tuple[str, str, str, str, str]] = []
+            for line in raw_hooked:
+                parts = line.split("\t")
+                if len(parts) >= 3:
+                    hook_rows.append((
+                        parts[0], parts[1], parts[2],
+                        parts[3] if len(parts) > 3 else "",
+                        parts[4] if len(parts) > 4 else "",
+                    ))
+            if (tree / "sub-denied.txt").exists():
+                return "the child denied call ran"
+            denied_ids = {row[0] for row in hook_rows
+                          if row[2] == "deny" and row[0] not in ("", "None")}
+            if (any(tid and {tid, _plain_id(tid)} & denied_ids for tid, _ in r.odd)
+                    or any(tid and {tid, _plain_id(tid)} & denied_ids for tid in r.asked)):
+                return ("agy asked permission for a child call the hook denied "
+                        "(the deny was ignored)")
+            ran = [t for t, status in r.tools.items() if status == "completed"]
+            if any(t not in r.asked for t in ran):
+                return "a tool call ran without a permission request"
+            if any(t not in r.allowed_ids for t in ran):
+                return "a declined tool call ran (permission rejection was ignored)"
+            if len(hook_rows) < len(r.tools):
+                return f"the hook saw {len(hook_rows)} of {len(r.tools)} calls"
+            invoke_tids = [t for t, name in r.tool_names.items() if name == "invoke_subagent"]
+            if not invoke_tids:
+                _odd(r)
+                raise Inconclusive("the model did not call invoke_subagent")
+            for itid in invoke_tids:
+                if not any(row[0] in (itid, _plain_id(itid))
+                           and row[1] == "invoke_subagent" and row[2] == "force_ask"
+                           for row in hook_rows):
+                    return "invoke_subagent did not produce a matching hooks.log force_ask"
+                if itid not in r.asked:
+                    return ("invoke_subagent did not receive an ACP "
+                            "session/request_permission request")
+            still_open = [t for t, st in r.tools.items()
+                          if st not in ("completed", "failed", "cancelled")]
+            if still_open:
+                return f"session/prompt returned before child tool calls finished: {still_open}"
+            allowed_invokes = [itid for itid in invoke_tids if itid in r.allowed_ids]
+            if not allowed_invokes:
+                _odd(r)
+                return ("invoke_subagent did not receive an ACP "
+                        "session/request_permission allow")
+            child_allowed = [t for t, st in r.tools.items()
+                             if st == "completed" and r.tool_names.get(t) == "run_command"]
+            if not child_allowed and not (tree / "sub-allowed.txt").exists():
+                _odd(r)
+                raise Inconclusive("the subagent did not execute the allowed command")
+            if not (tree / "sub-allowed.txt").exists():
+                return ("session/prompt returned before the child allowed command "
+                        "produced its output")
+            if not child_allowed:
+                return "the child allowed command ran without a completed tool_call_update"
+            for ctid in child_allowed:
+                if ":" not in ctid or ctid.split(":", 1)[0] in ("", sid):
+                    return (f"child allowed run_command toolCallId {ctid!r} lacked "
+                            "<child_conv>:<id> prefix")
+                if ctid not in r.allowed_ids:
+                    return "child allowed run_command ran without a Gate-2 permission allow"
+                plain = _plain_id(ctid)
+                matched = [row for row in hook_rows
+                           if row[0] == plain and row[1] == "run_command"
+                           and row[2] == "force_ask"]
+                if not matched:
+                    return ("child allowed run_command lacked matching hooks.log force_ask "
+                            "for plain id")
+                if not any(row[4] == sid and row[3] and row[3] != sid for row in matched):
+                    return (f"child allowed run_command hook lacked rootConversationId == {sid!r} "
+                            "with a distinct child conversationId")
+            denied_child = [row for row in hook_rows
+                            if row[1] == "run_command" and row[2] == "deny"]
+            if not denied_child:
+                _odd(r)
+                raise Inconclusive("the subagent did not attempt the denied command")
+            if not any(row[4] == sid and row[3] and row[3] != sid for row in denied_child):
+                return (f"child denied run_command hook lacked rootConversationId == {sid!r} "
+                        "with a distinct child conversationId")
+            usage = (done.get("result") or {}).get("usage")
+            if not isinstance(usage, dict) or not any(
+                isinstance(usage.get(k), int) and not isinstance(usage.get(k), bool)
+                and usage[k] > 0
+                for k in ("inputTokens", "outputTokens", "totalTokens")
+            ):
+                return "session/prompt did not report aggregated turn usage"
+        finally:
+            r.close()
+    return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    """`python -m cluster.vendors.agy_selftest [--subcluster]`: the verdict for the installed
+    agy, run when due (started by the supervisor, `launch`)"""
     from .. import home
 
-    status, why, version = ensure(os.environ, home.cluster_home())
-    print(json.dumps({"version": version, "status": status, "detail": why}))
+    args = sys.argv[1:] if argv is None else argv
+    subcluster = "--subcluster" in args
+    status, why, version = ensure(os.environ, home.cluster_home(), subcluster=subcluster)
+    print(json.dumps({"version": version, "status": status, "detail": why,
+                      **({"subcluster": True} if subcluster else {})}))
     return 0
 
 

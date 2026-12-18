@@ -80,7 +80,7 @@ REFUSED: list[tuple[str, str]] = [
     ("export CLUSTER_BRANCH=main; git push origin HEAD:$CLUSTER_BRANCH", "push_unreadable"),
     ("for CLUSTER_BRANCH in main; do git push origin HEAD:$CLUSTER_BRANCH; done",
      "push_unreadable"),
-    ("read CLUSTER_BRANCH <<< main; git push origin HEAD:$CLUSTER_BRANCH", "path_unreadable"),
+    ("read CLUSTER_BRANCH <<< main; git push origin HEAD:$CLUSTER_BRANCH", "push_unreadable"),
     ("declare CLUSTER_BRANCH=main; git push origin HEAD:${CLUSTER_BRANCH}", "push_unreadable"),
     (f"git push origin {OWN} --recurse-submodules=on-demand", "push_all"),
     (f"git push origin :{OWN}", "push_delete"),
@@ -123,8 +123,7 @@ REFUSED: list[tuple[str, str]] = [
     ("git push origin 'refs/heads/*:refs/heads/*'", "push_unreadable"),
     ("git push origin $BRANCH", "push_unreadable"),
     ("git push origin ${BRANCH}", "push_unreadable"),
-    # a positional parameter is unseen (V19): refused before the push rule reads it
-    ("git push origin $1", "path_unreadable"),
+    ("git push origin $1", "push_unreadable"),
     ("git push origin \"$(git branch --show-current)\"", "push_unreadable"),
     ("git -C /tmp push origin main", "push_other_branch"),
     ("git -C/tmp push origin main", "push_other_branch"),
@@ -1040,4 +1039,86 @@ def test_role_verbs_are_the_shared_table():
 
     assert guards.ROLE_VERBS is roleverbs.ROLE_VERBS
     assert guards.RECORDED_VERBS == frozenset(roleverbs.VERB_ROLES)
-    assert roleverbs.ROLE_VERBS["reviewer"] == {"review", "learning"}
+    assert roleverbs.ROLE_VERBS["reviewer"] == {"review", "judge", "learning"}
+
+
+# -- child subagent restrictions (S8, S9, S12)
+
+
+CHILD_REFUSED_COMMANDS = [
+    "cluster delivered --pr 1",
+    "cluster ask 'question?'",
+    "cluster send lead 'done'",
+    "cluster complete --summary 'ok'",
+    "cluster review 1 --pass",
+    "cluster judge j-00000001 --scores-json '{}'",
+    "cluster task new --title t --brief b",
+    "cluster edge add t-1 t-2",
+    "cluster claim q-1",
+    "cluster answer q-1 'yes'",
+    "cluster escalate q-1",
+    "cluster withdraw q-1",
+]
+
+
+def child_ctx(role: str = "worker", cwd: str | None = None) -> Context:
+    env = {"CLUSTER_ROLE": role, "CLUSTER_SESSION": "s-00000001", "CLUSTER_HOME": CH,
+           "CLUSTER_BRANCH": BRANCHES[role], "HOME": HOME}
+    return guards.context(env, cwd or (CLONE if role in ("lead", "reviewer") else WT),
+                          is_child=True)
+
+
+@pytest.mark.parametrize("role", ["worker", "integrator", "lead", "reviewer"])
+@pytest.mark.parametrize("command", CHILD_REFUSED_COMMANDS)
+def test_child_refuses_mutating_cluster_verbs(role, command):
+    decision = guards.check_command(command, child_ctx(role))
+    assert decision.refusal is not None
+    assert decision.refusal.rule == "subagent_verb_refused", (role, command, decision)
+    assert decision.verb is None
+
+
+def test_child_allows_cluster_status_and_parent_verbs_stay_unchanged():
+    for role in ("worker", "integrator", "lead", "reviewer"):
+        d = guards.check_command("cluster status", child_ctx(role))
+        assert d.refusal is None and d.verb is None
+        assert guards.check_command("cluster --version", child_ctx(role)).refusal is None
+    # Parent sessions keep existing role-based verb permissions unchanged
+    assert guards.check_command("cluster delivered --pr 1", ctx("worker")).verb == "delivered"
+    assert guards.check_command("cluster ask 'q'", ctx("worker")).verb == "ask"
+    assert guards.check_command("cluster send lead 'hi'", ctx("worker")).verb == "send"
+    assert guards.check_command("cluster task new --title t --brief b",
+                                ctx("lead")).verb == "task"
+    assert guards.check_command("cluster complete --summary x", ctx("lead")).verb == "complete"
+    assert guards.check_command("cluster review 1 --pass", ctx("reviewer")).verb == "review"
+    assert guards.check_command("cluster complete --summary x",
+                                ctx("worker")).refusal == guards.Refusal(
+                                    "cluster_role", "worker may not call complete")
+
+
+@pytest.mark.parametrize("tool", ["Agent", "invoke_subagent", "define_subagent"])
+@pytest.mark.parametrize("role", ["worker", "integrator", "lead", "reviewer"])
+def test_child_refuses_nested_subagent_spawn_tools(tool, role):
+    decision = guards.decide(tool, {"prompt": "spawn grandchild"}, child_ctx(role))
+    assert decision.refusal is not None
+    assert decision.refusal.rule == "subagent_depth_exceeded"
+
+
+def test_parent_agent_tool_is_not_blocked_by_depth_rule():
+    assert guards.decide("Agent", {"prompt": "explore src"}, ctx("worker")).refusal is None
+
+
+def test_child_confinement_invariants():
+    c = child_ctx("worker")
+    assert guards.decide("Write", {"file_path": f"{WT}/src/sub.py", "content": "x"},
+                         c).refusal is None
+    assert guards.decide("Write", {"file_path": "/etc/outside.txt", "content": "x"},
+                         c).refusal == guards.Refusal("write_outside", "Write")
+    assert guards.decide("Write", {"file_path": f"{CH}/clusters/{CID}/wt/t-0000000c/a.py",
+                                   "content": "x"},
+                         c).refusal == guards.Refusal("cluster_home", "Write")
+    assert guards.decide("Write", {"file_path": f"{WT}/.claude/settings.json", "content": "{}"},
+                         c).refusal == guards.Refusal("claude_settings", "Write")
+    assert rule_in("git worktree add /tmp/sub", c) == "git_worktree"
+    assert rule_in("git clone https://github.com/o/r /tmp/r", c) == "git_clone"
+    assert rule_in("claude -p hi", c) == "claude_child"
+    assert rule_in("agy acp", c) == "agy_child"

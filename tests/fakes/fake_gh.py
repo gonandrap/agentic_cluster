@@ -46,8 +46,20 @@ class GhError(Exception):
         self.code, self.stdout = code, stdout
 
 
+_GIT_CONFIG_DROP = ("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS")
+_GIT_CONFIG_DROP_PREFIXES = ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
+
+
+def _clean_git_env() -> dict[str, str]:
+    """Caller env less injected `GIT_CONFIG_*` overrides (`queuestate.test_env()` blocks outer
+    pushes via `remote.origin.pushurl`; local bare remotes in tests must still be pushable)"""
+    return {k: v for k, v in os.environ.items()
+            if k not in _GIT_CONFIG_DROP and not k.startswith(_GIT_CONFIG_DROP_PREFIXES)}
+
+
 def git(*args: str, cwd: str | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", *GIT_ID, *args], cwd=cwd, capture_output=True, text=True)
+    return subprocess.run(["git", *GIT_ID, *args], cwd=cwd, env=_clean_git_env(),
+                          capture_output=True, text=True)
 
 
 def init_remote(path: Path, files: dict[str, str] | None = None) -> Path:
@@ -126,8 +138,11 @@ def _required_unmet(data: dict, repo: str, checks: dict[str, str]) -> list[str]:
 
 
 def view(data: dict, repo: str, pr: dict) -> dict:
-    """The PR as `pr view --json` sees it now"""
+    """The PR as `pr view --json` sees it now; a PR from a fork sets `isCrossRepository` and
+    `headRepositoryOwner` itself (its head branch is resolved in `repo`, as a same-named one)"""
     out = dict(pr)
+    out.setdefault("isCrossRepository", False)
+    out.setdefault("headRepositoryOwner", {"login": repo.split("/")[0]})
     if pr["state"] != "OPEN":
         out.update(mergeable="UNKNOWN", mergeStateStatus="UNKNOWN")
         out["statusCheckRollup"] = _rollup(data["checks"].get(pr.get("headRefOid"), {}))
@@ -177,7 +192,7 @@ def _pick(obj: dict, fields: str, known: set[str]) -> dict:
 PR_FIELDS = {"number", "title", "body", "state", "url", "isDraft", "baseRefName",
              "headRefName", "headRefOid", "baseRefOid", "mergeable", "mergeStateStatus",
              "mergeCommit", "statusCheckRollup", "reviews",
-             "comments"}
+             "comments", "isCrossRepository", "headRepositoryOwner"}
 
 
 # -- the CLI
@@ -244,12 +259,13 @@ REPO = {"--repo", "-R"}
 
 def pr_create(data: dict, args: list[str]) -> str:
     opts, _ = _opts(args, REPO | {"--base", "-B", "--head", "-H", "--title", "-t", "--body",
-                                  "-b", "--body-file", "-F"})
+                                  "-b", "--body-file", "-F"}, {"--draft", "-d"})
     repo, bare = _repo(data, opts)
     base = opts.get("--base") or opts.get("-B") or "main"
     head = opts.get("--head") or opts.get("-H")
     title = opts.get("--title") or opts.get("-t")
     body = _body(opts)
+    draft = bool(opts.get("--draft") or opts.get("-d"))
     if not head or not title or body is None:
         raise GhError("fake gh: pr create needs --head, --title and --body")
     for branch in (base, head):
@@ -257,14 +273,15 @@ def pr_create(data: dict, args: list[str]) -> str:
             raise GhError(f"could not find branch {branch!r} on the remote")
     prs = data["prs"].setdefault(repo, [])
     for pr in prs:
-        if pr["headRefName"] == head and pr["baseRefName"] == base and pr["state"] == "OPEN":
+        if (pr["headRefName"] == head and pr["baseRefName"] == base and pr["state"] == "OPEN"
+                and not pr.get("isCrossRepository")):  # a fork's head is another ref
             raise GhError(f'a pull request for branch "{head}" into branch "{base}" already '
                           f"exists:\n{pr['url']}")
     number = max((p["number"] for p in prs), default=0) + 1
     ahead = not _contains(bare, f"refs/heads/{head}", f"refs/heads/{base}")
     head_sha = sha_of(bare, head)
     pr = {"number": number, "title": title, "body": body, "baseRefName": base,
-          "headRefName": head, "state": "OPEN", "isDraft": False, "mergeCommit": None,
+          "headRefName": head, "state": "OPEN", "isDraft": draft, "mergeCommit": None,
           "url": f"https://{HOST}/{repo}/pull/{number}", "createdAhead": ahead,
           "lastHeadOid": head_sha}
     prs.append(pr)

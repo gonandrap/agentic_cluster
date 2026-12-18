@@ -1,12 +1,17 @@
 """The fake `claude` reproduces what the cluster's spawn and resume guards rely on"""
 
+import ctypes
+import errno
 import json
 import os
 import re
 import subprocess
+import sys
 import time
 
 import pytest
+from fakes import fake_claude as fake_claude_mod
+from fakes.fake_claude import _alive, _darwin_alive
 
 AGENTS = json.dumps({"cluster-worker": {"description": "w", "prompt": "You work."}})
 
@@ -158,11 +163,14 @@ def test_crashed_session_is_restarted_by_the_cli_same_id(work, settings, fake_cl
 
 
 def test_stop_cancels_the_cli_restart(work, settings, fake_claude):
-    fake_claude.configure(crash_restart_s=0.2)
+    # the restart is held off until the stop is in, then made due: the next roster read would
+    # restart the session unless the stop cancelled it. No sleep: on a loaded runner a short
+    # window could pass before `claude stop` reads the roster, and the test would prove nothing
+    fake_claude.configure(crash_restart_s=600)
     short = spawn(work, settings[0])
     fake_claude.crash(short)
     claude("stop", short, cwd=work)
-    time.sleep(0.3)
+    fake_claude.configure(crash_restart_s=0)
     row = roster(work)[0]
     assert "pid" not in row and row["state"] == "stopped"
 
@@ -177,7 +185,7 @@ def test_stop_of_a_working_session_reads_stopped_without_pid_or_status(work, set
     claude("stop", short, cwd=work)
     row = roster(work)[0]
     assert row["state"] == "stopped" and "pid" not in row and "status" not in row
-    assert not os.path.exists(f"/proc/{pid}")
+    assert not _alive(pid)
     assert json.loads(claude("agents", "--json", cwd=work).stdout) == []
 
 
@@ -398,3 +406,89 @@ def test_failed_turn(work, settings, fake_claude):
     assert last["isApiErrorMessage"] and last["apiErrorStatus"] == 529
     assert last["message"]["model"] == "<synthetic>"
     assert fake_claude.row(short)["state"] == "failed"
+
+
+def test_alive_distinguishes_live_zombie_dead_and_bad_pids():
+    for bad in (None, "1", True, False, 0, -1, 1 << 40):
+        assert not _alive(bad)
+    sleeper = subprocess.Popen(["sleep", "30"])
+    try:
+        assert _alive(sleeper.pid)
+    finally:
+        sleeper.kill()
+        sleeper.wait(timeout=5)
+    assert not _alive(sleeper.pid)
+
+    zombie = subprocess.Popen(["true"])
+    try:
+        deadline = time.monotonic() + 5
+        while _alive(zombie.pid) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not _alive(zombie.pid)
+        os.kill(zombie.pid, 0)  # still an unreaped zombie; _alive did not reap it
+    finally:
+        assert zombie.wait(timeout=5) == 0
+    with pytest.raises(ProcessLookupError):
+        os.kill(zombie.pid, 0)
+    assert not _alive(zombie.pid)
+
+
+def test_alive_proc_stat_and_eperm_edges(tmp_path, monkeypatch):
+    proc = tmp_path / "proc"
+    (proc / "self").mkdir(parents=True)
+    (proc / "self" / "stat").write_text("1 (init) S 0 1 1\n")
+    me = os.getpid()
+    stat = proc / str(me) / "stat"
+    stat.parent.mkdir()
+    stat.write_text(f"{me} (my (odd) Z name) S 1 1 1\n")
+    assert _alive(me, proc=proc)
+    stat.write_text(f"{me} (my (odd) S name) Z 1 1 1\n")
+    assert not _alive(me, proc=proc)
+    stat.unlink()
+    assert not _alive(me, proc=proc)  # vanished between kill(0) and stat read
+
+    def eperm(_pid: int, _sig: int) -> None:
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(os, "kill", eperm)
+    assert _alive(424242, proc=proc)  # hidepid=2: no /proc/<pid>, EPERM proves existence
+    pdir = proc / "424242"
+    pdir.mkdir()
+    (pdir / "stat").write_text("424242 (other) Z 1 1 1\n")
+    assert not _alive(424242, proc=proc)  # readable foreign zombie is still dead
+    (pdir / "stat").write_text("424242 (other) S 1 1 1\n")
+    assert _alive(424242, proc=proc)
+
+
+def test_fake_agy_live_ignores_zombies(fake_agy):
+    zombie = subprocess.Popen(["true"])
+    try:
+        (fake_agy.state / "pids" / str(zombie.pid)).write_text("")
+        deadline = time.monotonic() + 5
+        while _alive(zombie.pid) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        os.kill(zombie.pid, 0)  # zombie still in process table
+        assert fake_agy.live() == []
+    finally:
+        zombie.wait(timeout=5)
+
+
+def test_darwin_alive_sysctl_fallbacks(monkeypatch):
+    rc, err, out_size = -1, errno.ESRCH, 0
+
+    def fake_sysctl(_mib, _nlen, _buf, sizep, _newp, _newlen) -> int:
+        ctypes.set_errno(err)
+        sizep._obj.value = out_size
+        return rc
+
+    monkeypatch.setattr(fake_claude_mod, "_darwin_sysctl", lambda: fake_sysctl)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    me = os.getpid()
+    assert not _darwin_alive(me) and not _alive(me)  # ESRCH: vanished between kill(0) and sysctl
+    for code in (errno.EPERM, errno.ENOMEM):
+        err = code
+        assert _darwin_alive(me) and _alive(me)  # own PID stays live when sysctl fails non-ESRCH
+    rc = 0
+    assert not _darwin_alive(me) and not _alive(me)  # size == 0: no kinfo_proc returned
+    out_size = 16
+    assert _darwin_alive(me) and _alive(me)  # truncated/unexpected struct: trust kill(0)

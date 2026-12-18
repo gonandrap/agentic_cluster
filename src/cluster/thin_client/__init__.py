@@ -29,7 +29,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .. import boundary, home, procs, units
+from .. import boundary, home, procs, registry, units
 from ..client_verbs import ArgsError, Parser, read_text_arg
 from . import config as config_mod
 from . import judge as judge_mod
@@ -174,6 +174,7 @@ def inbox(state: StateFile, cfg: config_mod.Config | None = None, project: str |
     cfg = cfg or config_mod.Config()
     data = state.read()
     orders = data["orders"]
+    snap = state_mod.tick_view(data, state_mod.read_tick(state.dir))  # as of the last tick
 
     def keep(p: str | None, oid: str | None) -> bool:
         return ((project is None or p == project)
@@ -192,11 +193,11 @@ def inbox(state: StateFile, cfg: config_mod.Config | None = None, project: str |
     ready = sorted(((o.get("seq") or 0, oid, o) for oid, o in mine.items()
                     if o.get("state") == "ready"), key=lambda x: (x[0], x[1]))
     held = [{"order_id": oid, **why, "title": orders.get(oid, {}).get("title")}
-            for oid, why in (data.get("held_why") or {}).items()
+            for oid, why in snap["held_why"].items()
             if keep(why.get("project"), oid)
             and orders.get(oid, {}).get("state") in (None, "held")]
     held.sort(key=lambda x: (str(x.get("project")), x.get("position") or 0))
-    loop = state_mod.loop_view(data.get("last_tick"), cfg.tick_seconds, now)
+    loop = state_mod.loop_view(snap["last_tick"], cfg.tick_seconds, now)
     out: dict[str, Any] = {
         "ok": True,
         "questions": questions,
@@ -210,11 +211,11 @@ def inbox(state: StateFile, cfg: config_mod.Config | None = None, project: str |
                     for oid, o in mine.items()
                     if o.get("stalled") and o.get("state") in (
                         "starting", "running", "paused", "finishing")],
-        "releases_held": {p: r for p, r in (data.get("holds") or {}).items()
+        "releases_held": {p: r for p, r in snap["holds"].items()
                           if project is None or p == project},
         "held": held,
         "waiting": sorted(({"order_id": oid, **w}
-                           for oid, w in (data.get("waiting") or {}).items()
+                           for oid, w in snap["waiting"].items()
                            if keep(w.get("project"), oid)
                            and orders.get(oid, {}).get("state") in (None, "finishing")),
                           key=lambda x: (float(x.get("since") or 0), x["order_id"])),
@@ -258,6 +259,7 @@ def run_loop(cfg: config_mod.Config, once: bool, transport: Transport | None = N
                 client.halt(str(exc))
                 return _mismatch(exc)
             return {"ok": True, "ticks": 1}
+        registry.register_service("client", base)
         stop = {"now": False}
 
         def on_signal(signum: int, frame: object) -> None:
@@ -293,7 +295,10 @@ def _parser() -> Parser:
                        " orders and why, the loop's last tick")
     i.add_argument("--project", help="only this project's rows")
     i.add_argument("--order", help="only this order's rows")
-    sub.add_parser("unit", help="print a systemd user unit for the loop (`client run`)")
+    u = sub.add_parser("unit", help="print a systemd user unit (or --launchd plist) for the"
+                       " loop (`client run`)")
+    u.add_argument("--launchd", action="store_true",
+                   help="print a macOS LaunchAgent plist instead of a systemd unit")
     for s in sub.choices.values():
         s.add_argument("--json", action="store_true", help="one JSON object on one line")
     return p
@@ -301,9 +306,6 @@ def _parser() -> Parser:
 
 def main(verb: str, argv: list[str]) -> int:
     as_json = "--json" in argv
-    if argv == ["unit"]:
-        print(units.unit_text(units.CLIENT), end="")
-        return 0
     try:
         ns = _parser().parse_args(argv)
     except ArgsError as exc:
@@ -311,6 +313,11 @@ def main(verb: str, argv: list[str]) -> int:
         return boundary.BAD_ARGS
     except SystemExit as exc:  # --help
         return int(exc.code or 0)
+    if ns.sub == "unit" and not ns.json:
+        text = (units.launchd_plist(units.CLIENT) if ns.launchd
+                else units.unit_text(units.CLIENT))
+        print(text, end="")
+        return 0
     return boundary.guarded(lambda: dispatch(ns), ns.json)
 
 
@@ -318,7 +325,9 @@ def dispatch(ns: argparse.Namespace, transport: Transport | None = None) -> dict
     if ns.sub == "unit":
         from .. import CONTRACT
 
-        return {"ok": True, "contract": CONTRACT, "unit": units.unit_text(units.CLIENT)}
+        text = (units.launchd_plist(units.CLIENT) if getattr(ns, "launchd", False)
+                else units.unit_text(units.CLIENT))
+        return {"ok": True, "contract": CONTRACT, "unit": text}
     try:
         cfg = config_mod.load()
     except config_mod.ConfigError as exc:

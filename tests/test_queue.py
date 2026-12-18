@@ -267,10 +267,10 @@ def test_skip_check_is_refused_when_it_would_drop_the_last_required_check(w):
 def test_skip_check_is_refused_while_no_other_required_check_passed(conn, tmp_path, fake_gh):
     w = _two_checks(conn, tmp_path, fake_gh)
     one = w.work("t-00000001", {"one.txt": "1\n"})
-    w.gh.set_checks(w.pr(one)["headRefOid"], {"ci": "IN_PROGRESS"})
     w.tick()
-    w.tick(advance=60 * queue.DEFAULT_CI_ABSENT_MIN + 1)
-    [q] = _client_questions(w)
+    w.tick(advance=60 * queue.DEFAULT_CI_ABSENT_MIN + 1)  # no check at all: both asked
+    [q] = [q for q in _client_questions(w) if "'docs'" in q["text"]]
+    w.gh.set_checks(w.pr(one)["headRefOid"], {"ci": "IN_PROGRESS"})  # `ci` runs, not passed
     _answer(w, q["question_id"], "skip-check")
     w.tick()
     assert queue.skipped_checks(w.conn, OID) == []
@@ -395,22 +395,90 @@ def test_a_head_commit_that_disables_ci_is_red_and_never_asked(w):
     assert w.events("ci_not_reported") == [] and _client_questions(w) == []
 
 
-def test_a_pending_check_is_not_reported_and_wait_keeps_the_timeout(conn, tmp_path, fake_gh):
+def test_an_absent_check_while_others_run_is_ci_running_not_never_started(
+        conn, tmp_path, fake_gh):
+    """The client was asked "never started ... after 5 min" four times while `ci` (an aggregate
+    job that appears only once the shards finish) had been running 45 min: a required check not
+    reported while other checks of the head are queued or in progress is CI running"""
+    w = world(conn, tmp_path, fake_gh, ci_checks=["ci"], ci_timeout_min=60)
+    one = w.work("t-00000001", {"one.txt": "1\n"})
+    head = w.pr(one)["headRefOid"]
+    w.gh.set_checks(head, {"lint": "SUCCESS", "test (1)": "IN_PROGRESS",
+                           "test (2)": "QUEUED"})
+    w.tick()
+    for _ in range(4):
+        w.tick(advance=60 * 6)
+    assert w.events("ci_not_reported") == [] and _client_questions(w) == []
+    assert not any("never started" in m for m in w.messages())
+    why = w.results[-1].waiting["t-00000001"]
+    assert why.startswith(f"CI running on {qs.short(head)} for 24 min")
+    assert "still running: test (1), test (2)" in why and "not reported yet: ci" in why
+    assert "never started" not in why
+    # the shards finish, `ci` appears and passes: merged, never asked
+    w.gh.set_checks(head, {"lint": "SUCCESS", "test (1)": "SUCCESS", "test (2)": "SUCCESS",
+                           "ci": "SUCCESS"})
+    w.drive(w.integrated("t-00000001"))
+    assert w.events("ci_not_reported") == [] and _client_questions(w) == []
+
+
+def test_no_check_at_all_is_still_reported_once_with_the_real_elapsed_time(w):
+    one = w.work("t-00000001", {"one.txt": "1\n"})
+    w.tick()
+    w.tick(advance=60 * 4)
+    assert w.events("ci_not_reported") == []
+    w.tick(advance=60 * 3)  # 7 min with no check of any kind
+    [ev] = w.events("ci_not_reported")
+    assert (ev["pr"], ev["check"]) == (one, "ci")
+    [q] = _client_questions(w)
+    assert "no check of any kind has reported on it in 7 min" in q["text"]
+    assert "path filters or workflow triggers?" in q["text"].lower()
+    for _ in range(3):
+        w.tick(advance=60)
+    assert len(w.events("ci_not_reported")) == 1 and len(_client_questions(w)) == 1
+
+
+def test_an_absent_check_after_every_other_finished_is_reported_and_wait_keeps_the_timeout(
+        conn, tmp_path, fake_gh):
     w = world(conn, tmp_path, fake_gh, ci_checks=["ci", "docs"], ci_timeout_min=20)
     one = w.work("t-00000001", {"one.txt": "1\n"})
-    w.gh.set_checks(w.pr(one)["headRefOid"], {"ci": "IN_PROGRESS"})
+    head = w.pr(one)["headRefOid"]
+    w.gh.set_checks(head, {"ci": "IN_PROGRESS"})
     w.tick()
-    w.tick(advance=60 * 6)
-    [ev] = w.events("ci_not_reported")  # `docs` never started; `ci` is merely pending
+    w.tick(advance=60 * 6)  # `ci` still runs: `docs` is not yet "never started"
+    assert w.events("ci_not_reported") == []
+    w.gh.set_checks(head, {"ci": "SUCCESS"})  # every other check finished
+    w.tick()
+    w.tick(advance=60 * 3)
+    assert w.events("ci_not_reported") == []  # measured from when the others finished
+    w.tick(advance=60 * 2 + 1)
+    [ev] = w.events("ci_not_reported")
     assert ev["check"] == "docs"
     [q] = _client_questions(w)
+    assert "every other check on it finished (ci) 5 min ago and it never appeared" in q["text"]
     _answer(w, q["question_id"], "wait")
     w.tick()
     assert queue.skipped_checks(w.conn, OID) == []
     assert any("wait: the queue keeps waiting" in m for m in w.messages())
-    w.tick(advance=60 * 15)  # past ci_timeout: paused as before
-    assert any("CI timed out" in m for m in w.messages())
+    w.tick(advance=60 * 10)  # past ci_timeout: paused as before
+    [told] = [m for m in w.messages() if "CI timed out" in m]
+    assert "no green result within 20 min" in told and "docs never reported" in told
     assert len(w.events("ci_not_reported")) == 1
+
+
+def test_a_run_past_ci_timeout_still_times_out_with_its_real_running_time(
+        conn, tmp_path, fake_gh):
+    w = world(conn, tmp_path, fake_gh, ci_checks=["ci"], ci_timeout_min=20)
+    one = w.work("t-00000001", {"one.txt": "1\n"})
+    w.gh.set_checks(w.pr(one)["headRefOid"], {"test (1)": "IN_PROGRESS"})
+    w.tick()
+    w.tick(advance=60 * 10)
+    assert "CI running" in w.results[-1].waiting["t-00000001"]
+    w.tick(advance=60 * 11)
+    assert w.task("t-00000001")["state"] == "in_queue"  # paused, not sent to repair
+    [told] = [m for m in w.messages() if "CI timed out" in m]
+    assert "no green result within 20 min" in told
+    assert "CI has been running for 21 min, still running: test (1)" in told
+    assert w.events("ci_not_reported") == [] and _client_questions(w) == []
 
 
 def test_red_check_and_failed_review_go_to_repair(w):
@@ -647,6 +715,31 @@ def test_start_records_the_synced_default_branch(w):
     assert w.events("synced") == [{"main_sha": w.head(DEFAULT), "cluster_sha": w.head(BRANCH)}]
     w.tick()
     assert len(w.events("synced")) == 1
+
+
+def test_pinned_base_sha_is_not_auto_synced_on_first_running_tick(w):
+    """Decision E3: an order cut at pinned `base_sha` stays on `base_sha` while `running`
+    even if `origin/<default>` moved ahead before its first tick; `finishing` still syncs"""
+    pinned = w.head(BRANCH)
+    assert pinned is not None
+    with db.write(w.conn):
+        w.conn.execute("UPDATE orders SET base_sha = ? WHERE order_id = ?", (pinned, OID))
+    moved = w.commit(DEFAULT, {"moved.txt": "later on default\n"})
+    assert moved != pinned
+    assert w.order()["synced_main_sha"] is None
+
+    w.tick()
+    assert w.head(BRANCH) == pinned
+    assert w.order()["synced_main_sha"] is None
+    assert not (w.clone / "moved.txt").exists()
+
+    # In `finishing`, `sync_main(force=True)` merges the moved default branch for mergeability
+    w.work("t-00000001", {"work.txt": "arm work\n"})
+    w.drive(w.integrated("t-00000001"))
+    complete(w)
+    w.tick()
+    assert contains(w.bare, moved, w.head(BRANCH))
+    assert w.order()["synced_main_sha"] == moved
 
 
 def test_default_branch_sync_by_merge_commit(w):

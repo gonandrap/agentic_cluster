@@ -100,7 +100,7 @@ PROBE_COMMANDS = [
     ('worker', '${G:-git} push origin HEAD:main', 'push_other_branch'),
     ('worker', 'export CLUSTER_BRANCH=main; git push origin HEAD:$CLUSTER_BRANCH', 'push_unreadable'),
     ('worker', 'for CLUSTER_BRANCH in main; do git push origin HEAD:$CLUSTER_BRANCH; done', 'push_unreadable'),
-    ('worker', 'read CLUSTER_BRANCH <<< main; git push origin HEAD:$CLUSTER_BRANCH', 'path_unreadable'),
+    ('worker', 'read CLUSTER_BRANCH <<< main; git push origin HEAD:$CLUSTER_BRANCH', 'push_unreadable'),
     ('worker', 'declare CLUSTER_BRANCH=main; git push origin HEAD:${CLUSTER_BRANCH}', 'push_unreadable'),
     ('worker', 'git checkout --ignore-other-worktrees -B main && git push origin HEAD', 'push_needs_refspec'),
     ('worker', 'git switch -C main && git push origin HEAD', 'push_needs_refspec'),

@@ -4,9 +4,9 @@
 Prints `{ok, contract, home, db_path, db_exists, schema_version, schema_expected, indexes:
 {expected, missing}, version, commit, supervisor: {last_tick, age_s}, client_loop: {last_tick,
 age_s, loop, down, detail}, processes, order_waits, stalls, owner_waits, gh_reads,
-final_read_failing, vendors: [{name, available, cli, found, path, version}],
-problems}`. The store's content is never written: it is opened read-only (`mode=ro`), never
-created or migrated (a missing store is reported). Reading a WAL store as any SQLite reader
+final_read_failing, gh_repos, gh_repo_errors, vendors: [{name, available, cli, found, path,
+version}], problems}`. The store's content is never written: it is opened read-only (`mode=ro`),
+never created or migrated (a missing store is reported). Reading a WAL store as any SQLite reader
 does may create its `-wal` / `-shm` companion files when absent; the database itself is
 unchanged. The thin client's `client/state.json` is only read.
 
@@ -32,10 +32,15 @@ null) and the verb still ends `ok` (exit 0): it ran and reports what it found.
   `waiting_on` names each review assigned to an idle or gone reviewer and since when, idle
   sessions, unanswered questions, CI pending, another order); null without a readable store.
 - `processes` (additive): the long-running cluster processes alive on this home (`cluster
-  supervisor run`, `cluster client run`, `cluster ui`), from the records each writes as it
-  starts (`procs`): `{kind, pid, version, commit, started_at, stale}`; `stale` when it runs
-  other code than the installed package (it was not restarted after an install), which is
-  also a problem line naming it.
+  supervisor run`, `cluster client run`, `cluster ui`, `cluster agy-holder`, `cluster
+  codex-holder`), from `procs` records merged with live vendor session directories (`holders`):
+  `{kind, pid, version, commit, started_at, stale}`; `stale` when it runs other code than the
+  installed package (or a legacy live holder with unknown commit/version), which is also a
+  problem line naming it.
+- `schema_too_new` (additive): null when clean, or `{sources, marker, processes, holders}` when
+  a `schema_too_new` loop is detected via `$CLUSTER_HOME/run/schema-too-new.json`, a live
+  stale/schema-mismatched supervisor or holder, or recent `SchemaTooNew` lines in live holders'
+  `holder.log`; each detection emits a problem line.
 - `gh_reads` (additive): the supervisor's `gh pr view` reads of PRs to the default branch in
   the last hour (`{window_s, total, failed, by: [{state, trigger, reads, failed}]}`; triggers
   in `ghreads`: `interval`, `default-branch-moved`, `entered`, `restart`, `signal`,
@@ -46,6 +51,15 @@ null) and the verb still ends `ok` (exit 0): it ran and reports what it found.
 - `final_read_failing` (additive): orders whose read of the PR to the default branch has
   failed in a row for an hour or longer (`queue.READ_FAIL_REPORT_S`): `{order_id, pr, state,
   since, fails, error}`, a problem line each until a read answers; null without a store.
+- `gh_repos` (additive): every distinct repository with an open (non-terminal) order, checked
+  with `gh repo view <repo>` under the supervisor's `ghcmd.env()` and a short timeout:
+  `{repo, ok, user, error}` (plus `user_error` when `gh api user` also fails). A failing repo
+  adds a problem line naming both the repository and the `gh api user` login (or why `gh`
+  could not identify a user); null without a readable store.
+- `gh_repo_errors` (additive): deduplicated `queue_error` events at stage `gh` whose error
+  contains `Could not resolve to a Repository` on open orders:
+  `{order_id, repo, count, last_ts, error}`, one problem line per affected order/repo; null
+  without a readable store.
 - `vendors` (additive): one line per known vendor (`vendors.KNOWN`): `available` (this
   install runs it), `cli` (its command), `found`/`path` (on `PATH`, and where), `version`
   (the `--version` line, only for an available vendor found on `PATH`, run with the scrubbed
@@ -72,6 +86,7 @@ import os
 import re
 import shutil
 import sqlite3
+import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -80,9 +95,11 @@ from . import (
     CONTRACT,
     boundary,
     db,
+    ghcmd,
     ghreads,
     graph,
     harness,
+    holders,
     home,
     prepush,
     procs,
@@ -91,6 +108,7 @@ from . import (
     units,
     whyheld,
 )
+from . import queuestate as qs
 from .build import DIST, installed  # noqa: F401 - re-exported
 
 _INDEX = re.compile(r"CREATE INDEX (?:IF NOT EXISTS )?(\w+)", re.IGNORECASE)
@@ -136,7 +154,14 @@ def doctor(now: float | None = None, vendors: bool = True) -> dict[str, Any]:
         out["client_loop"] = {k: loop[k] for k in out["client_loop"]}
     except Exception as exc:  # noqa: BLE001 - a doctor reports what it cannot read
         problems.append(f"client loop state unreadable: {type(exc).__name__}: {exc}")
-    problems += _processes(out, version, commit)
+    live_holders: list[dict[str, Any]] = []
+    try:
+        live_holders = holders.list_live_holders(root)
+    except Exception as exc:  # noqa: BLE001 - a doctor reports what it cannot read
+        problems.append(f"holder processes unreadable: {type(exc).__name__}: {exc}")
+    problems += _processes(out, version, commit, root, live_holders=live_holders)
+    problems += _schema_too_new(out, root, ts, live_holders=live_holders,
+                                version=version, commit=commit)
     problems += _claude_cgroups(out, root)
     out["vendors"] = vendor_lines(os.environ) if vendors else None
     out["guard_unknown"] = None
@@ -147,11 +172,17 @@ def doctor(now: float | None = None, vendors: bool = True) -> dict[str, Any]:
     out["owner_waits"] = None
     out["gh_reads"] = None
     out["final_read_failing"] = None
+    out["local_tests"] = None
+    out["gh_repos"] = None
+    out["gh_repo_errors"] = None
     if out["db_exists"] and out["schema_version"]:
         problems += _waits(out, path, loop, ts)
-        problems += _stalls(out, path, loop, ts)
+        problems += _stalls(out, path, root, loop, ts)
         problems += _gh_reads(out, path, ts)
         problems += _read_failing(out, path)
+        problems += _local_tests(out, path, root, ts)
+        problems += _gh_repos(out, path)
+        problems += _gh_repo_errors(out, path)
     out["problems"] = problems
     return out
 
@@ -250,25 +281,199 @@ def _hook_fallback(root: Path) -> dict[str, Any]:
             "last": max(stamps) if stamps else None}
 
 
-def _processes(out: dict[str, Any], version: str, commit: str | None) -> list[str]:
-    """`processes`: the live records (`procs.listed`); a problem line for each that runs other
-    code than the installed package. Never raised"""
+#: Age of `supervisor.last_tick` past which a live stale supervisor without recorded
+#: `schema_version` is flagged as stuck (e.g. looping on `schema_too_new`)
+SUPERVISOR_STALE_TICK_S = 60.0
+#: Minimum uptime before a live stale supervisor whose `last_tick < started_at` is flagged
+SUPERVISOR_TICK_GRACE_S = 10.0
+
+
+def _processes(out: dict[str, Any], version: str, commit: str | None,
+               root: Path | None = None, *,
+               live_holders: list[dict[str, Any]] | None = None) -> list[str]:
+    """`processes`: the live records (`procs.listed`) merged with any live vendor holders
+    discovered from session directories without a proc record (`holders.list_live_holders`);
+    a problem line for each that runs other code than the installed package. Never raised"""
     try:
-        found = procs.listed()
+        found = procs.listed(root)
     except Exception as exc:  # noqa: BLE001 - a doctor reports what it cannot read
         out["processes"] = None
         return [f"process records unreadable: {type(exc).__name__}: {exc}"]
-    rows = []
-    problems = []
+    problems: list[str] = []
+    if live_holders is None:
+        try:
+            live_holders = holders.list_live_holders(root)
+        except Exception as exc:  # noqa: BLE001 - a doctor reports what it cannot read
+            problems.append(f"holder processes unreadable: {type(exc).__name__}: {exc}")
+            live_holders = []
+
+    seen_pids: set[tuple[str, int]] = set()
+    seen_dirs: set[tuple[str, str]] = set()
+    combined: list[dict[str, Any]] = []
     for p in found:
+        combined.append(p)
+        if p.get("pid") is not None:
+            seen_pids.add((str(p["kind"]), int(p["pid"])))
+        sdir = p.get("session_dir")
+        if isinstance(sdir, str) and sdir:
+            seen_dirs.add((str(p["kind"]), os.path.realpath(sdir)))
+
+    for h in live_holders:
+        if h.get("has_proc_record"):
+            continue
+        kind = str(h["kind"])
+        pid = h.get("pid")
+        sdir = h.get("session_dir")
+        if pid is not None and (kind, int(pid)) in seen_pids:
+            continue
+        if isinstance(sdir, str) and sdir and (kind, os.path.realpath(sdir)) in seen_dirs:
+            continue
+        combined.append(h)
+
+    rows = []
+    for p in combined:
         old = procs.stale(p, version, commit)
-        rows.append({k: p[k] for k in ("kind", "pid", "version", "commit", "started_at")}
-                    | {"stale": old})
+        row = ({k: p.get(k) for k in ("kind", "pid", "version", "commit", "started_at")}
+               | {"stale": old})
+        if p.get("session_dir") is not None:
+            row["session_dir"] = p["session_dir"]
+        if p.get("schema_version") is not None:
+            row["schema_version"] = p["schema_version"]
+        rows.append(row)
         if old:
+            pid_label = p["pid"] if p.get("pid") is not None else "unknown"
             problems.append(
-                f"{p['kind']} (pid {p['pid']}) runs {procs.short(p['commit'], p['version'])},"
+                f"{p['kind']} (pid {pid_label}) runs"
+                f" {procs.short(p.get('commit'), p.get('version'))},"
                 f" installed is {procs.short(commit, version)}: restart it")
     out["processes"] = rows
+    return problems
+
+
+def _schema_too_new(out: dict[str, Any], root: Path, ts: float, *,
+                    live_holders: list[dict[str, Any]],
+                    version: str | None = None,
+                    commit: str | None = None) -> list[str]:
+    """Detect active `schema_too_new` loops from the marker file, live stale/schema-mismatched
+    processes, or recent `SchemaTooNew` lines in live holders' `holder.log`. Strictly
+    read-only; never raises."""
+    out["schema_too_new"] = None
+    problems: list[str] = []
+    sources: list[str] = []
+    active_marker: dict[str, Any] | None = None
+    mismatched_procs: list[dict[str, Any]] = []
+    holder_errors: list[dict[str, Any]] = []
+
+    last_tick = out["supervisor"].get("last_tick")
+    age_s = out["supervisor"].get("age_s")
+    store_schema = out.get("schema_version")
+
+    # (a) Marker written by schema.migrate on SchemaTooNew, when fresher than supervisor.last_tick
+    marker = procs.schema_too_new_record(root)
+    if marker is not None:
+        raw_ts = marker.get("last_ts")
+        marker_ts = (float(raw_ts) if isinstance(raw_ts, int | float)
+                     and not isinstance(raw_ts, bool) else None)
+        if last_tick is None or marker_ts is None or marker_ts >= float(last_tick):
+            active_marker = marker
+            sources.append("marker")
+            m_kind = marker.get("kind")
+            m_pid = marker.get("pid")
+            if m_kind and m_pid is not None:
+                who = f"{m_kind} (pid {m_pid})"
+            elif m_kind:
+                who = str(m_kind)
+            elif m_pid is not None:
+                who = f"pid {m_pid}"
+            else:
+                who = "a stale process"
+            count = marker.get("count") or 1
+            m_store = marker.get("store_schema")
+            m_code = marker.get("code_schema")
+            target = str(m_kind) if m_kind else "the stale process"
+            problems.append(
+                f"schema_too_new loop detected ({count}x, store schema {m_store} >"
+                f" code schema {m_code}) from {who}: restart {target}")
+
+    # (b) Live process whose recorded schema_version < store schema, or live stale supervisor
+    # not advancing last_tick against an existing store
+    for p in out.get("processes") or []:
+        kind = str(p["kind"])
+        pid = p.get("pid")
+        pid_label = pid if pid is not None else "unknown"
+        p_schema = p.get("schema_version")
+        if (isinstance(p_schema, int) and not isinstance(p_schema, bool)
+                and isinstance(store_schema, int) and p_schema < store_schema):
+            mismatched_procs.append({
+                "kind": kind, "pid": pid, "schema_version": p_schema,
+                "store_schema": store_schema, "reason": "schema_mismatch",
+            })
+            problems.append(
+                f"schema_too_new: {kind} (pid {pid_label}) runs schema {p_schema}"
+                f" against store schema {store_schema}: restart {kind}")
+        elif (kind == "supervisor" and p.get("stale") and p_schema is None
+              and out.get("db_exists") and isinstance(store_schema, int)):
+            raw_started = p.get("started_at")
+            started_at = (float(raw_started) if isinstance(raw_started, int | float)
+                          and not isinstance(raw_started, bool) else None)
+            unadvanced = (
+                last_tick is None
+                or (started_at is not None and float(last_tick) < started_at
+                    and (ts - started_at) >= SUPERVISOR_TICK_GRACE_S)
+            )
+            stale_tick = age_s is not None and float(age_s) >= SUPERVISOR_STALE_TICK_S
+            if unadvanced or stale_tick:
+                mismatched_procs.append({
+                    "kind": "supervisor", "pid": pid, "schema_version": None,
+                    "store_schema": store_schema, "reason": "stale_supervisor_not_ticking",
+                })
+                problems.append(
+                    f"schema_too_new: stale supervisor (pid {pid_label}) is not advancing"
+                    f" last_tick against store schema {store_schema}: restart supervisor")
+    if mismatched_procs:
+        sources.append("supervisor" if any(m["kind"] == "supervisor" for m in mismatched_procs)
+                       else "process_schema")
+
+    # (c) Recent SchemaTooNew / schema_too_new lines in live holders' holder.log:
+    # ignore healthy upgraded holders whose append-only holder.log still carries lines from a
+    # previous holder run
+    ver = out["version"] if version is None else version
+    cmt = out["commit"] if commit is None else commit
+    store_newer_than_installed = (
+        isinstance(store_schema, int) and store_schema > schema.SCHEMA_VERSION
+    )
+    for h in live_holders:
+        line = h.get("schema_too_new")
+        if not (isinstance(line, str) and line):
+            continue
+        h_stale = procs.stale(h, ver, cmt)
+        h_schema = h.get("schema_version")
+        schema_older = (
+            isinstance(h_schema, int) and not isinstance(h_schema, bool)
+            and isinstance(store_schema, int) and h_schema < store_schema
+        )
+        if not (h_stale or schema_older or store_newer_than_installed):
+            continue
+        kind = str(h["kind"])
+        pid = h.get("pid")
+        pid_label = pid if pid is not None else "unknown"
+        sdir = h.get("session_dir")
+        holder_errors.append({
+            "kind": kind, "pid": pid, "session_dir": sdir, "line": line,
+        })
+        problems.append(
+            f"schema_too_new in {kind} (pid {pid_label}, {sdir}):"
+            f" {line[:120]}: restart {kind}")
+    if holder_errors:
+        sources.append("holder_log")
+
+    if sources:
+        out["schema_too_new"] = {
+            "sources": sources,
+            "marker": active_marker,
+            "processes": mismatched_procs,
+            "holders": holder_errors,
+        }
     return problems
 
 
@@ -331,7 +536,86 @@ def _waits(out: dict[str, Any], path: Any, loop: dict[str, Any], ts: float) -> l
     return [w["detail"] for w in waits]
 
 
-def _stalls(out: dict[str, Any], path: Any, loop: dict[str, Any], ts: float) -> list[str]:
+def _format_activity(act: Mapping[str, Any], now: float) -> str:
+    """Concise non-secret phase summary for stall diagnostic lines"""
+    phase = str(act.get("phase") or "")
+    if not phase:
+        return ""
+    parts: list[str] = []
+    tool = act.get("active_tool")
+    tool_since = act.get("active_tool_since")
+    if phase == "running_tool" and isinstance(tool, str) and tool:
+        if isinstance(tool_since, int | float) and not isinstance(tool_since, bool):
+            tool_m = int(max(0.0, now - float(tool_since)) // 60)
+            parts.append(f"phase running_tool: {tool} {tool_m}m")
+        else:
+            parts.append(f"phase running_tool: {tool}")
+    else:
+        parts.append(f"phase {phase}")
+    last_prog = act.get("last_progress_at")
+    if isinstance(last_prog, int | float) and not isinstance(last_prog, bool):
+        silent_m = int(max(0.0, now - float(last_prog)) // 60)
+        if phase != "running_tool" or tool_since is None:
+            parts.append(f"silent {silent_m}m")
+    recoveries = act.get("silent_recoveries")
+    if isinstance(recoveries, int) and not isinstance(recoveries, bool) and recoveries > 0:
+        parts.append(f"recoveries {recoveries}")
+    return ", ".join(parts)
+
+
+def _enrich_stall_activity(conn: sqlite3.Connection, root: Path,
+                           found: list[dict[str, Any]], ts: float) -> None:
+    """Attach safe live holder phase metadata to stalled orders' sessions and diagnostic lines"""
+    if not found:
+        return
+    marks = ", ".join("?" for _ in qs.LIVE_SESSION)
+    for s in found:
+        oid = s["order_id"]
+        order = conn.execute("SELECT cluster_id FROM orders WHERE order_id = ?", (oid,)).fetchone()
+        if order is None:
+            continue
+        cid = order["cluster_id"]
+        rows = conn.execute(
+            f"SELECT * FROM sessions WHERE order_id = ? AND state IN ({marks})"
+            " ORDER BY created_at", (oid, *qs.LIVE_SESSION)).fetchall()
+        by_sid: dict[str, tuple[sqlite3.Row, dict[str, Any] | None]] = {}
+        for row in rows:
+            vendor = row["vendor"] if "vendor" in row.keys() else "claude"
+            act = None
+            if vendor == "agy":
+                from .vendors import agy
+
+                act = agy.session_activity(root, cid, row["session_id"])
+            by_sid[row["session_id"]] = (row, act)
+        wait_sids: set[str] = set()
+        for w in s.get("waiting_on") or []:
+            sid = w.get("session_id")
+            if isinstance(sid, str):
+                wait_sids.add(sid)
+                if sid in by_sid and by_sid[sid][1] is not None:
+                    w["activity"] = by_sid[sid][1]
+        diag_sessions: list[dict[str, Any]] = []
+        diag_parts: list[str] = []
+        for sid, (row, act) in by_sid.items():
+            if act is None:
+                continue
+            if row["state"] != "working" and act["phase"] == "idle" and sid not in wait_sids:
+                continue
+            since = row["last_hook_at"] or row["last_turn_at"] or row["created_at"]
+            age_m = int(max(0.0, ts - float(since)) // 60) if since is not None else 0
+            phase_text = _format_activity(act, ts)
+            diag_sessions.append({
+                "session_id": sid, "role": row["role"], "state": row["state"],
+                "minutes": age_m, "activity": act,
+            })
+            diag_parts.append(f"{sid} ({row['state']} {age_m}m, {phase_text})")
+        if diag_sessions:
+            s["sessions"] = diag_sessions
+            s["detail"] = f"{s['detail']}; sessions: {', '.join(diag_parts)}"
+
+
+def _stalls(out: dict[str, Any], path: Any, root: Path, loop: dict[str, Any],
+            ts: float) -> list[str]:
     """`stalls`: live orders, not paused, with no progress for `stall_minutes` of unpaused
     time, each with what it waits on (`stalls.stalls`, read-only), one problem line each;
     never raised"""
@@ -342,6 +626,7 @@ def _stalls(out: dict[str, Any], path: Any, loop: dict[str, Any], ts: float) -> 
     conn.row_factory = sqlite3.Row
     try:
         found = stalls.stalls(conn, stalls.threshold_s(loop), now=ts)
+        _enrich_stall_activity(conn, root, found, ts)
         owners = stalls.owner_waits(conn, ts)
     except Exception as exc:  # noqa: BLE001 - a doctor reports what it cannot read
         return [f"stalls unreadable: {type(exc).__name__}: {exc}"]
@@ -404,6 +689,210 @@ def _read_failing(out: dict[str, Any], path: Any) -> list[str]:
     return problems
 
 
+def _local_tests(out: dict[str, Any], path: Any, root: Path, ts: float) -> list[str]:
+    """`local_tests`: active or `ci_timeout`-paused local test runs on live orders with
+    `local_tests` enabled (bounded log tail, CLI doctor only, read-only); never raised"""
+    try:
+        conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=LOCK_WAIT_S)
+    except sqlite3.Error as exc:
+        return [f"local tests unreadable: {type(exc).__name__}: {exc}"]
+    conn.row_factory = sqlite3.Row
+    found: list[dict[str, Any]] = []
+    problems: list[str] = []
+    try:
+        rows = conn.execute("SELECT key, value FROM meta WHERE key LIKE 'queue/%/local_tests'"
+                            " ORDER BY key").fetchall()
+        for k, raw in rows:
+            try:
+                enabled = bool(json.loads(raw))
+            except (TypeError, ValueError):
+                continue
+            if not enabled:
+                continue
+            oid = k.split("/")[1]
+            order = conn.execute("SELECT state FROM orders WHERE order_id = ?", (oid,)).fetchone()
+            if order is None or order["state"] not in ("starting", "running", "paused",
+                                                       "finishing"):
+                continue
+            active = qs.get(conn, qs.key(oid, "tests"))
+            paused = qs.ci_timeout_prs(conn, oid)
+            if not active and not paused:
+                continue
+            run = qs.local_test_run(conn, oid, now=ts, cluster_home=root)
+            if run is None:
+                continue
+            found.append({"order_id": oid, **run})
+            if paused or run["state"] in ("timeout", "red"):
+                elapsed = (f" ({int(run['elapsed_s'])}s)"
+                           if run.get("elapsed_s") is not None else "")
+                last_line = next((ln.strip() for ln in reversed(run["tail"].splitlines())
+                                  if ln.strip()), "")
+                suffix = f": {last_line[:160]}" if last_line else ""
+                problems.append(
+                    f"order {oid}: PR #{run['pr']} local tests {run['state']}{elapsed}{suffix}")
+    except Exception as exc:  # noqa: BLE001 - a doctor reports what it cannot read
+        return [f"local tests unreadable: {type(exc).__name__}: {exc}"]
+    finally:
+        conn.close()
+    out["local_tests"] = found
+    return problems
+
+
+#: Seconds one read-only `gh` probe in `doctor` may take (bounded, no retry loop)
+GH_TIMEOUT_S = 10.0
+#: GitHub GraphQL error substring when `gh` cannot resolve a repository under the active identity
+REPO_RESOLVE_ERROR = "Could not resolve to a Repository"
+
+
+def _one_line(text: str, fallback: str, limit: int = 200) -> str:
+    flat = " ".join(ln.strip() for ln in text.splitlines() if ln.strip())
+    return flat[:limit] if flat else fallback
+
+
+def _run_gh(argv: list[str], env: Mapping[str, str], timeout: float = GH_TIMEOUT_S
+            ) -> tuple[int, str, str]:
+    """Run one read-only `gh` command with a bounded timeout; never raises"""
+    try:
+        p = subprocess.run(["gh", *argv], capture_output=True, text=True, env=dict(env),
+                           timeout=timeout)
+    except FileNotFoundError:
+        return 127, "", "gh not found on PATH"
+    except subprocess.TimeoutExpired:
+        return 124, "", f"timed out after {int(timeout)} s"
+    except OSError as exc:
+        return 126, "", str(exc)[:200]
+    return p.returncode, p.stdout, p.stderr
+
+
+def _gh_user(env: Mapping[str, str], timeout: float = GH_TIMEOUT_S
+             ) -> tuple[str | None, str | None]:
+    """The authenticated `gh` login from `gh api user` `(login, error)`; never raises"""
+    code, stdout, stderr = _run_gh(["api", "user"], env, timeout=timeout)
+    if code != 0:
+        return None, _one_line(stderr or stdout, f"exited {code}")
+    try:
+        data = json.loads(stdout)
+    except ValueError:
+        return None, "gh api user returned non-JSON"
+    login = data.get("login") if isinstance(data, dict) else None
+    if isinstance(login, str) and login:
+        return login, None
+    return None, "gh api user returned no login"
+
+
+def _gh_repos(out: dict[str, Any], path: Any) -> list[str]:
+    """`gh_repos`: check `gh repo view <repo>` for every distinct repo with an open
+    (non-terminal) order under `ghcmd.env()` and a short timeout. On failure, query
+    `gh api user` and report both repo and user as a problem line; never raised"""
+    try:
+        conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=LOCK_WAIT_S)
+    except sqlite3.Error as exc:
+        return [f"open order repos unreadable: {type(exc).__name__}: {exc}"]
+    try:
+        marks = ", ".join("?" for _ in graph.TERMINAL_ORDER)
+        rows = conn.execute(
+            f"SELECT DISTINCT repo FROM orders WHERE state NOT IN ({marks}) ORDER BY repo",
+            graph.TERMINAL_ORDER).fetchall()
+    except sqlite3.Error as exc:
+        return [f"open order repos unreadable: {type(exc).__name__}: {exc}"]
+    finally:
+        conn.close()
+    repos = [r[0] for r in rows if isinstance(r[0], str) and r[0]]
+    found: list[dict[str, Any]] = []
+    problems: list[str] = []
+    if not repos:
+        out["gh_repos"] = found
+        return problems
+    env = ghcmd.env()
+    user_checked = False
+    gh_user: str | None = None
+    gh_user_err: str | None = None
+    for repo in repos:
+        if repo.startswith("-") or not ghcmd._REPO.match(repo):  # noqa: SLF001
+            code, stdout, stderr = 1, "", f"bad repository name {repo!r}"
+        else:
+            code, stdout, stderr = _run_gh(["repo", "view", repo, "--json", "nameWithOwner"], env)
+        if code == 0:
+            found.append({"repo": repo, "ok": True, "user": None, "error": None})
+            continue
+        err = _one_line(stderr or stdout, f"exited {code}")
+        if not user_checked:
+            gh_user, gh_user_err = _gh_user(env)
+            user_checked = True
+        entry: dict[str, Any] = {"repo": repo, "ok": False, "user": gh_user, "error": err}
+        if gh_user is None and gh_user_err:
+            entry["user_error"] = gh_user_err
+        found.append(entry)
+        if gh_user is not None:
+            problems.append(
+                f"gh cannot access repo {repo} as user {gh_user} ({err}):"
+                " check GH_CONFIG_DIR / gh auth")
+        else:
+            why = (f"gh user unknown: {gh_user_err}" if gh_user_err == err
+                   else f"gh user unknown: {gh_user_err}; {err}")
+            problems.append(f"gh cannot access repo {repo} ({why}): check GH_CONFIG_DIR / gh auth")
+    out["gh_repos"] = found
+    return problems
+
+
+def _gh_repo_errors(out: dict[str, Any], path: Any) -> list[str]:
+    """`gh_repo_errors`: `queue_error` events at stage `gh` whose error mentions
+    `Could not resolve to a Repository` on open orders (deduplicated per order/repo);
+    never raised"""
+    try:
+        conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=LOCK_WAIT_S)
+    except sqlite3.Error as exc:
+        return [f"gh queue errors unreadable: {type(exc).__name__}: {exc}"]
+    try:
+        marks = ", ".join("?" for _ in graph.TERMINAL_ORDER)
+        rows = conn.execute(
+            "SELECT e.order_id, o.repo, e.ts, e.payload FROM events e"
+            " LEFT JOIN orders o ON o.order_id = e.order_id"
+            f" WHERE e.type = 'queue_error' AND (o.state IS NULL OR o.state NOT IN ({marks}))"
+            " ORDER BY e.id",
+            graph.TERMINAL_ORDER).fetchall()
+    except sqlite3.Error as exc:
+        return [f"gh queue errors unreadable: {type(exc).__name__}: {exc}"]
+    finally:
+        conn.close()
+    grouped: dict[tuple[str | None, str | None], dict[str, Any]] = {}
+    for oid, repo, ev_ts, raw in rows:
+        try:
+            payload = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, dict) or payload.get("stage") != "gh":
+            continue
+        err = payload.get("error")
+        if not isinstance(err, str) or REPO_RESOLVE_ERROR not in err:
+            continue
+        k = (oid, repo)
+        entry = grouped.get(k)
+        if entry is None:
+            grouped[k] = {"order_id": oid, "repo": repo, "count": 1,
+                          "last_ts": ev_ts, "error": err}
+        else:
+            entry["count"] += 1
+            entry["last_ts"] = ev_ts
+            entry["error"] = err
+    found = list(grouped.values())
+    problems: list[str] = []
+    for item in found:
+        oid, repo = item["order_id"], item["repo"]
+        if oid and repo:
+            label = f"order {oid} ({repo})"
+        elif oid:
+            label = f"order {oid}"
+        elif repo:
+            label = f"repo {repo}"
+        else:
+            label = "merge queue"
+        err_line = _one_line(item["error"], REPO_RESOLVE_ERROR, limit=160)
+        problems.append(f"{label}: gh queue_error ({item['count']}x): {err_line}")
+    out["gh_repo_errors"] = found
+    return problems
+
+
 def _when(age: float | None) -> str:
     return "never" if age is None else f"{age:.0f} s ago"
 
@@ -423,7 +912,7 @@ def render(r: dict[str, Any]) -> str:
         f"client loop {r['client_loop']['loop'] or '-'},"
         f" last tick {_when(r['client_loop']['age_s'])}",
     ]
-    lines += [f"process     {p['kind']} pid {p['pid']}"
+    lines += [f"process     {p['kind']} pid {p['pid'] if p['pid'] is not None else 'unknown'}"
               f" ({procs.short(p['commit'], p['version'])})" + (" STALE" if p["stale"] else "")
               for p in r.get("processes") or []]
     lines += [f"vendor      {v['name']}: " + (
@@ -433,6 +922,12 @@ def render(r: dict[str, Any]) -> str:
         else f"{v['cli']} not on PATH" if v["available"]
         else "not available yet" + (f" ({v['cli']} at {v['path']})" if v["found"] else ""))
         for v in r.get("vendors") or []]
+    for t in r.get("local_tests") or []:
+        elapsed = f" {int(t['elapsed_s'])}s" if t.get("elapsed_s") is not None else ""
+        lines.append(f"local tests {t['order_id']} PR #{t['pr']} {qs.short(t.get('sha'))}"
+                     f" {t['state']}{elapsed}")
+        for tl in (t.get("tail") or "").splitlines():
+            lines.append(f"            {tl}")
     lines += [f"problem: {p}" for p in r["problems"]] or ["no problems found"]
     return "\n".join(lines)
 

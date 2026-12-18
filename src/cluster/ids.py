@@ -11,7 +11,15 @@ from collections.abc import Callable
 
 #: v0 cuts every cluster from `main` and opens its PR to `main` (design 1, 3.10)
 DEFAULT_BRANCH = "main"
-PREFIXES = {"cluster": "k-", "task": "t-", "question": "q-", "edge": "e-", "session": "s-"}
+PREFIXES = {
+    "cluster": "k-",
+    "task": "t-",
+    "question": "q-",
+    "edge": "e-",
+    "session": "s-",
+    "experiment": "exp-",
+    "judgement": "j-",
+}
 MAX_DRAWS = 1000
 
 Draw = Callable[[], str]

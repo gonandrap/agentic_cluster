@@ -1388,4 +1388,45 @@ def test_the_existing_report_fields_are_unchanged_golden(conn, tmp_path, cli, wi
 
     same(golden, now, "report")
     added_top = set(now) - set(golden)
-    assert added_top == {"cost", "vendor"}
+    assert added_top == {"cost", "vendor", "role_subclusters", "validation_contract"}
+    assert "subagents_folded" not in now and "subagents_folded" not in now["cost"]
+
+
+def test_agy_order_cost_folds_subagents_without_double_counting_or_false_gaps(
+        conn, tmp_path, cli, cluster_home):
+    """Decision S11: agy (`folded_in_parent`) reports `subagents_folded: true`, skips Claude
+    `<stem>/subagents/*.jsonl` even if files exist there, records no false missing-subagent
+    gaps, and reconciles cleanly in `report --orders`"""
+    f.order(conn, "o-agy", state="merged", vendor="agy")
+    t = f.transcript(tmp_path, "agy-w", f.prompt("go", 1) + f.call("a1", 2, inp=100, out=40))
+    # Even if a Claude-layout subagent file exists on disk, agy never scans or double-counts it
+    f.subagent(t, "stray", f.call("as1", 3, inp=500, out=200))
+    f.session(conn, "s-w", "worker", 1, t, order_id="o-agy", task="t-1", vendor="agy")
+    assert sessions.record_usage(conn, "s-w") is not None
+    assert subagents.Counter().tick(conn, time.time())["calls"] == 0
+    _client_state(cluster_home, {
+        "read_at": f.T0, "transcripts": {},
+        "orders": {"o-agy": {"project": "p", "by_model": _bucket((OPUS, _c())),
+                             "sessions": ["lead-1"]}}})
+
+    r = _report(cli, "o-agy")
+    assert r["subagents_folded"] is True
+    c = r["cost"]
+    assert c["subagents_folded"] is True
+    assert c["known_gaps"] == []
+    assert c["usd_complete"] is True
+    # Parent transcript tokens counted once; stray Claude subagent file ignored
+    assert c["roles"]["workers"]["own"]["usage"]["input"] == 100
+    assert c["roles"]["workers"]["subagents"]["usage"]["api_calls"] == 0
+    assert c["roles"]["workers"]["usage"]["input"] == 100
+    [sub_contrib] = [x for x in c["coverage"]["contributors"] if x["kind"] == "subagents"]
+    assert sub_contrib["status"] == "measured"
+    assert sub_contrib["subagents_folded"] is True
+    assert sub_contrib["gaps"] == []
+
+    code, listing = cli("report", "--orders", "--since", f.iso(0))
+    assert code == 0, listing
+    [o] = listing["orders"]
+    assert o["subagents_folded"] is True and o["known_gaps"] == []
+    assert listing["reconciliation"]["cluster"]["overall"]["balanced"] is True
+    assert listing["reconciliation"]["projects"]["overall"]["balanced"] is True

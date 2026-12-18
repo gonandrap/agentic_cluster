@@ -9,13 +9,14 @@ contents: every added field is picked by name below, never copied wholesale from
 """
 
 import json
+import re
 import shlex
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from .. import CONTRACT, db, harness, machines, status
+from .. import CONTRACT, db, exp_report, graph, harness, machines, phases, status, vendors
 from . import graph_read
 
 #: Spec 3.5 targets, used when a session's bundle cannot be read
@@ -25,11 +26,44 @@ RECONCILE_STALE_S = 120
 #: Terminal clusters still listed: every unpurged `failed`, and others this recent
 FINISHED_WINDOW_S = 24 * 3600
 FINISHED_MAX = 20
+EXPERIMENTS_MAX = 50
 EVENTS_TAIL = 40
 TEXT_MAX = 200
 TITLE_MAX = 120
+RATIONALE_MAX = 300
 #: Event payload fields the UI never forwards (a path into the user's transcripts)
 EVENT_HIDDEN = frozenset({"transcript_path"})
+#: Safe live session activity enums and bare tool-name pattern (no paths, args, or raw text)
+_SAFE_PHASES = frozenset({"idle", "waiting_model", "running_tool", "cancelling"})
+_SAFE_TOOL_NAME = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+
+
+def _safe_activity(raw: Any) -> dict[str, Any] | None:
+    """Pick only safe non-secret live phase fields (zero paths, args, or log text)"""
+    if not isinstance(raw, Mapping):
+        return None
+    phase = raw.get("phase")
+    if not isinstance(phase, str) or phase not in _SAFE_PHASES:
+        return None
+    raw_tool = raw.get("active_tool")
+    tool = (raw_tool if phase == "running_tool" and isinstance(raw_tool, str)
+            and _SAFE_TOOL_NAME.fullmatch(raw_tool) else None)
+    raw_since = raw.get("active_tool_since")
+    tool_since = (float(raw_since) if tool is not None and isinstance(raw_since, int | float)
+                  and not isinstance(raw_since, bool) else None)
+    raw_prog = raw.get("last_progress_at")
+    last_progress = (float(raw_prog) if isinstance(raw_prog, int | float)
+                     and not isinstance(raw_prog, bool) else None)
+    raw_rec = raw.get("silent_recoveries")
+    recoveries = (int(raw_rec) if isinstance(raw_rec, int) and not isinstance(raw_rec, bool)
+                  and raw_rec >= 0 else 0)
+    return {
+        "phase": phase,
+        "active_tool": tool,
+        "active_tool_since": tool_since,
+        "last_progress_at": last_progress,
+        "silent_recoveries": recoveries,
+    }
 
 TargetFor = Callable[[str | None, str], int | None]
 
@@ -114,17 +148,32 @@ def target_reader(cluster_home: Path) -> TargetFor:
 
 
 def _session_extra(row: sqlite3.Row, task_titles: dict[str, str], bundle: str | None,
-                   target_for: TargetFor) -> dict[str, Any]:
+                   target_for: TargetFor, *, resumes: int = 0,
+                   raw_usage: Any = None) -> dict[str, Any]:
     times = [t for t in (row["last_hook_at"], row["last_turn_at"], row["created_at"])
              if t is not None]
+    target = target_for(row["bundle"] or bundle, row["role"])
+    vendor = status.vendor_of(row)
+    usage = _json(row["usage"]) if raw_usage is None and row["usage"] is not None else raw_usage
+    respawns = row["respawns"]
     return {"task_id": row["task_id"],
             "task_title": _clip(task_titles.get(row["task_id"] or ""), TITLE_MAX),
             "parent_session_id": row["parent_session_id"],
-            "model": row["model"], "effort": row["effort"], "respawns": row["respawns"],
+            "model": row["model"], "effort": row["effort"], "respawns": respawns,
             "created_at": row["created_at"], "last_turn_at": row["last_turn_at"],
             "last_hook_at": row["last_hook_at"], "last_activity": max(times),
             "waiting_since": row["waiting_since"], "stalled_at": row["stalled_at"],
-            "start_context_target": target_for(row["bundle"] or bundle, row["role"])}
+            "start_context_target": target,
+            "capabilities": vendors.reporting_capabilities(vendor),
+            "metrics": vendors.normalize_usage(
+                vendor, usage,
+                start_context=row["start_context"],
+                start_context_target=target,
+                last_wake_calls=row["last_wake_calls"],
+                last_wake_reads=row["last_wake_reads"],
+                resumes=resumes,
+                respawns=respawns or 0,
+            )}
 
 
 def _pr_extra(row: sqlite3.Row) -> dict[str, Any]:
@@ -133,8 +182,68 @@ def _pr_extra(row: sqlite3.Row) -> dict[str, Any]:
             "created_at": row["created_at"], "updated_at": row["updated_at"]}
 
 
+def _order_wait(conn: sqlite3.Connection, o: sqlite3.Row, now: float) -> dict[str, Any] | None:
+    """`graph.order_wait` with sanitized PR URLs and clipped titles for UI display"""
+    wait = graph.order_wait(conn, o, now=now)
+    if wait is None:
+        return None
+    on: list[dict[str, Any]] = []
+    for entry in wait["on"]:
+        raw_url = entry.get("url")
+        url = safe_url(raw_url)
+        if url is None and raw_url is None and entry.get("main_pr") is not None:
+            url = _main_pr_url(conn, entry["order_id"], entry["main_pr"], {})
+        on.append({**entry, "title": _clip(entry.get("title"), TITLE_MAX), "url": url})
+    return {**wait, "on": on}
+
+
+def _blocked_by_orders(conn: sqlite3.Connection, oid: str) -> list[dict[str, Any]]:
+    """Active order-level blocking edges for `oid`, aggregated by target order"""
+    edges = graph.order_blocking_edges(conn, oid)
+    if not edges:
+        return []
+    grouped: dict[str, dict[str, Any]] = {}
+    for e in edges:
+        target = e.to_order or e.to_id
+        bucket = grouped.get(target)
+        if bucket is None:
+            bucket = {"kinds": set(), "paths": set(), "edge_count": 0}
+            grouped[target] = bucket
+        bucket["kinds"].add(e.kind)
+        bucket["paths"].update(e.paths)
+        bucket["edge_count"] += 1
+    out: list[dict[str, Any]] = []
+    for target, bucket in grouped.items():
+        row = conn.execute(
+            "SELECT order_id, title, state, main_pr FROM orders WHERE order_id = ?",
+            (target,),
+        ).fetchone()
+        pr = row["main_pr"] if row is not None else None
+        url: str | None = None
+        if pr is not None:
+            got = conn.execute(
+                "SELECT url FROM prs WHERE order_id = ? AND number = ?",
+                (target, pr),
+            ).fetchone()
+            if got is not None:
+                url = safe_url(got["url"])
+            else:
+                url = _main_pr_url(conn, target, pr, {})
+        out.append({
+            "order_id": target,
+            "title": _clip(row["title"], TITLE_MAX) if row is not None else None,
+            "state": row["state"] if row is not None else None,
+            "main_pr": pr,
+            "url": url,
+            "kinds": sorted(bucket["kinds"]),
+            "paths": sorted(bucket["paths"]),
+            "edge_count": bucket["edge_count"],
+        })
+    return out
+
+
 def _enrich_cluster(conn: sqlite3.Connection, c: dict[str, Any],
-                    target_for: TargetFor) -> None:
+                    target_for: TargetFor, now: float) -> None:
     """Add the UI's fields to one `status` cluster object, in place; nothing of status's own
     values changes"""
     oid = c["order_id"]
@@ -165,9 +274,19 @@ def _enrich_cluster(conn: sqlite3.Connection, c: dict[str, Any],
         "paused_at": o["paused_at"], "updated_at": o["updated_at"],
         "lead_respawns": o["lead_respawns"], "main_pr_state": main_state,
         "main_pr_url": _main_pr_url(conn, oid, main_pr, prs),
+        "order_wait": _order_wait(conn, o, now),
+        "blocked_by_orders": _blocked_by_orders(conn, oid),
     })
+    c.pop("local_test_run", None)
     for s in c["sessions"]:
-        s.update(_session_extra(sessions[s["session_id"]], titles, o["bundle"], target_for))
+        if "activity" in s:
+            act = _safe_activity(s["activity"])
+            if act is not None:
+                s["activity"] = act
+            else:
+                s.pop("activity", None)
+        s.update(_session_extra(sessions[s["session_id"]], titles, o["bundle"], target_for,
+                                resumes=int(s.get("resumes") or 0), raw_usage=s.get("usage")))
     for t in c["tasks"]:
         row = tasks[t["task_id"]]
         pr = prs.get(t["pr"]) if t["pr"] is not None else None
@@ -182,7 +301,14 @@ def _enrich_cluster(conn: sqlite3.Connection, c: dict[str, Any],
                   "test_state": pr["test_state"] if pr else None,
                   "review_state": pr["review_state"] if pr else None})
         for s in t["sessions"]:
-            s.update(_session_extra(sessions[s["session_id"]], titles, o["bundle"], target_for))
+            if "activity" in s:
+                act = _safe_activity(s["activity"])
+                if act is not None:
+                    s["activity"] = act
+                else:
+                    s.pop("activity", None)
+            s.update(_session_extra(sessions[s["session_id"]], titles, o["bundle"], target_for,
+                                    resumes=int(s.get("resumes") or 0), raw_usage=s.get("usage")))
     questions = {q["question_id"]: q for q in conn.execute(
         "SELECT question_id, created_at, claimed_by, claimed_at FROM questions"
         " WHERE order_id = ?", (oid,))}
@@ -212,7 +338,10 @@ def _finished(conn: sqlite3.Connection, project: str, now: float) -> list[dict[s
         " ORDER BY updated_at DESC, rowid DESC LIMIT ?",
         (project, *terminal, now - FINISHED_WINDOW_S, FINISHED_MAX))
     return [{"order_id": r["order_id"], "cluster_id": r["cluster_id"],
-             "vendor": status.vendor_of(r), "title": _clip(r["title"], TITLE_MAX),
+             "vendor": status.vendor_of(r),
+             "role_subclusters": status.role_subclusters_of(r),
+             "validation_contract": status.validation_contract_of(r),
+             "title": _clip(r["title"], TITLE_MAX),
              "state": r["state"], "reason": r["reason"],
              "main_pr": r["main_pr"], "updated_at": r["updated_at"],
              "main_pr_url": _main_pr_url(conn, r["order_id"], r["main_pr"], {})}
@@ -244,8 +373,11 @@ def _needs_you(projects: dict[str, Any], now: float) -> list[dict[str, Any]]:
             every = c["sessions"] + [s for t in c["tasks"] for s in t["sessions"]]
             for s in every:
                 if s["stalled_at"] is not None and s["state"] not in ("ended", "lost"):
-                    found.append((3, {**base, "kind": "stalled", "session_id": s["session_id"],
-                                      "role": s["role"], "since": s["stalled_at"]}))
+                    item = {**base, "kind": "stalled", "session_id": s["session_id"],
+                            "role": s["role"], "since": s["stalled_at"]}
+                    if s.get("activity") is not None:
+                        item["activity"] = s["activity"]
+                    found.append((3, item))
             if c["state"] == "paused":
                 found.append((4, {**base, "kind": "paused", "since": c["paused_at"]}))
         for f in p["finished"]:
@@ -257,29 +389,159 @@ def _needs_you(projects: dict[str, Any], now: float) -> list[dict[str, Any]]:
     return [item for _, item in found]
 
 
+def _arm_main_pr_url(conn: sqlite3.Connection, order_id: str, main_pr: int | None) -> str | None:
+    if main_pr is None:
+        return None
+    row = conn.execute(
+        "SELECT url FROM prs WHERE order_id = ? AND number = ?",
+        (order_id, main_pr),
+    ).fetchone()
+    prs = {main_pr: row} if row is not None else {}
+    return _main_pr_url(conn, order_id, main_pr, prs)
+
+
+def _experiment_arm_view(conn: sqlite3.Connection, arm: dict[str, Any]) -> dict[str, Any]:
+    """Explicit allowlist projection for one experiment arm (Decision E14)"""
+    profile = arm["profile"]
+    cost = arm["cost"]
+    velocity = arm["velocity"]
+    quality = arm["quality"]
+    autonomy = arm["autonomy"]
+    judge = arm.get("judge")
+    raw_sub = profile.get("role_subclusters")
+    role_subclusters = (
+        {str(k): bool(v) for k, v in raw_sub.items()} if isinstance(raw_sub, Mapping) else {}
+    )
+    raw_phases = velocity.get("phases")
+    phases_net = {
+        name: raw_phases.get(name) if isinstance(raw_phases, Mapping) else None
+        for name in phases.PHASES
+    }
+    main_pr = profile.get("main_pr")
+    return {
+        "arm_name": arm["arm_name"],
+        "order_id": arm["order_id"],
+        "state": profile["state"],
+        "vendor": profile["vendor"],
+        "model": profile["model"],
+        "effort": profile["effort"],
+        "harness_label": _clip(profile["harness_label"], TITLE_MAX),
+        "bundle_ref": profile["bundle_ref"],
+        "bundle_hash_short": profile["bundle_hash_short"],
+        "role_subclusters": role_subclusters,
+        "validation_contract": profile["validation_contract"],
+        "main_pr": main_pr,
+        "main_pr_url": _arm_main_pr_url(conn, arm["order_id"], main_pr),
+        "usd_total": cost["usd_total"],
+        "usd_complete": bool(cost["usd_complete"]),
+        "working_s": velocity["working_s"],
+        "phases_net": phases_net,
+        "internal_prs": quality["internal_prs"],
+        "review_rounds": quality["review_rounds"],
+        "first_pass_rate": quality["first_pass_rate"],
+        "internal_findings": quality["internal_findings"],
+        "ci_red_repairs": quality["ci_red_repairs"],
+        "human_escalations": autonomy["human_escalations"],
+        "stalls": int(autonomy["stalls"]["count"]),
+        "guard_refusals": int(autonomy["guard_refusals"]["total"]),
+        "judge_rank": judge["rank"] if isinstance(judge, Mapping) else None,
+        "judge_mean_score": (
+            judge["rubric"]["mean"]
+            if isinstance(judge, Mapping) and isinstance(judge.get("rubric"), Mapping)
+            else None
+        ),
+        "external_bugs_total": (
+            judge["external_bugs"]["total"]
+            if isinstance(judge, Mapping) and isinstance(judge.get("external_bugs"), Mapping)
+            else None
+        ),
+        "external_bugs_blocker": (
+            judge["external_bugs"]["blocker"]
+            if isinstance(judge, Mapping) and isinstance(judge.get("external_bugs"), Mapping)
+            else None
+        ),
+    }
+
+
+def _judgement_view(j: Any) -> dict[str, Any] | None:
+    """Explicit allowlist projection for `latest_judgement` (Decision E14)"""
+    if not isinstance(j, Mapping):
+        return None
+    raw_ranking = j.get("ranking")
+    ranking = [str(x) for x in raw_ranking] if isinstance(raw_ranking, list) else None
+    return {
+        "judgement_id": j["judgement_id"],
+        "state": j["state"],
+        "judge_vendor": j["judge_vendor"],
+        "judge_model": j["judge_model"],
+        "winner_arm": j["winner_arm"],
+        "ranking": ranking,
+        "rationale": _clip(j.get("rationale"), RATIONALE_MAX),
+        "created_at": j["created_at"],
+    }
+
+
+def _experiment_view(conn: sqlite3.Connection, sc: dict[str, Any]) -> dict[str, Any]:
+    """Explicit allowlist projection for one N-arm experiment (Decision E14)"""
+    base_sha = sc.get("base_sha_short")
+    if not isinstance(base_sha, str):
+        raw_sha = sc.get("base_sha")
+        base_sha = raw_sha[:12] if isinstance(raw_sha, str) else ""
+    arms = [_experiment_arm_view(conn, a) for a in sc["arms"]]
+    return {
+        "exp_id": sc["exp_id"],
+        "project": sc["project"],
+        "repo": sc["repo"],
+        "title": _clip(sc["title"], TITLE_MAX),
+        "state": sc["state"],
+        "base_sha": base_sha[:12],
+        "winner_arm": sc["winner_arm"],
+        "created_at": sc["created_at"],
+        "decided_at": sc["decided_at"],
+        "arm_count": len(arms),
+        "arms": arms,
+        "latest_judgement": _judgement_view(sc.get("latest_judgement")),
+    }
+
+
+def _experiments(conn: sqlite3.Connection, cluster_home: Path, now: float) -> list[dict[str, Any]]:
+    """Allowlisted N-arm experiments list; returns `[]` safely on unmigrated v4 stores"""
+    if not status.has_table(conn, "experiments") or not status.has_table(conn, "experiment_arms"):
+        return []
+    if conn.execute("SELECT 1 FROM experiments LIMIT 1").fetchone() is None:
+        return []
+    scorecards = exp_report.list_scorecards(
+        conn, home_dir=cluster_home, now=now, limit=EXPERIMENTS_MAX, skip_errors=True,
+    )
+    return [_experiment_view(conn, sc) for sc in scorecards]
+
+
 def snapshot(conn: sqlite3.Connection | None, now: float, cluster_home: Path) -> dict[str, Any]:
     """The UI's one object, read in one snapshot; `conn` None means no store yet"""
     if conn is None:
         return {"ok": True, "contract": CONTRACT, "store": "missing", "snapshot_at": now,
                 "as_of": None, "last_reconcile": None, "reconcile_stale": True,
-                "projects": {}, "needs_you": [], "events": []}
+                "projects": {}, "needs_you": [], "events": [], "experiments": []}
     target_for = target_reader(cluster_home)
     with db.read(conn):
-        out = status._status(conn, None, None)  # noqa: SLF001 - inside our own snapshot
+        out = status._status(conn, None, None, cluster_home=cluster_home,  # noqa: SLF001
+                             include_local_tests=False)
         for name, p in out["projects"].items():
             for c in p["clusters"]:
-                _enrich_cluster(conn, c, target_for)
+                _enrich_cluster(conn, c, target_for, now)
             p["cap"] = None  # the cap lives in the client's config, not in the store
             p["held_orders"] = _held(conn, name)
             p["finished"] = _finished(conn, name, now)
             p["graph"] = graph_read.read_graph(conn, name)
         tail = conn.execute("SELECT * FROM events ORDER BY id DESC LIMIT ?",
                             (EVENTS_TAIL,)).fetchall()
+        experiments_list = _experiments(conn, cluster_home, now)
     as_of = out["as_of"]
     out.update({"store": "ok", "snapshot_at": now, "last_reconcile": as_of,
                 "reconcile_stale": as_of is None or now - as_of > RECONCILE_STALE_S,
                 "needs_you": _needs_you(out["projects"], now),
-                "events": [_event(r) for r in tail]})
+                "events": [_event(r) for r in tail],
+                "experiments": experiments_list})
     return out
 
 #: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,

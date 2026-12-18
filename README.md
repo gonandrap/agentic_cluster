@@ -17,9 +17,11 @@ A first real run of the cluster has been made on its own repository (agentic_clu
 uv tool install --force git+https://github.com/gonandrap/agentic_cluster@main
 ```
 
-`--force` replaces an installed copy. Needs `claude` and `gh` (logged in) on `PATH`. Over a
-running cluster, use `cluster upgrade` ("Upgrading" below): the services keep the old code until
-they restart.
+`--force` replaces an installed copy. Needs `claude` and `gh` (logged in) on `PATH`. On machines
+with multiple GitHub or Claude identities, export `GH_CONFIG_DIR`, `CLAUDE_CONFIG_DIR`, or
+`GH_HOST` before printing service units (see "Running the supervisor" below; secrets such as
+`GH_TOKEN` and `GITHUB_TOKEN` are never written into unit files). Over a running cluster, use
+`cluster upgrade` ("Upgrading" below): the services keep the old code until they restart.
 
 ## Running an order
 
@@ -44,7 +46,8 @@ cluster report --order <order_id>      # review telemetry: per PR, per round (--
                                        # (`client_lead`, docs/client.md "Lead cost") and
                                        # estimated list-price dollars (src/cluster/prices.toml)
 cluster doctor                         # read-only: schema, indexes, version, loop tick ages,
-                                       # GitHub reads of final PRs in the last hour (--json: gh_reads)
+                                       # GitHub reads of final PRs in the last hour (--json: gh_reads),
+                                       # gh repo visibility for open orders (--json: gh_repos, gh_repo_errors)
 cluster client inbox                   # questions for you, ready PRs, failures
 cluster ui                             # the local status page
 cluster client answer <qid> 'wait'     # e.g. a `ci_not_reported` question: wait or skip-check
@@ -97,15 +100,43 @@ Each order has `usd_total`, `coverage`, `known_gaps`, `usd_complete` and `estima
 
 ## Running the supervisor
 
-```
+Linux (`systemd --user`):
+
+```bash
 cluster supervisor run                 # the loop, in the foreground (one per CLUSTER_HOME)
 cluster supervisor unit > ~/.config/systemd/user/cluster-supervisor.service
 cluster client unit > ~/.config/systemd/user/cluster-client.service
-cluster ui unit > ~/.config/systemd/user/cluster-ui.service          # optional
+cluster ui unit > ~/.config/systemd/user/cluster-ui.service          # optional (add --port N for a non-default port)
 systemctl --user daemon-reload
 systemctl --user enable --now cluster-supervisor cluster-client   # your own step
 cluster supervisor stop-all [--order <id>]
 ```
+
+macOS (`launchd` / LaunchAgents):
+
+```bash
+mkdir -p "${CLUSTER_HOME:-$HOME/.cluster}/logs" ~/Library/LaunchAgents
+cluster supervisor unit --launchd > ~/Library/LaunchAgents/com.cluster.supervisor.plist
+cluster client unit --launchd > ~/Library/LaunchAgents/com.cluster.client.plist
+cluster ui unit --launchd --port 8791 > ~/Library/LaunchAgents/com.cluster.ui.plist   # optional
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.cluster.supervisor.plist
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.cluster.client.plist
+launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/com.cluster.supervisor.plist     # stop / unload
+```
+
+`--launchd` is rendering-only (it creates no directories or files and never calls `launchctl`).
+Each plist carries a deterministic `Label` (`com.cluster.<home-hash>.{supervisor,client,ui}`),
+the unit environment below, and log paths under `$CLUSTER_HOME/logs/`, so a second cluster home on
+the same machine does not collide (give its plist files distinct names and pass `--port N` to
+`cluster ui unit`). `cluster upgrade` is systemd-only.
+
+**Unit environment.** Each unit (systemd or `--launchd` plist) carries `CLUSTER_HOME`, `PATH`
+(captured when the unit is printed), and — when set and non-empty in the calling shell — the
+non-secret identity variables `GH_CONFIG_DIR`, `CLAUDE_CONFIG_DIR`, and `GH_HOST`. On machines with
+multiple GitHub or Claude identities, carrying those paths/host keeps the supervisor's `gh`, `git`,
+and `claude` calls on the same identity instead of silently falling back to the default profile.
+Secrets such as `GH_TOKEN`, `GITHUB_TOKEN`, API keys, and any unlisted variable are never written:
+a unit file is not a secret store.
 
 **A stop is graceful.** The units set `KillMode=mixed`: `systemctl --user stop` sends SIGTERM
 to the main process only. The supervisor finishes the stage in flight (its `git`, `gh` and

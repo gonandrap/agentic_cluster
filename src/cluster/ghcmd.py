@@ -25,6 +25,7 @@ import re
 import subprocess
 import time
 from collections.abc import Callable, Sequence
+from datetime import datetime
 from typing import Any
 
 from . import harness, interrupt
@@ -168,24 +169,46 @@ def json_call(argv: Sequence[str], *, repo: str, ok_codes: Sequence[int] = (0,))
         raise GhError(list(argv), 0, out, f"not JSON: {exc}") from exc
 
 
+#: Where a PR's head lives: every read of a PR carries them (`view`, `list_prs`)
+ORIGIN_FIELDS = "isCrossRepository,headRepositoryOwner"
+
 PR_FIELDS = ("number,state,url,title,body,baseRefName,headRefName,headRefOid,mergeCommit,"
-             "statusCheckRollup")
+             "statusCheckRollup," + ORIGIN_FIELDS)
+
+
+def same_repo(repo: str, pr: dict[str, Any]) -> bool:
+    """True only when GitHub says the PR's head is a branch of `repo` itself: not cross-
+    repository and its head owner is `repo`'s owner (without case, as GitHub compares).
+    A missing or malformed field is False: such a PR is never the cluster's"""
+    owner = pr.get("headRepositoryOwner")
+    login = owner.get("login") if isinstance(owner, dict) else None
+    return (pr.get("isCrossRepository") is False and isinstance(login, str) and bool(login)
+            and login.casefold() == repo.split("/")[0].casefold())
+
+
+def _with_origin(fields: str) -> str:
+    have = fields.split(",")
+    return ",".join([*have, *(f for f in ORIGIN_FIELDS.split(",") if f not in have)])
 
 
 def view(repo: str, number: int, fields: str = PR_FIELDS) -> dict[str, Any]:
     """The PR now; `headRefOid` and `statusCheckRollup` come from one read, so the checks are
-    the checks of that exact head"""
-    data = json_call(["pr", "view", str(int(number)), "--json", fields], repo=repo)
+    the checks of that exact head. `ORIGIN_FIELDS` are always read (`same_repo`)"""
+    data = json_call(["pr", "view", str(int(number)), "--json", _with_origin(fields)],
+                     repo=repo)
     if not isinstance(data, dict):
         raise GhError(["pr", "view"], 0, str(data), "unexpected output")
     return data
 
 
 def list_prs(repo: str, *, head: str, base: str, state: str = "open") -> list[dict[str, Any]]:
+    """The PRs from branch `head` of `repo` itself into `base`: `--head` matches a branch
+    name in any fork too, so a PR whose head is elsewhere (`same_repo`) is left out"""
     data = json_call(["pr", "list", "--head", head, "--base", base, "--state", state,
-                      "--json", "number,state,url,headRefName,baseRefName"], repo=repo)
+                      "--json", "number,state,url,headRefName,baseRefName," + ORIGIN_FIELDS],
+                     repo=repo)
     return [p for p in data or [] if p.get("headRefName") == head and
-            p.get("baseRefName") == base]
+            p.get("baseRefName") == base and same_repo(repo, p)]
 
 
 def merge_methods(repo: str) -> dict[str, bool]:
@@ -271,6 +294,24 @@ def required_checks(rollup: list[dict[str, Any]] | None, names: Sequence[str]
     failing = [n for n in names if states.get(n) == "fail"]
     waiting = [n for n in names if states.get(n) != "pass" and n not in failing]
     return ("red" if failing else "pending" if waiting else "green"), failing, waiting
+
+
+def _epoch(stamp: Any) -> float | None:
+    """An ISO-8601 time from GitHub (`2026-12-17T10:00:00Z`) as epoch seconds, else None"""
+    if not isinstance(stamp, str) or not stamp or stamp.startswith("0001-"):
+        return None
+    try:
+        return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def check_times(rollup: list[dict[str, Any]] | None) -> tuple[float | None, float | None]:
+    """(earliest `startedAt`, latest `completedAt`) of `statusCheckRollup` as epoch seconds,
+    None where no entry carries a readable one"""
+    starts = [t for t in (_epoch(i.get("startedAt")) for i in rollup or []) if t is not None]
+    ends = [t for t in (_epoch(i.get("completedAt")) for i in rollup or []) if t is not None]
+    return (min(starts) if starts else None), (max(ends) if ends else None)
 
 #: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
 #: and the PreToolUse hook then allows nothing (`hook.complete`)

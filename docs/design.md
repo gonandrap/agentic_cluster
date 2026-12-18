@@ -79,7 +79,7 @@ will). So `pause` then `resume` is accepted at once, and nothing after a pending
 
 | Verb | Arguments | Mode | Effect |
 |---|---|---|---|
-| `push` | `--order-id --project --repo <owner/name> --default-branch <name> --title --brief <text or @file>` `[--kind work\|review] [--pr <n>] [--depends-on <order_id,...>] [--model] [--effort] [--ci-check <name>]... [--test-cmd <cmd>] [--ci-timeout <min>] [--bundle <name@version>] [--vendor <name>]` | S | Order `held`. `@file` is read at push and its content stored (UTF-8, at most 64 KiB). Rejects `no_ci` (neither CI flag), `cycle`, `bad_args`, `bad_bundle`, `unknown_vendor` (a vendor this install cannot run, docs/vendors.md; default `claude`), `bad_effort` (`--effort` not one the vendor takes). `--vendor` is part of `args_hash` only when given and not `claude`, so an older push replays with its hash. Each `--depends-on` must name an order already pushed, in the same project, not `cancelled` or `failed` (else `bad_args`). `--default-branch` is recorded; no generated branch may contain it (3.1); the supervisor fails the cluster at `starting` if the repository's default branch differs (`default_branch_mismatch`). |
+| `push` | `--order-id --project --repo <owner/name> --default-branch <name> --title --brief <text or @file>` `[--kind work\|review] [--pr <n>] [--depends-on <order_id,...>] [--model] [--effort] [--role-model <role>=<model>]... [--role-effort <role>=<effort>]... [--ci-check <name>]... [--test-cmd <cmd>] [--ci-timeout <min>] [--bundle <name@version>] [--vendor <name>]` | S | Order `held`. `@file` is read at push and its content stored (UTF-8, at most 64 KiB). Rejects `no_ci` (neither CI flag), `cycle`, `bad_args`, `bad_bundle`, `unknown_vendor` (a vendor this install cannot run, docs/vendors.md; default `claude`), `bad_effort` (`--effort` not one the vendor takes). `--role-model`/`--role-effort` set one role's model/effort over `--model`/`--effort` (docs/client.md, "The order file"): an unknown role, a malformed or repeated role, or a model the vendor cannot take is `bad_args`, an effort it does not take `bad_effort`. `--vendor` is part of `args_hash` only when given and not `claude`, and the per-role flags only when given, so an older push replays with its hash. Each `--depends-on` must name an order already pushed, in the same project, not `cancelled` or `failed` (else `bad_args`). `--default-branch` is recorded; no generated branch may contain it (3.1); the supervisor fails the cluster at `starting` if the repository's default branch differs (`default_branch_mismatch`). |
 | `release` | `<order_id>` | S | `held` to `starting`; the supervisor sets it up. |
 | `answer` | `<question_id> <text> [--project p]` | S | `--project` (client or lead): refused, nothing recorded, with `wrong_project` when the question's order is in another project. Answers a question owned by `client` (`cluster client answer` also takes `--text-file <path or ->`). A question the client already answered (an interim `wait`) takes another answer as a follow-up (refused on a `held` or ended order, as `send`): on a `ci_not_reported` question it replaces the answer and the queue handles it as a first answer (`skip-check` under the same rules); on any other, it is mailed to the asker (to the lead once the asker ended) and the question stays answered; `client_feedback` (`follow_up`). |
 | `send` | `<order_id> <text>` | S | Message to the lead (delivered A); the same delivery mid-round review feedback uses. Step 10. |
@@ -89,7 +89,7 @@ will). So `pause` then `resume` is accepted at once, and nothing after a pending
 | `purge` | `<order_id>` | A | Deletes what a `failed` cluster kept. Step 9. |
 | `status` | `[--project p] [--order id]` | read | See 2.5. |
 | `report` | `--order <id>` | read | One order's review-efficiency telemetry (2.5): a table per PR and a table per round, then the order's totals; `--json` prints the same data as `{ok, order_id, title, state, main_pr, prs, rounds, totals}`, plus, additive, `sessions`, `waiting` (the wait on other orders under way, as `status`'s, or null), `order_waits` (the ended ones: `{since, until, waited_s, paused_s, edges, on, reason}`; one that cleared but whose end the queue has not recorded yet is listed as ended when it cleared) and `waited_on_orders_s` (their sum plus the one under way: its own number, never folded into the review durations; paused time never counts), `client_lead`, `client_lead_project` and `prices` (2.5 "Client lead", "Estimated dollars"), and `cost` (the order's cost object, 2.5 "Order cost"). Works for finished and cleaned-up orders. Per PR: wait (opened -> first review start), review time (sum over its reviews of verdict - start), repair (the review repair: sum over its failed reviews of verdict -> next review start), all three gross (paused time included, their meaning unchanged), and, additive, the review time and review repair net of paused time with the paused part apart; per round and order those summed, and the first-pass rate; `cost.phases` splits the order's life into phases net of pauses, the CI repair of the PR to the default branch among them (2.5 "Order phases"); `--help` defines each. Additive, read-only: `--orders --since <iso\|duration> [--until <iso\|duration>] [--project p]` lists every order pushed in [since, until) as `{ok, since, until, project, prices, orders: [cost object], reconciliation}` (2.5 "Order cost"); without `--json` a table, one row per order. `--since`/`--until`/`--project` without `--orders`, `--orders` without `--since`, an unreadable time or `--until` before `--since` are `bad_args`. Additive: `phase_aggregates` (2.5 "Order phases"), printed after the table. |
-| `doctor` | `[--json]` | read | A read-only look at this home: `home`, the store's `schema_version` (and the one this code runs), `indexes` (expected and missing), the installed `version` and `commit` (when installed from git), the supervisor's last tick (`meta.as_of`) and the client loop's (`client/state.json`), each with its age, `order_waits` (orders held at `finishing` by another order for the client's `wait_minutes`, default 15, or longer: as `inbox`'s `waiting`), additive `stalls` (orders `running` or `finishing`, not paused nor held in place, with no progress for the client's `stall_minutes`, default 30, of unpaused time: `{order_id, project, title, state, since, minutes, waiting_on, detail}`, 3.10 "Stalls"; null without a readable store), additive `owner_waits` (orders in `ready_for_main` whose PR to the default branch waits on the owner's merge, not a stall nor a problem: `{order_id, project, title, main_pr, url, since, minutes}`, `since` when it entered the state, `minutes` unpaused; null without a readable store), additive `processes` (the live `supervisor run`, `client run` and `ui` processes of this home, `{kind, pid, version, commit, started_at, stale}`, 3.2 "Which code runs"; one problem line per `stale` one, which runs other code than the installed package), additive `guard_unknown` (orders whose push guard could not look `guard_unknown_after` ticks in a row, 3.2: `{order_id, count, since, detail}`, a problem line each; null without a readable store), additive `gh_reads` (the supervisor's GitHub reads of the last hour by state and trigger) and `final_read_failing` (orders whose read of the PR to the default branch has failed in a row for an hour: `{order_id, pr, state, since, fails, error}`, a problem line each until a read answers; null without a readable store), and `problems` (one line per such wait too: the blocking order, its PR, and that the PR's merge clears it; one `stalled: ...` line per stall, naming what it waits on). The store is opened read-only (`mode=ro`), never created or migrated; as any reader of a WAL store, SQLite may create its `-wal`/`-shm` files. A corrupt or locked store, a bad `as_of`, a missing home or unreadable client state are `problems` lines, never a crash: it exits 0 (ran, reports what it found). |
+| `doctor` | `[--json]` | read | A read-only look at this home: `home`, the store's `schema_version` (and the one this code runs), `indexes` (expected and missing), the installed `version` and `commit` (when installed from git), the supervisor's last tick (`meta.as_of`) and the client loop's (`client/tick.json`, or an older loop's `client/state.json`), each with its age, `order_waits` (orders held at `finishing` by another order for the client's `wait_minutes`, default 15, or longer: as `inbox`'s `waiting`), additive `stalls` (orders `running` or `finishing`, not paused nor held in place, with no progress for the client's `stall_minutes`, default 30, of unpaused time: `{order_id, project, title, state, since, minutes, waiting_on, detail}`, 3.10 "Stalls"; null without a readable store), additive `owner_waits` (orders in `ready_for_main` whose PR to the default branch waits on the owner's merge, not a stall nor a problem: `{order_id, project, title, main_pr, url, since, minutes}`, `since` when it entered the state, `minutes` unpaused; null without a readable store), additive `processes` (the live `supervisor run`, `client run` and `ui` processes of this home, `{kind, pid, version, commit, started_at, stale}`, 3.2 "Which code runs"; one problem line per `stale` one, which runs other code than the installed package), additive `guard_unknown` (orders whose push guard could not look `guard_unknown_after` ticks in a row, 3.2: `{order_id, count, since, detail}`, a problem line each; null without a readable store), additive `gh_reads` (the supervisor's GitHub reads of the last hour by state and trigger) and `final_read_failing` (orders whose read of the PR to the default branch has failed in a row for an hour: `{order_id, pr, state, since, fails, error}`, a problem line each until a read answers; null without a readable store), and `problems` (one line per such wait too: the blocking order, its PR, and that the PR's merge clears it; one `stalled: ...` line per stall, naming what it waits on). The store is opened read-only (`mode=ro`), never created or migrated; as any reader of a WAL store, SQLite may create its `-wal`/`-shm` files. A corrupt or locked store, a bad `as_of`, a missing home or unreadable client state are `problems` lines, never a crash: it exits 0 (ran, reports what it found). |
 | `events` | `--after <id> [--limit n] \| --tail <n>` `[--project p] [--order id]` | read | Events in id order. `--project` / `--order`: only matching events; when fewer than `--limit` matched, `next_after` is the newest id looked at. `--tail n`: the last n matching events, oldest first, and `next_after` = the newest event id (continue with `--after`). |
 | `inbox` | `[--project p] [--order id]` | read | Client-owned open questions, `ready_for_main`, `failed`, `stalled`, `learning` without a `learn_cmd`; every row carries its `project`. Additive: `held` (each held order and why, as `status`'s `held_why`), `paused` (live orders a pause holds, as `status`'s `pause`), `waiting` (orders held at `finishing` by another order for `wait_minutes` or longer, docs/client.md: `{order_id, project, title, minutes}` plus `status`'s `waiting`, `detail` naming the blocking order, its PR and what clears it), `stalled` rows with `reason: reopen_idle` or `worker_idle` (3.11), `review_stuck` (`pr, head_sha, redrives, minutes`) or `turn_error` (`redrives, error`) (3.10), a stalled session's row with `minutes` (silent that long, unpaused time only), `stalls` (as `doctor`'s), `client_loop` (the thin client's last tick and the settings it runs with, `wait_minutes` and `stall_minutes` among them) and `loop_down` when that tick is too old (docs/client.md). The flags narrow every list. Step 13. |
 
@@ -158,6 +158,7 @@ Envelope: `id, ts, contract, type, project, order_id, cluster_id`.
 | `learning` | `session_id, text` |
 | `stalled` | `session_id, minutes, reason` (`stalled`, `blocked`, `reopen_idle`, `worker_idle`, additive `review_stuck`, `turn_error`), `role, task_id`; `surfaced: true` on the second; `reopen_idle` (3.11, once per reopen): also `reopens, branch, from_pr`; `worker_idle` (3.11, once per idle turn of a running task's worker); `review_stuck` (3.10, once per PR head past its re-drives): also `pr, head_sha, redrives, why`; `turn_error` (3.10, once per session past its error re-drives): also `redrives, error`. `minutes` counts unpaused time only |
 | `stall_cleared` | additive: the end of a `blocked` / `stalled` flag episode (`sessions._watch`): `session_id, role, task_id, reason, since` (the flag's `stalled` event time), `last_seen` (last seen flagged), `until` (first seen not), `why` (`activity`, `unblocked`, `session_gone`, `not_live`, `resting`, `usage_limit`, `lead_waiting`, `superseded`, `restart`, `order_paused`), `end_estimated` (a restarted supervisor guessed the end: the report keeps its time apart, never in blocked / stalled). Read only by the report; changes no decision; consumers that do not know it ignore it |
+| `turn_recovery` | additive: an agy holder recovered a silent turn (docs/vendors.md 4.1): `session_id, role, task_id, action` (`cancel`: `session/cancel` sent, then a prompt to continue; `restart`: agy did not answer the cancel and was ended, `agy_unresponsive`), `quiet_s` (seconds without progress from agy), `limit_s` (the limit it passed, doubled per recovery of the same silence), `attempt`, `turn`. Not progress for stall detection. Consumers that do not know it ignore it |
 | `claude_unscoped` | additive: a `claude --bg` call from inside a cluster unit ran without a scope of its own (`unit, reason`): a Claude Code daemon it starts lives in that unit and dies with its next stop, with every session it hosts. `cluster doctor` reports it until a later call gets its scope; `cluster upgrade` refuses while such a process is live (design 3.2 "Upgrading while sessions work"). Consumers that do not know it ignore it |
 | `review_redrive` | additive (3.10 "Review re-drive"): `task_id, pr, head_sha, session_id` (the reviewer that would not act), `action` (`woken`: mailed its assignment; `respawned`: ended, a fresh reviewer spawned), `reason` (`resumed`: idle since before the order's last resume; `api_error`; `usage_limit` (one whose reset passed); `idle`; `ended`, `lost`: gone without a verdict), `detail, redrives` (the count for this head, this one included) |
 | `final_read_failing` | additive (3.10 "Reading the PR to `main`"): `pr, state, since, fails, error`: the supervisor's read of the PR to the default branch has failed in a row for an hour (`queue.READ_FAIL_REPORT_S`); once per streak; `cluster doctor` lists the order under `final_read_failing` with a problem line until a read answers |
@@ -679,7 +680,7 @@ project and the identity per project and overall. `report --order`'s `client_lea
 $CLUSTER_HOME/
   cluster.db  supervisor.lock  supervisor.log  client.lock  client.toml
   prices.toml       # optional: replaces the shipped list-price table (2.5 "Estimated dollars")
-  client/state.json client/lead_calls.jsonl   # the thin client's own state (docs/client.md)
+  client/state.json client/tick.json client/lead_calls.jsonl   # the thin client's own state (docs/client.md)
   bundles/<name>/<version>/{manifest.json, agents/*.md}
   hooks/session/pre-push   hooks/supervisor/pre-push
   clusters/<cluster_id>/
@@ -701,7 +702,7 @@ recorded `default_branch` (never an assumed `main`); a test covers it.
 | Table | Columns |
 |---|---|
 | `meta` | `key` PK, `value` (`schema_version`, `as_of`; the merge queue's `queue/<id>/...` keys: lease, PR being taken, intents, merge method, local-tests opt-in and the running test command, reviewed head per PR, `ci_timeout` pauses, `ci_not_reported` questions, skipped checks and `ci_absent_minutes`, re-sync interval and last re-sync, things told once, sync request, repair brief, a reopen request `queue/<task_id>/reopen`, 3.11 (with `idle_noticed_at` once its idle notice went out), a wait on other orders under way `queue/<order_id>/order_wait` `{since, edges, on}`, 2.5; additive, 3.10: a review's re-drives `queue/<order_id>/redrive/<pr>` `{sha, n, at, since, session_id, why, escalated_at, minutes, total}`, a queued PR's last CI read `queue/<order_id>/ci_poll/<pr>`, the taken PR's last read while its review is pending `queue/<order_id>/review_read` `{run, pr, task_id, at, head, task_head, base, review}`, a replacement reviewer owed `owed` in the re-drive record, a session's error re-drives `supervisor/<session_id>/redrive` `{turn, n, at, error, told}`; additive, 2.5 "Subagents of cluster sessions": an order's subagent counter `subagents/<order_id>` and its counted ids `subagents/<order_id>/seen/<v>`) |
-| `orders` | `order_id` PK, `cluster_id` UNIQUE, `args_hash, project, repo, kind, pr, title, brief, depends_on, ci_checks, test_cmd, ci_timeout_min, model, effort, bundle, default_branch, state, reason, lead_respawns, main_pr, main_pr_head, synced_main_sha` (last `main` merged in), `created_at, released_at, paused_at` (deadline shift on resume), `cleaned_at` (cleanup done), `updated_at`, `vendor` (version 2, default `claude`); index (`project, state, created_at`) |
+| `orders` | `order_id` PK, `cluster_id` UNIQUE, `args_hash, project, repo, kind, pr, title, brief, depends_on, ci_checks, test_cmd, ci_timeout_min, model, effort, bundle, default_branch, state, reason, lead_respawns, main_pr, main_pr_head, synced_main_sha` (last `main` merged in), `created_at, released_at, paused_at` (deadline shift on resume), `cleaned_at` (cleanup done), `updated_at`, `vendor` (version 2, default `claude`), `role_models, role_efforts` (version 3: JSON `{role: value}`, NULL when none); index (`project, state, created_at`) |
 | `tasks` | `task_id` PK, `order_id, kind, title, brief, state, reason, branch, asked_from` (state `asking` returns to), `pr, delivered_at` (queue order), `created_at, updated_at` |
 | `edges` | `edge_id` PK, `project, kind, from_type, from_id, to_type, to_id, paths, state, reason, created_at` |
 | `sessions` | `session_id` PK, `name` UNIQUE, `claude_session_id, short_id, order_id, task_id, role, parent_session_id, cwd, settings_path, transcript_path, state, start_context, last_wake_calls, last_wake_reads, usage, last_turn_at` (Stop), `bundle, model, effort` (what it ran with), `respawns, last_hook_at` (any hook: stall detection), `transcript_offset` (bytes of the transcript already counted), `events_after` (the lead's `wait` cursor), `events_after_at` (when it last advanced: the unread fallback), `waiting_since` (an unfinished `cluster wait`), `stopped_at` (stop confirmed by us: resume guard 3), `stalled_at, created_at`, `vendor` (version 2: the order's, copied at insert) |
@@ -792,9 +793,9 @@ stage, 60 s after it, once per such turn and `review_redrives` times per session
 starts before the reset time the CLI printed, else a backoff from 5 minutes doubling to an hour. The supervisor
 lifts a usage-limit pause itself; the others wait for the user's `resume`. In a state with no
 edge to `paused` the order is held in place instead (2.1 `pause`), as are guard-tamper pauses.
-`cluster pause` on an order already paused for `usage_limit` or `guard_unavailable` is accepted
-and makes it a `client_pause`: no automatic resume lifts it and nothing of it is woken; only
-`cluster resume` does.
+`cluster pause` on an order already paused for `usage_limit`, `guard_unavailable` or
+`agy_verifying` is accepted and makes it a `client_pause`: no automatic resume lifts it and
+nothing of it is woken; only `cluster resume` does.
 
 **Safety fuse** (a brake on runaway totals, not a limit on parallel agents): an order past
 `max_sessions_per_order` sessions ever started (default 60) or `max_hours` of wall time in
@@ -805,7 +806,12 @@ no free-form options field); 0 turns a limit off.
 
 **The hook path never fails open.** At start the supervisor resolves `cluster` to an absolute,
 executable path (the running one, else `PATH`) and writes that path into every hook command; the
-unit carries it and the `PATH` captured when the unit was printed, nothing else. Before anything
+unit carries it, `CLUSTER_HOME`, the `PATH` captured when the unit was printed, and — when set
+and non-empty in the caller's environment — the non-secret identity allowlist (`GH_CONFIG_DIR`,
+`CLAUDE_CONFIG_DIR`, `GH_HOST`) so machines with multiple GitHub or Claude identities run the
+service under the intended config directories/host instead of silently using the default identity.
+Nothing else of the environment is written: secrets such as `GH_TOKEN` and `GITHUB_TOKEN`, and any
+unlisted variable, never land in a unit file. Before anything
 is spawned it runs the composed PreToolUse hook command twice in a throwaway home: a harmless
 call must exit 0, a push to the default branch must exit 2; else it refuses to run. The
 PreToolUse command itself fails closed: any exit but the hook's own 0 and 2 (126/127 above all:
@@ -828,8 +834,17 @@ its steps, gives the queue threads in flight `stop_grace_s` (20 s) and exits 0; 
 crash-safe, so the next start picks up where it stopped. The units (`cluster supervisor unit`,
 `cluster client unit`, `cluster ui unit`) set `KillMode=mixed`: systemd sends SIGTERM to the main
 process only, and SIGKILL to what is left of the unit only after the main process exited or
-`TimeoutStopSec` (180 s for the supervisor, 90 s for the client loop) ran out. Under the default
-`KillMode=control-group` every child got SIGTERM at once and died mid-step.
+`TimeoutStopSec` (180 s for the supervisor, 90 s for the client loop, 15 s for the UI) ran out.
+Under the default `KillMode=control-group` every child got SIGTERM at once and died mid-step.
+With `--launchd`, each unit verb renders a macOS LaunchAgent XML plist instead (rendering only:
+no `launchctl` calls and no directories or files created) with `Label`
+`com.cluster.<home-hash>.{supervisor,client,ui}` (8-char sha256 of resolved `$CLUSTER_HOME`),
+`ProgramArguments`, `EnvironmentVariables` (`CLUSTER_HOME`, `PATH`, and any non-empty variable on
+`units.IDENTITY_ENV`), `RunAtLoad = true`,
+`KeepAlive = true` for supervisor and client (`{SuccessfulExit: false}` for ui),
+`ThrottleInterval = 5`, `ExitTimeOut` matching `TimeoutStopSec` (180 / 90 / 15 s), and
+`StandardOutPath` / `StandardErrorPath` under `$CLUSTER_HOME/logs/` (`<unit>.out.log`,
+`<unit>.err.log`). All three unit verbs accept `--json`.
 
 **A child that did not finish is never a verdict.** A `git` or `gh` killed by a signal (exit −N,
 or 130/137/143 through a shell) or by its time limit (124) said nothing about the repository or
@@ -1379,7 +1394,12 @@ push); then back to `in_queue`.
 **To `main`** (`finishing`): every task terminal, predecessors merged; in `wt/_sync` merge
 `origin/main` into the cluster branch (a real merge commit), push fast-forward; on conflict, a
 `main_sync` task. Then `gh pr create --base main --head cluster/<id>` (once; an existing one is
-adopted, its title and body set from the lead's summary), and CI green on its head, which is the
+adopted, its title and body set from the lead's summary; only a PR whose head is a branch of
+the repository itself: `isCrossRepository` false and the head owner the repo's owner, a fork's
+same-named branch never counts, a read lacking the fields neither. A recorded PR that a read
+shows is not such a PR is forgotten, settles nothing, and from `ready_for_main` the order goes
+back to `finishing` (reason `foreign_pr`) to open its own. A task's PR is held to the same rule
+at `delivered` and at merge), and CI green on its head, which is the
 cluster branch (project CI runs on `pull_request`), else `running` with the lead told; then
 `ready_for_main`. The move back to `running` with reason `ci_red` writes the red watch (meta
 `queue/<order_id>/ci_red_watch`: `pr, since, polled_at, told`), which a pause and its resume
@@ -1570,8 +1590,8 @@ disables this hold), it releases the oldest `held` order, so releases never race
 do not pile up unmerged. `ready_for_main` still is not live (2.4); the hold is the client's own. It
 runs `notify_cmd` with one line per client event (2.3) and `learn_cmd` per `learning` (for Jarvis:
 `jarvis learn add --project <p> -- <text>`); the cluster never calls `jarvis`. The user works
-through `cluster inbox` and `cluster answer`. `client run` runs under its own user unit
-(`cluster client unit`, `KillMode=mixed`, `Restart=on-failure`); on SIGTERM it finishes the
+through `cluster inbox` and `cluster answer`. `client run` runs under its own user unit (`cluster client unit [--launchd] [--json]`, systemd
+`KillMode=mixed`, `Restart=on-failure`, or LaunchAgent plist); on SIGTERM it finishes the
 tick's step in flight, starts no later step and exits 0 (3.2 "A graceful stop").
 
 ## 5. The UI
@@ -1579,8 +1599,11 @@ tick's step in flight, starts no later step and exits 0 (3.2 "A graceful stop").
 `cluster ui [--port 8790] [--host 127.0.0.1]`: binds 127.0.0.1 (`--host` takes loopback addresses
 only); answers 421 unless `Host` is `127.0.0.1:<port>`, `localhost:<port>` or the bound address;
 GET only; renders `status` (2.5), each session's start context and last wake beside its target,
-and "as of". `cluster ui unit` prints a user unit for it; a ui left running after an install
-keeps the old code, which `cluster doctor` reports (3.2 "Which code runs").
+and "as of". `cluster ui unit [--port N] [--launchd] [--json]` prints a systemd user unit or
+macOS LaunchAgent plist for it (with `--port N`, `ExecStart` / `ProgramArguments` pass
+`--port N`; without `--port`, the flag is omitted and the server binds its 8790 default); a ui
+left running after an install keeps the old code, which `cluster doctor` reports (3.2 "Which
+code runs").
 
 ## 6. Safety: what is enforced and what is not
 

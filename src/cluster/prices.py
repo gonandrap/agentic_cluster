@@ -2,16 +2,18 @@
 """Estimated dollars from token counts per model (design 2.5 "Estimated dollars")
 
 The table is `prices.toml` next to this module (list prices, dated, with its source), replaced
-as a whole by `$CLUSTER_HOME/prices.toml` when that file exists. A price is USD per million
-tokens per token class: `input` (uncached), `output`, `cache_read`, `cache_write_5m`,
-`cache_write_1h`.
+as a whole by `$CLUSTER_HOME/prices.toml` when that file exists — or merged on top of the
+shipped table when the override sets `[meta] merge = true`. A price is USD per million tokens
+per token class: `input` (uncached), `output`, `cache_read`, and optional `cache_write_5m`,
+`cache_write_1h` (defaulting to `0.0` when omitted for implicit-cache vendors).
 
 `estimate(by_model)` is null, never a guess, when a model is not in the table, or when cache
 writes were counted without their 5m/1h split (their price is not known). A model id is looked
 up as written, then without a trailing date (`-20251001`) or bracketed suffix (`[1m]`).
-Everything here is an estimate at list prices: usage under a Claude plan is not billed this way.
+Everything here is an estimate at list prices: usage under a plan is not billed this way.
 """
 
+import math
 import re
 import tomllib
 from dataclasses import dataclass, field
@@ -22,7 +24,9 @@ from . import home
 
 FILE = "prices.toml"
 SHIPPED = Path(__file__).with_name(FILE)
-CLASSES = ("input", "output", "cache_read", "cache_write_5m", "cache_write_1h")
+REQUIRED_CLASSES = ("input", "output", "cache_read")
+OPTIONAL_CLASSES = ("cache_write_5m", "cache_write_1h")
+CLASSES = (*REQUIRED_CLASSES, *OPTIONAL_CLASSES)
 _SUFFIX = re.compile(r"(\[[^\]]*\])$|(-\d{8})$")
 
 
@@ -51,29 +55,56 @@ class Table:
                 "note": self.meta.get("note"), "file": self.source}
 
 
+def _valid_rate(v: Any) -> bool:
+    return (isinstance(v, int | float) and not isinstance(v, bool)
+            and math.isfinite(v) and v >= 0)
+
+
 def parse(raw: dict[str, Any], source: str = "") -> Table:
     models: dict[str, dict[str, float]] = {}
     for name, row in (raw.get("models") or {}).items():
         if not isinstance(row, dict):
             continue
-        vals = {k: row.get(k) for k in CLASSES}
-        if all(isinstance(v, int | float) and not isinstance(v, bool) and v >= 0
-               for v in vals.values()):
-            models[str(name)] = {k: float(v) for k, v in vals.items()}  # type: ignore[arg-type]
+        if not all(k in row and _valid_rate(row[k]) for k in REQUIRED_CLASSES):
+            continue
+        if not all(_valid_rate(row[k]) for k in OPTIONAL_CLASSES if k in row):
+            continue
+        models[str(name)] = {k: float(row[k]) if k in row else 0.0 for k in CLASSES}
     meta = raw.get("meta") if isinstance(raw.get("meta"), dict) else {}
     return Table(models, dict(meta or {}), source)
 
 
-def load(base: Path | None = None) -> Table:
-    """The price table: `$CLUSTER_HOME/prices.toml` if present, else the shipped one. A file
-    that cannot be read gives an empty table (every estimate null), never an error"""
-    override = (base or home.cluster_home()) / FILE
-    path = override if override.exists() else SHIPPED
+def _read_file(path: Path) -> Table | dict[str, Any]:
     try:
-        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+        return tomllib.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         return Table({}, {}, f"{path}: unreadable ({exc})")
-    return parse(raw, str(path))
+
+
+def load(base: Path | None = None) -> Table:
+    """The price table: `$CLUSTER_HOME/prices.toml` if present, else the shipped one. By default
+    an override replaces the whole table; when `[meta]` sets `merge = true`, its `[models.*]`
+    entries overlay the shipped table. A file that cannot be read gives an empty table (every
+    estimate null), never an error"""
+    override = (base or home.cluster_home()) / FILE
+    if not override.exists():
+        raw = _read_file(SHIPPED)
+        return raw if isinstance(raw, Table) else parse(raw, str(SHIPPED))
+    raw = _read_file(override)
+    if isinstance(raw, Table):
+        return raw
+    over = parse(raw, str(override))
+    if over.meta.get("merge") is not True:
+        return over
+    shipped_raw = _read_file(SHIPPED)
+    if isinstance(shipped_raw, Table):
+        return shipped_raw
+    shipped = parse(shipped_raw, str(SHIPPED))
+    return Table(
+        {**shipped.models, **over.models},
+        {**shipped.meta, **over.meta},
+        f"{override} (merged over {SHIPPED})",
+    )
 
 
 def model_cost(counts: dict[str, Any], price: dict[str, float]) -> float | None:

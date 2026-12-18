@@ -7,11 +7,21 @@ ci_checks, paths, usage, args, result, payload`. Times are REAL Unix seconds.
 Version 2 (docs/vendors.md): `orders.vendor` and `sessions.vendor`, the session CLI, `claude`
 for every row from before. A fresh store runs every migration in turn, so it ends with the
 same schema as a migrated one.
+
+Version 3 (docs/client.md, "The order file"): `orders.role_models` and `orders.role_efforts`,
+a model and an effort per role (JSON objects `{role: value}`), NULL for an order that names
+none, every row from before among them.
+
+Version 4: `orders.role_subclusters` (JSON `{role: bool}`, NULL when omitted) and
+`orders.validation_contract` (NULL when omitted or default `outer_owns_review`).
+
+Version 5 (docs/decisions/experiments.md): `orders.experiment_id`, `orders.base_sha`, and the
+`experiments`, `experiment_arms`, and `experiment_judgements` tables.
 """
 
 import sqlite3
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 5
 
 #: Version 1: every table the spec names, created in one migration
 V1: tuple[str, ...] = (
@@ -217,7 +227,74 @@ V2: tuple[str, ...] = (
     "ALTER TABLE sessions ADD COLUMN vendor TEXT NOT NULL DEFAULT 'claude'",
 )
 
-MIGRATIONS: dict[int, tuple[str, ...]] = {1: V1, 2: V2}
+#: Version 3: a model and an effort per role on the order (docs/client.md)
+V3: tuple[str, ...] = (
+    "ALTER TABLE orders ADD COLUMN role_models TEXT",
+    "ALTER TABLE orders ADD COLUMN role_efforts TEXT",
+)
+
+#: Version 4: per-role subcluster overrides and validation contract on the order
+V4: tuple[str, ...] = (
+    "ALTER TABLE orders ADD COLUMN role_subclusters TEXT",
+    "ALTER TABLE orders ADD COLUMN validation_contract TEXT",
+)
+
+#: Version 5: N-arm experiments, arms, blind judgements, and experiment/base_sha order columns
+V5: tuple[str, ...] = (
+    "ALTER TABLE orders ADD COLUMN experiment_id TEXT",
+    "ALTER TABLE orders ADD COLUMN base_sha TEXT",
+    "CREATE INDEX orders_experiment ON orders (experiment_id)",
+    """CREATE TABLE experiments (
+        exp_id         TEXT PRIMARY KEY,
+        project        TEXT NOT NULL,
+        repo           TEXT NOT NULL,
+        default_branch TEXT NOT NULL,
+        title          TEXT NOT NULL,
+        brief          TEXT NOT NULL,
+        base_sha       TEXT NOT NULL,
+        state          TEXT NOT NULL,
+        winner_arm     TEXT,
+        spec_hash      TEXT NOT NULL,
+        created_at     REAL NOT NULL,
+        released_at    REAL,
+        decided_at     REAL,
+        updated_at     REAL NOT NULL
+    )""",
+    "CREATE INDEX experiments_project_state ON experiments (project, state, created_at)",
+    """CREATE TABLE experiment_arms (
+        exp_id            TEXT NOT NULL,
+        arm_name          TEXT NOT NULL,
+        arm_order         INTEGER NOT NULL DEFAULT 0,
+        order_id          TEXT NOT NULL UNIQUE,
+        description       TEXT,
+        profile_json      TEXT NOT NULL,
+        harness_spec_json TEXT NOT NULL,
+        diff_stat_json    TEXT,
+        created_at        REAL NOT NULL,
+        PRIMARY KEY (exp_id, arm_name)
+    )""",
+    """CREATE TABLE experiment_judgements (
+        judgement_id   TEXT PRIMARY KEY,
+        exp_id         TEXT NOT NULL,
+        session_id     TEXT,
+        judge_vendor   TEXT NOT NULL,
+        judge_model    TEXT,
+        judge_effort   TEXT,
+        seed           INTEGER NOT NULL,
+        label_map_json TEXT NOT NULL,
+        state          TEXT NOT NULL,
+        winner_arm     TEXT,
+        ranking_json   TEXT,
+        scores_json    TEXT,
+        raw_json       TEXT,
+        error          TEXT,
+        created_at     REAL NOT NULL,
+        completed_at   REAL
+    )""",
+    "CREATE INDEX experiment_judgements_exp ON experiment_judgements (exp_id, created_at)",
+)
+
+MIGRATIONS: dict[int, tuple[str, ...]] = {1: V1, 2: V2, 3: V3, 4: V4, 5: V5}
 
 #: Indexes added within a schema version: no table or column changes, so the version stays and
 #: a store opens with or without them, by code from before or after. Each is created on open
@@ -241,6 +318,29 @@ def version(conn: sqlite3.Connection) -> int:
     return int(row[0]) if row else 0
 
 
+def _record_schema_too_new(conn: sqlite3.Connection, current: int, detail: str) -> None:
+    """Best-effort write of `$CLUSTER_HOME/run/schema-too-new.json` from the DB path.
+    Lazy-imports `procs` only on this error path so normal hook imports stay minimal;
+    never raises or masks `SchemaTooNew`."""
+    try:
+        rows = conn.execute("PRAGMA database_list").fetchall()
+        db_file = next((str(r[2]) for r in rows if len(r) >= 3 and r[1] == "main"), "")
+        if not db_file or db_file == ":memory:":
+            return
+        from pathlib import Path
+
+        from . import procs
+
+        procs.record_schema_too_new(
+            Path(db_file).parent,
+            store_schema=current,
+            code_schema=SCHEMA_VERSION,
+            detail=detail,
+        )
+    except Exception:  # noqa: BLE001 - best-effort marker, never masks SchemaTooNew
+        pass
+
+
 def migrate(conn: sqlite3.Connection) -> int:
     """Bring the store to SCHEMA_VERSION; safe to race, each step under BEGIN IMMEDIATE"""
     current = version(conn)
@@ -248,10 +348,16 @@ def migrate(conn: sqlite3.Connection) -> int:
         _ensure_indexes(conn)
         return current
     if current > SCHEMA_VERSION:
-        raise SchemaTooNew(f"store schema {current} is newer than this cluster ({SCHEMA_VERSION})")
+        detail = f"store schema {current} is newer than this cluster ({SCHEMA_VERSION})"
+        _record_schema_too_new(conn, current, detail)
+        raise SchemaTooNew(detail)
     conn.execute("BEGIN IMMEDIATE")
     try:
         current = version(conn)  # another process may have migrated while we waited
+        if current > SCHEMA_VERSION:
+            detail = f"store schema {current} is newer than this cluster ({SCHEMA_VERSION})"
+            _record_schema_too_new(conn, current, detail)
+            raise SchemaTooNew(detail)
         for target in range(current + 1, SCHEMA_VERSION + 1):
             for statement in MIGRATIONS[target]:
                 conn.execute(statement)

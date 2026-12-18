@@ -484,7 +484,8 @@ def _subagent_totals(conn: sqlite3.Connection, oid: str, session_rows: Iterable[
     usd: dict[str, float | None] = {}
     for s in session_rows:
         role = s["role"]
-        sub = subagents_of(subagents.session_view(state, s), table)
+        vendor = s["vendor"] if "vendor" in s.keys() else None
+        sub = subagents_of(subagents.session_view(state, s, vendor=vendor), table)
         per[s["session_id"]] = sub
         acc = usage.setdefault(role, _zero())
         usd.setdefault(role, 0.0)

@@ -8,7 +8,7 @@ import sys
 import pytest
 import rows
 
-from cluster import db
+from cluster import db, schema
 from cluster.errors import VerbError
 
 
@@ -512,7 +512,8 @@ def test_events_cursor_through_cli(cli):
 
 
 def test_too_new_schema_is_reported_not_crashed(cli, conn):
-    conn.execute("UPDATE meta SET value = '3' WHERE key = 'schema_version'")
+    conn.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'",
+                 (str(schema.SCHEMA_VERSION + 1),))
     code, out = cli("status")
     assert (code, out["ok"], out["error"]) == (4, False, "schema_too_new")
 
@@ -536,3 +537,120 @@ def test_human_output_and_subprocess_entry(cluster_home):
         capture_output=True, text=True, check=True).stdout
     assert json.loads(out)["state"] == "held"
     assert (cluster_home / "cluster.db").exists()
+
+
+# -- subcluster overrides & validation_contract (schema v4)
+
+
+def _push_ci(cli, order_id: str, *extra: str):
+    return push(cli, order_id, "--ci-check", "ci", *extra)
+
+
+def test_push_role_subcluster_and_validation_contract_flags(cli, conn):
+    code, out = _push_ci(cli, "o-sub", "--role-subcluster", "worker=true",
+                         "--role-subcluster", "integrator=false",
+                         "--validation-contract", "outer_owns_review")
+    assert code == 0, out
+    row = conn.execute(
+        "SELECT role_subclusters, validation_contract FROM orders WHERE order_id = 'o-sub'"
+    ).fetchone()
+    assert json.loads(row["role_subclusters"]) == {"integrator": False, "worker": True}
+    assert row["validation_contract"] is None  # default omitted in DB
+
+    # status --order and report --order expose both fields
+    code, st = cli("status", "--order", "o-sub")
+    assert code == 0
+    [c] = st["projects"]["p"]["clusters"]
+    assert c["role_subclusters"] == {"integrator": False, "worker": True}
+    assert c["validation_contract"] == "outer_owns_review"
+
+    code, rep = cli("report", "--order", "o-sub")
+    assert code == 0
+    assert rep["role_subclusters"] == {"integrator": False, "worker": True}
+    assert rep["validation_contract"] == "outer_owns_review"
+
+    # Order without flags defaults to {} and outer_owns_review
+    assert _push_ci(cli, "o-plain")[0] == 0
+    [c_plain] = cli("status", "--order", "o-plain")[1]["projects"]["p"]["clusters"]
+    assert c_plain["role_subclusters"] == {}
+    assert c_plain["validation_contract"] == "outer_owns_review"
+    rep_plain = cli("report", "--order", "o-plain")[1]
+    assert rep_plain["role_subclusters"] == {}
+    assert rep_plain["validation_contract"] == "outer_owns_review"
+
+
+@pytest.mark.parametrize("extra, needle", [
+    (["--role-subcluster", "worker"], "not <role>=true|false"),
+    (["--role-subcluster", "worker=yes"], "not <role>=true|false"),
+    (["--role-subcluster", "worker=True"], "not <role>=true|false"),
+    (["--role-subcluster", "worker=1"], "not <role>=true|false"),
+    (["--role-subcluster", "=true"], "not <role>=true|false"),
+    (["--role-subcluster", "coder=true"], "unknown role 'coder'"),
+    (["--role-subcluster", "worker=true", "--role-subcluster", "worker=false"],
+     "role 'worker' given twice"),
+    (["--validation-contract", "inner_owns_task_review"], "not available yet"),
+    (["--validation-contract", "bogus"], "validation_contract must be one of"),
+])
+def test_push_rejects_bad_subcluster_and_validation_contract_flags(cli, conn, extra, needle):
+    code, out = _push_ci(cli, "o-bad", *extra)
+    assert (code, out["error"]) == (2, "bad_args"), out
+    assert needle in out["detail"], out
+    assert conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0] == 0
+
+
+def test_push_rejects_subcluster_on_unsupported_vendor(cli, conn, monkeypatch, tmp_path):
+    import shutil
+
+    from cluster import harness, home, vendors
+
+    monkeypatch.setattr(vendors.get("claude"), "supports_subcluster", False)
+    # Order-level override rejected
+    code, out = _push_ci(cli, "o-no-sub", "--role-subcluster", "worker=true")
+    assert (code, out["error"]) == (2, "bad_args")
+    assert "claude" in out["detail"] and "does not support subclusters" in out["detail"]
+
+    # Explicit false is allowed
+    assert _push_ci(cli, "o-false-ok", "--role-subcluster", "worker=false")[0] == 0
+
+    # Bundle-level allow_subcluster=true rejected unless order overrides to false
+    bdir = tmp_path / "sub-bundle"
+    shutil.copytree(harness.DEFAULT_BUNDLE_DIR, bdir)
+    m = json.loads((bdir / "manifest.json").read_text())
+    m["name"], m["version"] = "subtest", "1"
+    m["roles"]["worker"]["allow_subcluster"] = True
+    (bdir / "manifest.json").write_text(json.dumps(m))
+    harness.add(bdir, home.cluster_home())
+
+    code, out = _push_ci(cli, "o-bundle-sub", "--bundle", "subtest@1")
+    assert (code, out["error"]) == (2, "bad_args")
+    assert "claude" in out["detail"] and "does not support subclusters" in out["detail"]
+
+    # Order overriding both worker and integrator (which inherits worker) to false succeeds
+    code, out = _push_ci(cli, "o-bundle-override", "--bundle", "subtest@1",
+                         "--role-subcluster", "worker=false",
+                         "--role-subcluster", "integrator=false")
+    assert code == 0, out
+
+
+def test_real_session_compose_applies_mode_a_and_resolved_subcluster(cli, conn):
+    from cluster import layout, orders, sessions
+
+    assert _push_ci(cli, "o-real", "--role-subcluster", "worker=true")[0] == 0
+    order = orders.order_row(conn, "o-real")
+    rows.task(conn, "t-0000000a", "running", order_id="o-real")
+    layout.task_worktree(order["cluster_id"], "t-0000000a").mkdir(parents=True, exist_ok=True)
+    lead_row = sessions._find_or_insert(  # noqa: SLF001
+        conn, order, "lead", None, "go", None, None, None)
+    worker_row = sessions._find_or_insert(  # noqa: SLF001
+        conn, order, "worker", "t-0000000a", "go", None, None, None)
+    lead_comp = sessions._compose(conn, lead_row, order, "cluster", None)  # noqa: SLF001
+    worker_comp = sessions._compose(conn, worker_row, order, "cluster", None)  # noqa: SLF001
+
+    assert "Agent" in lead_comp.settings["permissions"]["deny"]
+    assert "Agent" not in worker_comp.settings["permissions"]["deny"]
+    lead_prompt = json.loads(
+        lead_comp.flags[lead_comp.flags.index("--agents") + 1])["cluster-lead"]["prompt"]
+    worker_prompt = json.loads(
+        worker_comp.flags[worker_comp.flags.index("--agents") + 1])["cluster-worker"]["prompt"]
+    assert "outer_owns_review" in lead_prompt and "prefer coarser, cohesive tasks" in lead_prompt
+    assert "outer_owns_review" in worker_prompt and "enabled for this role" in worker_prompt

@@ -46,6 +46,17 @@ MANIFEST_KEYS = (
     "roles",
 )
 ROLE_KEYS = ("agent", "model", "effort", "deny_tools", "settings")
+OPTIONAL_ROLE_KEYS = ("allow_subcluster", "max_subagents_per_turn", "max_subagents_per_session")
+DEFAULT_MAX_SUBAGENTS_PER_TURN = 4
+DEFAULT_MAX_SUBAGENTS_PER_SESSION = 12
+DEFAULT_VALIDATION_CONTRACT = "outer_owns_review"
+SUPPORTED_VALIDATION_CONTRACTS = ("outer_owns_review",)
+UNAVAILABLE_VALIDATION_CONTRACTS = ("inner_owns_task_review",)
+#: Tools that must stay denied even when `allow_subcluster` enables `Agent` on Claude
+SUBCLUSTER_KEEP_DENIED = (
+    "AskUserQuestion", "EnterPlanMode", "EnterWorktree", "ExitWorktree",
+    "ListAgents", "ScheduleWakeup", "SendMessage", "Workflow",
+)
 
 #: Settings keys the cluster writes itself (first-class keys, 3.6), as dotted paths
 FIRST_CLASS_SETTINGS = {
@@ -117,6 +128,9 @@ SCRUB_ENV = (
     "CLAUDE_ENV_FILE", "CLUSTER_*", "ENV", "GIT_CONFIG_*", "GIT_DIR", "LD_AUDIT",
     "LD_PRELOAD", "PYTHONHOME", "PYTHONPATH", "PYTHONSTARTUP",
 )
+#: Always stripped by `scrub_env` unconditionally; kept separate from `SCRUB_ENV` so
+#: `Composed.unset` (and `tests/golden/launch-*.json`) stays unchanged when new flags are omitted
+ALWAYS_SCRUB_ENV = ("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS",)
 #: Agent-file frontmatter keys a role definition may carry; others could set a permission
 #: mode, register hooks or MCP servers, or fight the manifest's model and effort
 AGENT_KEYS = ("name", "description", "tools", "disallowedTools")
@@ -247,9 +261,10 @@ def guard_breaking_keys(settings: Any, where: str = "settings") -> list[str]:
 
 
 def scrub_env(base: Mapping[str, str]) -> dict[str, str]:
-    """`base` without the SCRUB_ENV names"""
-    exact = {n for n in SCRUB_ENV if not n.endswith("*")}
-    prefixes = tuple(n[:-1] for n in SCRUB_ENV if n.endswith("*"))
+    """`base` without the SCRUB_ENV and ALWAYS_SCRUB_ENV names"""
+    names = (*SCRUB_ENV, *ALWAYS_SCRUB_ENV)
+    exact = {n for n in names if not n.endswith("*")}
+    prefixes = tuple(n[:-1] for n in names if n.endswith("*"))
     return {k: v for k, v in base.items() if k not in exact and not k.startswith(prefixes)}
 
 
@@ -310,7 +325,7 @@ def _check_role(role: str, spec: Any, errors: list[str]) -> None:
         for key in ROLE_KEYS:
             if key not in spec:
                 errors.append(f"{where}: missing required key: {key}")
-    for key in sorted(keys - set(ROLE_KEYS)):
+    for key in sorted(keys - (set(ROLE_KEYS) | set(OPTIONAL_ROLE_KEYS))):
         errors.append(f"{where}: unknown key: {key}")
     if "agent" in spec:
         agent = spec["agent"]
@@ -328,19 +343,90 @@ def _check_role(role: str, spec: Any, errors: list[str]) -> None:
             errors.append(f"{where}.deny_tools: must be a list of tool names")
     if "settings" in spec:
         errors.extend(check_settings(f"{where}.settings", spec["settings"]))
+    if "allow_subcluster" in spec and not isinstance(spec["allow_subcluster"], bool):
+        errors.append(f"{where}.allow_subcluster: must be true or false")
+    for cap in ("max_subagents_per_turn", "max_subagents_per_session"):
+        if cap in spec and not (_is_int(spec[cap]) and spec[cap] > 0):
+            errors.append(f"{where}.{cap}: must be a positive integer")
 
 
 def resolve_roles(roles: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     """Each role's own entry; `{"inherit": "worker", ...}` is the worker's, with its own keys
-    on top"""
+    on top. Optional subcluster fields are always present (`allow_subcluster` defaults to None
+    so callers can distinguish omitted from explicit false; caps default to 4 and 12)"""
     out: dict[str, dict[str, Any]] = {}
     for role in ROLES:
         spec = dict(roles[role])
         if "inherit" in spec:
             base = dict(roles[spec.pop("inherit")])
             spec = {**base, **spec}
+        spec.setdefault("allow_subcluster", None)
+        spec.setdefault("max_subagents_per_turn", DEFAULT_MAX_SUBAGENTS_PER_TURN)
+        spec.setdefault("max_subagents_per_session", DEFAULT_MAX_SUBAGENTS_PER_SESSION)
         out[role] = spec
     return out
+
+
+def resolve_allow_subcluster(bundle_role: Mapping[str, Any],
+                             order_override: bool | None = None) -> bool:
+    """Effective `allow_subcluster` for one role: order override > bundle manifest > False"""
+    if order_override is not None:
+        return order_override
+    bundle_val = bundle_role.get("allow_subcluster")
+    if isinstance(bundle_val, bool):
+        return bundle_val
+    return False
+
+
+def validation_contract_error(value: str) -> str | None:
+    """Why `value` is not a supported `validation_contract` (None when valid)"""
+    if value in SUPPORTED_VALIDATION_CONTRACTS:
+        return None
+    if value in UNAVAILABLE_VALIDATION_CONTRACTS:
+        return (f"validation_contract {value!r} is not available yet; available: "
+                f"{', '.join(SUPPORTED_VALIDATION_CONTRACTS)}")
+    return f"validation_contract must be one of {', '.join(SUPPORTED_VALIDATION_CONTRACTS)}"
+
+
+def validation_contract_note(role: str, validation_contract: str | None,
+                             allow_subcluster: bool, *,
+                             worker_allow_subcluster: bool | None = None) -> str:
+    """Mode A (`outer_owns_review`) top-down prompt addendum for `role` (empty for reviewer)"""
+    contract = validation_contract or DEFAULT_VALIDATION_CONTRACT
+    if contract != "outer_owns_review" or role == "reviewer":
+        return ""
+    if role in ("worker", "integrator"):
+        if allow_subcluster:
+            sub = ("Subagents (`allow_subcluster`) are enabled for this role: use subagents only"
+                   " for codebase exploration, independent implementation slices, or targeted"
+                   " checks, never for code review.")
+        else:
+            sub = "Subagents (`allow_subcluster`) are disabled for this role."
+        return (
+            "\n## Validation contract\n"
+            f"Active validation_contract: `{contract}`.\n"
+            "- Run only the tests your change touches plus lint and typecheck (never the full"
+            " suite; CI runs it on your PR).\n"
+            "- Do NOT spawn a code-review subagent: the outer merge queue spawns a fresh cold"
+            " reviewer after CI passes.\n"
+            f"- {sub}\n"
+        )
+    if role == "lead":
+        if worker_allow_subcluster:
+            sub = ("Worker subclusters (`allow_subcluster`) are enabled: prefer coarser, cohesive"
+                   " tasks over micro-tasks so workers can parallelize internally without extra"
+                   " PR queue hops.")
+        else:
+            sub = ("Worker subclusters (`allow_subcluster`) are disabled: workers run as single"
+                   " sessions without internal subagents.")
+        return (
+            "\n## Validation contract\n"
+            f"Active validation_contract: `{contract}`.\n"
+            "- Never create review-only tasks: the outer merge queue spawns a fresh cold"
+            " reviewer after CI passes.\n"
+            f"- {sub}\n"
+        )
+    return ""
 
 
 def validate(manifest: Any, agents: Mapping[str, str | None] | None = None) -> list[str]:
@@ -617,6 +703,9 @@ class SessionContext:
     cluster_bin: str = "cluster"
     model: str | None = None   # the order's --model, over the role's
     effort: str | None = None  # the order's --effort, over the role's
+    allow_subcluster: bool | None = None
+    validation_contract: str | None = None
+    worker_allow_subcluster: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -658,7 +747,8 @@ class Composed:
 #: line, the agy hook's command line and launch (gate 2). The one source both vendors' guards
 #: read, so a Claude and an agy session have the same guarded places
 GUARD_FLAGS = {"--config-dir": "CLUSTER_CONFIG_DIR", "--claude-config-dir": "CLAUDE_CONFIG_DIR",
-               "--gh-config-dir": "GH_CONFIG_DIR", "--xdg-config-home": "XDG_CONFIG_HOME"}
+               "--gh-config-dir": "GH_CONFIG_DIR", "--xdg-config-home": "XDG_CONFIG_HOME",
+               "--codex-home": "CODEX_HOME"}
 
 
 @dataclass(frozen=True)
@@ -679,9 +769,18 @@ class VendorFacts:
     config_dirs: tuple[str, ...] = ()
     #: Guard inputs (`GUARD_FLAGS`) whose value is one more such configuration dir
     config_env: tuple[str, ...] = ()
+    #: Guard inputs (`GUARD_FLAGS`) whose value is one more of its home dirs (`vendor_dir`,
+    #: as `home_dirs`): the CLI's own variable for it (Codex's `CODEX_HOME`)
+    env_dirs: tuple[str, ...] = ()
+    #: Login files under each `env_dirs` value (`credentials`)
+    env_logins: tuple[str, ...] = ()
     #: Paths at a tree's top level the CLI loads configuration from (a name, or
     #: `<dir>/<name>`): created by no session while the CLI is installed (`vendor_config`)
     tree_roots: tuple[str, ...] = ()
+    #: Programs this CLI's tool shell runs itself as a file patch (Codex: `apply_patch`, its
+    #: patch format read from the argument or a here-document): every file the patch names is
+    #: a write, judged by the guard as one (`patch_programs`)
+    shell_patch: tuple[str, ...] = ()
     #: `SHELL_VARS` this CLI's sessions run without (its tools need none of them): left out
     #: of its shell's environment, and so never expanded by the guard for its sessions
     shell_scrub: tuple[str, ...] = ()
@@ -697,10 +796,16 @@ class VendorFacts:
     #: sessions only. Every other session may edit them; the CLI's holder refuses a tree
     #: holding one (agy: `vendor_files_in_tree`)
     session_roots: tuple[str, ...] = ()
+    #: Where the CLI saves the whole output of a tool call it cut short in the conversation:
+    #: a regex, matched whole, of a path relative to the session's own state dir
+    #: (`<cluster home>/<state_dirs[0]>/<cluster id>/<session id>/`). The one read under
+    #: `vendor_dir` a session of this CLI gets: Read only, of its own such file, exactly
+    #: (`guards.own_output`)
+    saved_output: str = ""
 
 
 #: Every vendor's facts, by vendor name (`vendors.KNOWN`). agy's are probed on 1.5.27
-#: (docs/vendors.md 4.4)
+#: (docs/vendors.md 4.4), codex's on 0.174.0
 VENDOR_FACTS = {
     "claude": VendorFacts(cli="claude", config_dirs=(".claude",),
                           config_env=("CLUSTER_CONFIG_DIR", "CLAUDE_CONFIG_DIR")),
@@ -712,7 +817,22 @@ VENDOR_FACTS = {
                        shell_scrub=("CLAUDE_CONFIG_DIR",),
                        text_args=(("pytest", ("-k", "-m")), ("py.test", ("-k", "-m")),
                                   ("make", ("",))),
-                       session_roots=(".claude/skills", ".gemini/skills", ".cursor/skills")),
+                       session_roots=(".claude/skills", ".gemini/skills", ".cursor/skills"),
+                       # "The tool's output was truncated ... You can find the full output
+                       # in a file at file://<this>" (agy 1.5.27, 1.5.28; docs/vendors.md 4.4)
+                       saved_output=(r"gemini/antigravity-cli/brain/[0-9a-f]{8}-[0-9a-f]{4}-"
+                                     r"[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/\.system_generated"
+                                     r"/steps/(?:0|[1-9][0-9]{0,5})/output\.txt")),
+    # codex-cli 0.174.0: `.codex` holds the login (`auth.json`), and a trusted project's
+    # configuration in a tree (the cluster runs no tree trusted; the user's own Codex may).
+    # Its tool shell runs without CODEX_HOME.
+    "codex": VendorFacts(cli="codex", home_dirs=(".codex",), state_dirs=("codex",),
+                         logins=(".codex/auth.json",), tree_roots=(".codex",),
+                         env_dirs=("CODEX_HOME",), env_logins=("auth.json",),
+                         shell_patch=("apply_patch", "applypatch"),
+                         shell_scrub=("CODEX_HOME",),
+                         text_args=(("pytest", ("-k", "-m")), ("py.test", ("-k", "-m")),
+                                    ("make", ("",)))),
 }
 
 #: Where a CLI is installed when it is not on the PATH the guard sees: the package managers'
@@ -737,8 +857,9 @@ def cli_installed(cli: str, path: str, user_home: str = "") -> bool:
 #: Guard inputs a session's shell has, with the value the guard got them as: the guard
 #: expands them as the shell does (`$GH_CONFIG_DIR/hosts.yml` is gh's login), and an unset
 #: one stays unknown (OPAQUE), never empty. `CLUSTER_CONFIG_DIR` is not one: `CLUSTER_*` is
-#: scrubbed from every session (`SCRUB_ENV`). `ZDOTDIR` is agy's own (`agy.session_env`)
-SHELL_VARS = ("CLAUDE_CONFIG_DIR", "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "ZDOTDIR")
+#: scrubbed from every session (`SCRUB_ENV`). `ZDOTDIR` is agy's and Codex's own (each
+#: session's empty one)
+SHELL_VARS = ("CLAUDE_CONFIG_DIR", "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "ZDOTDIR", "CODEX_HOME")
 
 
 def vendor_guarded(cluster_home: str, homes: Iterable[str], env: Mapping[str, str]
@@ -761,6 +882,10 @@ def vendor_guarded(cluster_home: str, homes: Iterable[str], env: Mapping[str, st
             logins += [f"{h}/{x}" for x in f.logins]
             configs += [f"{h}/{d}" for d in f.config_dirs]
         configs += [env[k] for k in f.config_env if env.get(k, "").startswith("/")]
+        for k in f.env_dirs:
+            if env.get(k, "").startswith("/"):
+                dirs.append(env[k].rstrip("/"))
+                logins += [f"{env[k].rstrip('/')}/{x}" for x in f.env_logins]
     return (tuple(dict.fromkeys(dirs)), tuple(dict.fromkeys(roots)),
             tuple(dict.fromkeys(logins)), tuple(dict.fromkeys(configs)))
 
@@ -941,8 +1066,36 @@ def compose(bundle: Bundle, role: str, ctx: SessionContext) -> Composed:
     # Replaced, not merged: nothing below the cluster may add to these
     for key in ("hooks", "enabledPlugins", "autoMode", "claudeMdExcludes"):
         settings[key] = copy.deepcopy(cluster_part[key])
+    # Subcluster Agent toggle: only when explicitly configured via order override or bundle key,
+    # keeping v1 default bundle composition byte-identical when both are omitted
+    if ctx.allow_subcluster is not None or spec.get("allow_subcluster") is not None:
+        effective_allow = resolve_allow_subcluster(spec, ctx.allow_subcluster)
+        deny = list(settings["permissions"]["deny"])
+        if effective_allow:
+            deny = [t for t in deny if t != "Agent"]
+            for tool in SUBCLUSTER_KEEP_DENIED:
+                if tool not in deny:
+                    deny.append(tool)
+        elif "Agent" not in deny:
+            deny.append("Agent")
+        settings["permissions"]["deny"] = deny
+    if (ctx.validation_contract is not None or ctx.allow_subcluster is not None
+            or ctx.worker_allow_subcluster is not None):
+        effective_allow = resolve_allow_subcluster(spec, ctx.allow_subcluster)
+        worker_allow = (ctx.worker_allow_subcluster if ctx.worker_allow_subcluster is not None
+                        else resolve_allow_subcluster(bundle.roles["worker"]))
+        note = validation_contract_note(role, ctx.validation_contract, effective_allow,
+                                        worker_allow_subcluster=worker_allow)
+        if note:
+            entry = bundle.agents[role].as_json()
+            entry["prompt"] = entry["prompt"] + note
+            agents_arg = json.dumps({agent: entry}, sort_keys=True, separators=(",", ":"))
+        else:
+            agents_arg = agents_json(bundle, [role])
+    else:
+        agents_arg = agents_json(bundle, [role])
     flags = [
-        "--agents", agents_json(bundle, [role]),
+        "--agents", agents_arg,
         "--agent", agent,
         "--setting-sources", SETTING_SOURCES,
         "--settings", ctx.settings_path,

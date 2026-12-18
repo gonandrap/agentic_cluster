@@ -7,6 +7,9 @@ the directory named by FAKE_AGY_STATE:
     config.json     switches: {"version", "agent_version" (what `initialize` reports, when it
                     differs from `--version`), "hook_crash": bool (the hook fails before it decides;
                     agy goes on, as it does when a hook fails: fail open),
+                    "hook_timeout": float (agy's hook timeout, seconds: agy kills a hook
+                    still running then and goes on, fail open, as agy 1.5.27 does at 30 s;
+                    default 60),
                     "skip_permission": bool (tools run without a permission request: a
                     version that stopped asking),
                     "no_load_session": bool, "ignore_deny" / "ignore_reject": bool (a
@@ -28,7 +31,8 @@ fail_none: the call fails with no output, unasked), {"text": "..."}, {"end": {"u
 calls follow agy: the PreToolUse hook from `<G>/config/hooks.json` runs first (deny: the call
 fails, no permission request); a permission request follows for `force_ask` and for shell and
 edit tools; reject or cancel: not run. `session/cancel` kills a running tool and ends the turn
-`cancelled`. A prompt arriving mid-turn joins the turn; every request is answered at its end.
+`cancelled`. A prompt arriving mid-turn joins the turn: as agy 1.5.28 does, the open prompt is
+answered at once with the turn's usage so far, and the new one carries the rest of the turn.
 Conversations live in `<G>/fake-conversations/<id>.json`; `session/load` replays them.
 """
 
@@ -87,19 +91,32 @@ class Server:
     def conv(self, sid: Any) -> Path:
         return self.g / "fake-conversations" / f"{sid}.json"
 
+    def _write_conv(self, sid: Any, data: dict[str, Any]) -> None:
+        path = self.conv(sid)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(data))
+        os.replace(tmp, path)
+
     # -- requests
 
-    def handle(self, msg: dict[str, Any]) -> None:
+    def record(self, msg: dict[str, Any]) -> None:
+        """`calls.jsonl`, written once the fake has taken `msg` (never before a mid-turn prompt
+        has answered the running one and joined `self.turn`)"""
         with open(_state() / "calls.jsonl", "a") as f:
             f.write(json.dumps({"pid": os.getpid(), **msg}) + "\n")
+
+    def handle(self, msg: dict[str, Any]) -> None:
         method, params, i = msg.get("method"), msg.get("params") or {}, msg.get("id")
         if method is None:  # an answer to our permission request
             with self.cv:
                 self.answers[str(i)] = msg
+                self.record(msg)
                 self.cv.notify_all()
             return
         if method == "session/cancel":
             if _config().get("hang"):
+                self.record(msg)
                 return
             with self.cv:
                 if self.turn is not None:
@@ -107,6 +124,7 @@ class Server:
                     if self.proc is not None:
                         with contextlib.suppress(OSError):
                             os.killpg(self.proc.pid, signal.SIGKILL)
+                self.record(msg)
                 self.cv.notify_all()
             return
         result: Any = {}
@@ -117,14 +135,13 @@ class Server:
                     "agent_version", _config().get("version", "1.5.27"))}}
         elif method == "session/new":
             self.sid = str(uuid.uuid4())
-            self.conv(self.sid).parent.mkdir(parents=True, exist_ok=True)
-            self.conv(self.sid).write_text(json.dumps({"cwd": params.get("cwd"),
-                                                       "meta": params.get("_meta"),
-                                                       "prompts": []}))
+            self._write_conv(self.sid, {"cwd": params.get("cwd"), "meta": params.get("_meta"),
+                                        "prompts": []})
             result = {"sessionId": self.sid}
         elif method == "session/load":
             sid = params.get("sessionId")
             if not self.conv(sid).exists():
+                self.record(msg)
                 return self.send({"id": i, "error": {"code": -32002,
                                                      "message": f"Session not found: {sid}"}})
             self.sid = sid
@@ -136,22 +153,30 @@ class Server:
             key, value = params.get("configId"), params.get("value")
             if (key == "model" and value not in MODELS) or (
                     key == "thought_level" and value not in ("low", "medium", "high")):
+                self.record(msg)
                 return self.send({"id": i, "error": {"code": -32602,
                                                      "message": f"Unknown {key}: {value}"}})
         elif method == "session/prompt":
             text = "".join(b.get("text", "") for b in params.get("prompt") or [])
             data = json.loads(self.conv(self.sid).read_text())
             data["prompts"].append(text)
-            self.conv(self.sid).write_text(json.dumps(data))
+            self._write_conv(self.sid, data)
             with self.cv:
                 if self.turn is not None:
-                    self.turn["ids"].append(i)
+                    for old in self.turn["ids"]:
+                        self.send({"id": old, "result": {"stopReason": "end_turn",
+                                                         "usage": self.turn["usage"]}})
+                    self.turn.update(ids=[i], usage=dict(USAGE))
+                    self.record(msg)
                     return
-                self.turn = {"ids": [i], "cancelled": False}
+                self.turn = {"ids": [i], "cancelled": False, "usage": dict(USAGE)}
+                self.record(msg)
             threading.Thread(target=self.run_turn, daemon=True).start()
             return
         else:
+            self.record(msg)
             return self.send({"id": i, "error": {"code": -32601, "message": "unknown"}})
+        self.record(msg)
         self.send({"id": i, "result": result})
 
     # -- turns
@@ -186,14 +211,20 @@ class Server:
 
     def run_turn(self) -> None:
         assert self.turn is not None
-        usage, text = dict(USAGE), ""
+        text = ""
         for act in self.actions():
             if self.turn["cancelled"]:
                 break
             if "tool" in act:
-                res = self.tool(act["tool"], act.get("args") or {}, bool(act.get("run")),
-                                bool(act.get("late")), act.get("id"),
-                                bool(act.get("fail_none")), act.get("_result"))
+                res = self.tool(
+                    act["tool"], act.get("args") or {}, bool(act.get("run")),
+                    bool(act.get("late")), act.get("id"), bool(act.get("fail_none")),
+                    act.get("_result"), child_conv=act.get("child_conv"),
+                    spawn_conv=act.get("spawn_conv"),
+                    root_conv=act.get("root_conv"), no_prefix=bool(act.get("no_prefix")),
+                    skip_permission=act.get("skip_permission"),
+                    children=act.get("children"),
+                )
                 if act.get("_result") and not Path(act["_result"]).exists():
                     _report(act["_result"], res)
             elif "raw" in act:
@@ -202,7 +233,7 @@ class Server:
                 self.send(act["raw"])
             elif "exit" in act:
                 if act.get("_result"):
-                    Path(act["_result"]).write_text("{}")
+                    _report(act["_result"], {})
                 (_state() / "pids" / str(os.getpid())).unlink(missing_ok=True)
                 os._exit(int(act["exit"]))
             elif "text" in act:
@@ -210,37 +241,59 @@ class Server:
                 self.update({"sessionUpdate": "agent_message_chunk",
                              "content": {"type": "text", "text": act["text"]}})
             elif "end" in act:
-                usage.update(act["end"].get("usage") or {})
+                with self.cv:
+                    end_usage = act["end"].get("usage")
+                    if "usage" in act["end"] and end_usage is None:
+                        self.turn["usage"] = None
+                    elif isinstance(end_usage, dict):
+                        if self.turn["usage"] is None:
+                            self.turn["usage"] = {}
+                        self.turn["usage"].update(end_usage)
                 if act.get("_result"):
-                    Path(act["_result"]).write_text("{}")
+                    _report(act["_result"], {})
                 break
         with self.cv:
-            ids, cancelled = self.turn["ids"], self.turn["cancelled"]
+            ids, cancelled, usage = self.turn["ids"], self.turn["cancelled"], self.turn["usage"]
+            reason = "cancelled" if cancelled else "end_turn"
+            res_body: dict[str, Any] = {"stopReason": reason}
+            if usage is not None and not _config().get("no_usage"):
+                res_body["usage"] = usage
+            for i in ids:
+                self.send({"id": i, "result": res_body})
             self.turn = None
-        reason = "cancelled" if cancelled else "end_turn"
-        for n, i in enumerate(ids):
-            last = n == len(ids) - 1
-            self.send({"id": i, "result": {"stopReason": reason,
-                                           "usage": usage if last else {"inputTokens": 1}}})
         time.sleep(0.2)
         for u in self.deferred:  # calls that went async finish after the turn
             self.update(u)
         self.deferred = []
 
-    def hook(self, name: str, args: dict[str, Any], tid: str) -> dict[str, Any] | None:
+    def hook(self, name: str, args: dict[str, Any], tid: str, *,
+             child_conv: str | None = None, root_conv: str | None = None
+             ) -> dict[str, Any] | None:
         try:
             hooks = json.loads((self.g / "config" / "hooks.json").read_text())
             command = hooks["cluster"]["PreToolUse"][0]["hooks"][0]["command"]
         except (OSError, ValueError, KeyError, IndexError):
             return None
-        payload = {"hookEventName": "PreToolUse", "conversationId": self.sid, "cwd": self.cwd,
-                   "workspacePaths": [self.cwd], "stepIdx": 1, "lastUserInput": "x",
-                   "toolCall": {"name": name, "args": args, "id": tid},
-                   "transcriptPath": str(self.g / "t.jsonl")}
+        conv_id = child_conv or self.sid
+        payload: dict[str, Any] = {
+            "hookEventName": "PreToolUse", "conversationId": conv_id, "cwd": self.cwd,
+            "workspacePaths": [self.cwd], "stepIdx": 1, "lastUserInput": "x",
+            "toolCall": {"name": name, "args": args, "id": tid},
+            "transcriptPath": str(self.g / "t.jsonl"),
+        }
+        if root_conv is not None:
+            if root_conv != "":
+                payload["rootConversationId"] = root_conv
+        elif self.sid is not None:
+            payload["rootConversationId"] = self.sid
         if _config().get("hook_crash"):
             return None  # the hook failed before it decided (or logged): agy goes on
-        p = subprocess.run(["/bin/sh", "-c", command], input=json.dumps(payload), text=True,
-                           capture_output=True, cwd=self.cwd, timeout=60)
+        try:
+            p = subprocess.run(["/bin/sh", "-c", command], input=json.dumps(payload),
+                               text=True, capture_output=True, cwd=self.cwd,
+                               timeout=float(_config().get("hook_timeout") or 60))
+        except subprocess.TimeoutExpired:
+            return None  # agy killed the hook (its /bin/sh) at its timeout: it goes on
         try:
             return json.loads(p.stdout.strip().splitlines()[-1])
         except (ValueError, IndexError):
@@ -248,7 +301,10 @@ class Server:
 
     def tool(self, name: str, args: dict[str, Any], run: bool, late: bool = False,
              given: str | None = None, fail_none: bool = False,
-             result: str | None = None) -> dict[str, Any]:
+             result: str | None = None, *, child_conv: str | None = None,
+             spawn_conv: str | None = None, root_conv: str | None = None,
+             no_prefix: bool = False, skip_permission: bool | None = None,
+             children: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         """One tool call. Its result goes to the test (`result`) before agy reports the
         call's end: the holder may kill agy as that report arrives"""
 
@@ -261,22 +317,28 @@ class Server:
 
         self.n += 1
         tid = given or f"call_{os.getpid()}_{self.n}"
-        prefix = _config().get("acp_prefix")
-        acp_id = f"{prefix}:{tid}" if prefix else tid
+        is_invoke = name == "invoke_subagent"
+        if child_conv and not no_prefix:
+            acp_id = f"{child_conv}:{tid}"
+        else:
+            prefix = _config().get("acp_prefix")
+            acp_id = f"{prefix}:{tid}" if (prefix and not no_prefix) else tid
         base = {"toolCallId": acp_id, "name": name, "args": args, "rawInput": args,
                 "kind": KIND.get(name, "other"), "title": name}
         self.update({"sessionUpdate": "tool_call", **base, "status": "in_progress"})
         if fail_none:
             return end({"blocked": True, "reason": "failed", "asked": False},
                        {"sessionUpdate": "tool_call_update", **base, "status": "failed"})
-        decision = self.hook(name, args, tid)
+        decision = self.hook(name, args, tid, child_conv=child_conv, root_conv=root_conv)
         if decision and decision.get("decision") == "deny" and not _config().get("ignore_deny"):
             out = f"tool call denied by pre-tool hook: {decision.get('reason')}"
             return end({"blocked": True, "reason": decision.get("reason"), "asked": False},
                        {"sessionUpdate": "tool_call_update", **base, "status": "failed",
                         "rawOutput": out})
+        skip_perm = (_config().get("skip_permission") if skip_permission is None
+                     else bool(skip_permission))
         ask = ((decision or {}).get("decision") == "force_ask"
-               or base["kind"] in ("execute", "edit")) and not _config().get("skip_permission")
+               or base["kind"] in ("execute", "edit")) and not skip_perm
         if ask:
             pid = f"perm_{acp_id}"
             self.update({"sessionUpdate": "tool_call_update", **base, "status": "pending"})
@@ -295,6 +357,40 @@ class Server:
                            {"sessionUpdate": "tool_call_update", **base, "status": "failed",
                             "rawOutput": f'permission check failed for {name} "x": user '
                                          f"denied permission for {kind}(x)"})
+        if is_invoke:
+            spawned = spawn_conv or f"child-{uuid.uuid4()}"
+            final = {"sessionUpdate": "tool_call_update", **base, "status": "completed",
+                     "rawOutput": {"conversationId": spawned}}
+            res: dict[str, Any] = {"blocked": False, "asked": ask, "conversationId": spawned}
+            if children:
+                self.update(final)
+                child_results = []
+                for c in children:
+                    if self.turn and self.turn["cancelled"]:
+                        break
+                    c_res = self.tool(
+                        c["tool"], c.get("args") or {}, bool(c.get("run")),
+                        bool(c.get("late")), c.get("id"), bool(c.get("fail_none")),
+                        None, child_conv=c.get("child_conv") or spawned,
+                        root_conv=c.get("root_conv"), no_prefix=bool(c.get("no_prefix")),
+                        skip_permission=c.get("skip_permission"),
+                    )
+                    child_results.append(c_res)
+                    if self.turn and isinstance(self.turn.get("usage"), dict):
+                        self.turn["usage"]["inputTokens"] = (
+                            self.turn["usage"].get("inputTokens", 0) + 25)
+                        self.turn["usage"]["outputTokens"] = (
+                            self.turn["usage"].get("outputTokens", 0) + 5)
+                        self.turn["usage"]["totalTokens"] = (
+                            self.turn["usage"].get("totalTokens", 0) + 30)
+                res["children"] = child_results
+                if result:
+                    _report(result, res)
+                return res
+            if late:
+                self.deferred.append(final)
+                return end(res, None)
+            return end(res, final)
         out, code = "ok", 0
         if run:
             out, code = self.execute(name, args)
@@ -375,7 +471,9 @@ class FakeAgy:
     def config(self, **kw: Any) -> None:
         data = _read(self.state / "config.json")
         data.update(kw)
-        (self.state / "config.json").write_text(json.dumps(data))
+        tmp = self.state / f".config.{os.getpid()}.{threading.get_ident()}.tmp"
+        tmp.write_text(json.dumps(data))
+        os.replace(tmp, self.state / "config.json")
 
     def script(self, *turns: list[dict[str, Any]]) -> None:
         with open(self.state / "script.jsonl", "a") as f:
@@ -406,10 +504,37 @@ class FakeAgy:
 
     def tool(self, conv: str, name: str, args: dict[str, Any], run: bool = False,
              timeout: float = 20.0, late: bool = False, id: str | None = None,
-             fail_none: bool = False) -> dict[str, Any]:
+             fail_none: bool = False, *, child_conv: str | None = None,
+             spawn_conv: str | None = None, root_conv: str | None = None,
+             no_prefix: bool = False, skip_permission: bool | None = None,
+             children: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         """One tool call in the open turn; `late`: its end is reported after the turn"""
-        return self._ctl(conv, {"tool": name, "args": args, "run": run, "late": late,
-                                "id": id, "fail_none": fail_none}, timeout)
+        cmd: dict[str, Any] = {"tool": name, "args": args, "run": run, "late": late,
+                               "id": id, "fail_none": fail_none}
+        if child_conv is not None:
+            cmd["child_conv"] = child_conv
+        if spawn_conv is not None:
+            cmd["spawn_conv"] = spawn_conv
+        if root_conv is not None:
+            cmd["root_conv"] = root_conv
+        if no_prefix:
+            cmd["no_prefix"] = True
+        if skip_permission is not None:
+            cmd["skip_permission"] = skip_permission
+        if children is not None:
+            cmd["children"] = children
+        return self._ctl(conv, cmd, timeout)
+
+    def child_tool(self, conv: str, child_conv: str, name: str, args: dict[str, Any],
+                   run: bool = False, timeout: float = 20.0, late: bool = False,
+                   id: str | None = None, fail_none: bool = False, *,
+                   root_conv: str | None = None, no_prefix: bool = False,
+                   skip_permission: bool | None = None) -> dict[str, Any]:
+        """One child subagent tool call in the open turn: hook gets
+        `conversationId=child_conv, rootConversationId=conv`, ACP gets `<child_conv>:<id>`."""
+        return self.tool(conv, name, args, run=run, timeout=timeout, late=late, id=id,
+                         fail_none=fail_none, child_conv=child_conv, root_conv=root_conv,
+                         no_prefix=no_prefix, skip_permission=skip_permission)
 
     def raw(self, conv: str, msg: dict[str, Any], timeout: float = 20.0) -> None:
         self._ctl(conv, {"raw": msg}, timeout)
@@ -423,17 +548,31 @@ class FakeAgy:
 
     def calls(self, method: str | None = None) -> list[dict[str, Any]]:
         try:
-            rows = [json.loads(x) for x in (self.state / "calls.jsonl").read_text().splitlines()]
+            text = (self.state / "calls.jsonl").read_text()
         except OSError:
             return []
+        rows = []
+        for line in text.splitlines():
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                continue  # a concurrent append still mid-line
         return [r for r in rows if method is None or r.get("method") == method]
 
     def live(self) -> list[int]:
+        if __package__:
+            from .fake_claude import _alive
+        else:
+            import importlib
+
+            _alive = importlib.import_module("fake_claude")._alive
+
         out = []
         for f in (self.state / "pids").iterdir():
-            with contextlib.suppress(ValueError, OSError):
-                os.kill(int(f.name), 0)
-                out.append(int(f.name))
+            with contextlib.suppress(ValueError):
+                pid = int(f.name)
+                if _alive(pid):
+                    out.append(pid)
         return out
 
     def kill_all(self) -> None:

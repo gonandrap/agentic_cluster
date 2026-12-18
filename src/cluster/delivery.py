@@ -22,11 +22,11 @@ import sqlite3
 import subprocess
 from typing import Any
 
-from . import CONTRACT, events, harness, ids, machines
+from . import CONTRACT, events, ghcmd, harness, ids, machines
 from .errors import VerbError
 from .identity import Caller
 
-PR_FIELDS = "number,state,baseRefName,headRefName,headRefOid,url"
+PR_FIELDS = "number,state,baseRefName,headRefName,headRefOid,url," + ghcmd.ORIGIN_FIELDS
 GH_TIMEOUT_S = 60
 
 
@@ -69,6 +69,9 @@ def check_pr(view: dict[str, Any], number: int, target: dict[str, str]) -> None:
         raise VerbError("pr_mismatch", pr=number, base=base, head=head,
                         state=view.get("state"), expected_base=target["base"],
                         expected_head=target["head"])
+    if not ghcmd.same_repo(target["repo"], view):
+        raise VerbError("pr_mismatch", pr=number, base=base, head=head,
+                        detail=f"its head is not a branch of {target['repo']}")
 
 
 def delivered(conn: sqlite3.Connection, caller: Caller, number: int, view: dict[str, Any],

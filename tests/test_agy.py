@@ -248,6 +248,197 @@ def test_a_recursive_reader_at_the_home_or_root_keeps_the_original_rule(cluster_
     assert _tool(s, "Grep", {"pattern": "x", "path": f"{home}/.gemini"}, vendor) == "vendor_dir"
 
 
+# -- a session's own saved tool output (`guards.own_output`): agy cuts a long tool result
+# short and saves the whole of it under the session's own state dir; a Read of exactly that
+# file, by its exact path, is the one read under the agy state any session gets
+
+
+CONV = "04d6fe0e-d25f-45d7-8784-01a23f367ddc"
+
+
+def _steps(d: Path | str, conv: str = CONV) -> Path:
+    return Path(d) / "gemini/antigravity-cli/brain" / conv / ".system_generated/steps"
+
+
+def _saved(d: Path | str, n: str = "5", conv: str = CONV, text: str = "OUT") -> Path:
+    f = _steps(d, conv) / n / "output.txt"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(text)
+    return f
+
+
+def _read(s: dict, path: str | Path, vendor: str = "agy") -> str | None:
+    return _tool(s, "Read", {"file_path": str(path)}, vendor)
+
+
+def test_a_session_reads_its_own_saved_tool_output(cluster_home):
+    s = spec(cluster_home)
+    f = _saved(s["dir"])
+    assert _read(s, f) is None
+    for n in ("0", "17", "123456"):
+        assert _read(s, _saved(s["dir"], n)) is None, n
+    for role in ("lead", "reviewer"):
+        assert _read(spec(cluster_home, role), f) is None, role
+    assert _read({**s, "role": "integrator"}, f) is None
+    # both gates: the hook's answer (force_ask: the holder decides) and the holder's (allow)
+    args = {"Path": str(f), "StartLine": 1, "EndLine": 330}
+    assert agy.permission(s, "read_file", args) is None
+    raw = json.dumps({"hookEventName": "PreToolUse", "conversationId": CONV, "cwd": s["cwd"],
+                      "toolCall": {"id": "c1", "name": "read_file", "args": args}})
+    flags = ["--home", s["cluster_home"], "--session", SID, "--role", s["role"], "--branch",
+             s["branch"], "--user-home", s["user_home"], "--dir", s["dir"]]
+    assert json.loads(agy.hook_decide(flags, raw))["decision"] == "force_ask"
+
+
+def test_a_cluster_home_reached_through_a_link_keeps_the_allowance(cluster_home, tmp_path):
+    # a link above the cluster home (its own path) is the user's layout, not the session's
+    cluster_home.mkdir(parents=True, exist_ok=True)
+    link = tmp_path / "home-link"
+    link.symlink_to(cluster_home)
+    s = spec(link)
+    f = _saved(s["dir"])
+    named = str(link) + str(f)[len(os.path.realpath(cluster_home)):]
+    # agy names the real path (the session dir is made from the resolved home); the cluster
+    # home as given names the same file
+    assert _read(s, f) is None and _read(s, named) is None
+    # a link below the cluster home is still no way in
+    (link / "agy" / CID / "s-0000bbbb").symlink_to(link / "agy" / CID / SID)
+    via = str(f).replace(f"/{SID}/", "/s-0000bbbb/")
+    assert Path(via).exists() and _read(s, via) == "vendor_dir"
+
+
+def test_another_sessions_or_clusters_saved_output_is_refused(cluster_home):
+    s = spec(cluster_home)
+    _saved(s["dir"])
+    root = agy.agy_root(cluster_home)
+    for d in (root / CID / "s-0000bbbb", root / "k-ffff0000" / SID,
+              Path(s["user_home"]) / ".gemini", Path(s["user_home"]) / ".gemini/x"):
+        f = _saved(d)
+        assert _read(s, f) == "vendor_dir", f
+    # a session whose identity is not a cluster id and a session id gets no allowance
+    for sid in ("s-0000aaa", "S-0000AAAA", "x"):
+        env = agy.identity_env(s["cluster_home"], sid, s["role"], s["branch"], s["user_home"])
+        env["PATH"] = AGY_PATH
+        d = agy.session_dir(cluster_home, CID, sid)
+        f = _saved(d)
+        ctx = guards.context(env, s["cwd"])
+        r = guards.decide("Read", {"file_path": str(f)}, ctx).refusal
+        assert r is not None and r.rule == "vendor_dir", sid
+
+
+def test_only_the_exact_saved_output_file_is_read(cluster_home):
+    s = spec(cluster_home)
+    d = Path(s["dir"])
+    _saved(d)
+    steps = _steps(d)
+    conv = steps.parent.parent
+    near = [steps / "5" / "output.txt.bak", steps / "5" / "Output.txt",
+            steps / "5" / "OUTPUT.TXT", steps / "5" / "output.json", steps / "5" / "x.txt",
+            steps / "5", steps, steps.parent / "messages" / f"{CONV}.json",
+            steps.parent / "tasks" / "task-5.log", steps.parent / "logs" / "output.txt",
+            conv / "scratch" / "output.txt", conv / "output.txt", conv.parent,
+            d / "gemini/antigravity-cli/settings.json", d / "gemini/config/hooks.json",
+            d / "gemini/antigravity-cli/conversation_summaries.db", d / "launch.json",
+            d / "state.json", d / "hooks.log", d / "zdotdir" / "output.txt"]
+    for n in ("05", "-1", "x", "5a", " 5", "1234567", ""):
+        near.append(steps / n / "output.txt")
+    for c in (CONV.upper(), CONV[:-1], CONV + "0", "..", ".", "x"):
+        near.append(_steps(d, c) / "5" / "output.txt")
+    for f in near:
+        if not f.exists():
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text("x")
+        assert _read(s, f) == "vendor_dir", f
+    # as written: no `..`, no `.`, no `//`, no relative or `~` spelling, even of the right file
+    good = str(steps / "5" / "output.txt")
+    for p in (f"{steps}/5/../5/output.txt", f"{steps}/5/./output.txt",
+              f"{steps}//5/output.txt", good.replace("/gemini/", "/gemini/./"),
+              os.path.relpath(good, s["cwd"])):
+        assert _read(s, p) == "vendor_dir", p
+    # a missing file and a directory at the name are no saved output
+    assert _read(s, steps / "6" / "output.txt") == "vendor_dir"
+    (steps / "8" / "output.txt").mkdir(parents=True)
+    assert _read(s, steps / "8" / "output.txt") == "vendor_dir"
+
+
+def test_a_link_at_or_above_the_saved_output_widens_nothing(cluster_home):
+    s = spec(cluster_home)
+    d = Path(s["dir"])
+    _saved(d)
+    steps = _steps(d)
+    home = Path(s["user_home"])
+    (home / ".gemini").mkdir(exist_ok=True)
+    creds = home / ".gemini" / "oauth_creds.json"
+    creds.write_text("{}")
+    settings = d / "gemini/antigravity-cli/settings.json"
+    settings.write_text("{}")
+    other = _saved(agy.agy_root(cluster_home) / CID / "s-0000bbbb")
+    tree_file = Path(s["cwd"]) / "README.md"
+    tree_file.parent.mkdir(parents=True, exist_ok=True)
+    tree_file.write_text("x")
+    # a link at output.txt, whatever it points to
+    for n, target in (("10", creds), ("11", settings), ("12", other), ("13", tree_file),
+                      ("14", steps / "5" / "output.txt")):
+        f = steps / n / "output.txt"
+        f.parent.mkdir(parents=True)
+        f.symlink_to(target)
+        assert _read(s, f) is not None, target
+        assert _read(s, f) != "credentials" or target == creds
+    # a link at a parent: the step, `steps`, `.system_generated`, the conversation
+    (steps / "20").symlink_to(other.parent)
+    assert _read(s, steps / "20" / "output.txt") == "vendor_dir"
+    conv2 = "11111111-2222-3333-4444-555555555555"
+    brain = steps.parent.parent.parent
+    (brain / conv2).symlink_to(other.parent.parent.parent.parent)
+    assert _read(s, brain / conv2 / ".system_generated/steps/5/output.txt") == "vendor_dir"
+    conv3 = "21111111-2222-3333-4444-555555555555"
+    (brain / conv3).mkdir()
+    (brain / conv3 / ".system_generated").symlink_to(other.parent.parent.parent)
+    assert _read(s, brain / conv3 / ".system_generated/steps/5/output.txt") == "vendor_dir"
+    # a hard link to another file of the vendor dir (a second name for it)
+    f = steps / "30" / "output.txt"
+    f.parent.mkdir()
+    os.link(settings, f)
+    assert _read(s, f) == "vendor_dir"
+
+
+def test_a_saved_output_is_never_written_or_reached_by_another_tool(cluster_home):
+    s = spec(cluster_home)
+    f = _saved(s["dir"])
+    for tool, tool_input in (("Write", {"file_path": str(f), "content": "x"}),
+                             ("Edit", {"file_path": str(f)}),
+                             ("Grep", {"pattern": "x", "path": str(f)}),
+                             ("Grep", {"pattern": "x", "path": str(f.parent)}),
+                             ("Glob", {"pattern": str(f)}),
+                             ("Glob", {"pattern": f"{f.parent.parent}/*/output.txt"}),
+                             ("LS", {"path": str(f.parent)}),
+                             ("Read", {"file_path": f"{f.parent.parent}/*/output.txt"})):
+        assert _tool(s, tool, tool_input) == "vendor_dir", (tool, tool_input)
+    for command in (f"cat {f}", f"head -n 5 {f}", f"sed -n 1,5p {f}", f"grep x {f}",
+                    f"tail {f}", f"wc -l {f}", f"cp {f} /tmp/x", f"less {f}",
+                    f"python3 -c \"print(open('{f}').read())\"", f"echo x > {f}"):
+        assert _bash(s, command) is not None, command
+    # through agy's own tools: write_file and edit_file are refused at both gates
+    for tool, args in (("write_file", {"Path": str(f), "Content": "x"}),
+                       ("edit_file", {"Path": str(f), "Target": "a", "Replacement": "b"}),
+                       ("run_command", {"CommandLine": f"cat {f}"})):
+        assert agy.permission(s, tool, args) is not None, tool
+
+
+def test_a_session_of_a_vendor_without_saved_outputs_gets_no_allowance(cluster_home):
+    # a Claude session (no `CLUSTER_VENDOR`) with the same ids: Claude declares no saved
+    # outputs, so even a file of that shape at its would-be state dir stays refused
+    s = spec(cluster_home)
+    f = _saved(s["dir"])
+    env = agy.identity_env(s["cluster_home"], SID, s["role"], s["branch"], s["user_home"])
+    env = {k: v for k, v in env.items() if k != "CLUSTER_VENDOR"}
+    env["PATH"] = AGY_PATH
+    ctx = guards.context(env, s["cwd"])
+    assert ctx.saved_output == ("", "")
+    r = guards.decide("Read", {"file_path": str(f)}, ctx).refusal
+    assert r is not None and r.rule == "vendor_dir"
+
+
 # -- the ZDOTDIR reset follows no link (#69 round 2, blocking 1)
 
 
@@ -507,7 +698,7 @@ def test_agys_path_holds_no_directory_a_session_may_write(cluster_home, tmp_path
 
 
 @pytest.mark.parametrize("command", [
-    "mv build/.agents .", "cp -R x/.agents ./", "mv -t . x/.agents", "cp -R x/.agents $PWD",
+    "mv build/.agents .", "cp -R x/.agents ./", "mv -t . x/.agents",
     "rsync -a x/.agents .", "git mv x/.agents .", "ln -s x/.agents", "mv x/_AGENT ./",
     "mv sub/.agents/ .", "cp -R src {.agents,}",
     # a link naming a tree's top under another path
@@ -521,6 +712,13 @@ def test_a_root_made_through_a_directory_target_is_refused_when_installed(tmp_pa
     know the target is a directory, so it always assumes it may be"""
     assert _rule(command, _rules_ctx(tmp_path, True)) == "vendor_config"
     assert _rule(command, _rules_ctx(tmp_path, False)) is None  # no agy: no root rule
+
+
+def test_a_root_made_into_pwd_is_refused_as_unseen(tmp_path):
+    """#73: `$PWD` is always unseen (a command before it may change the directory), so a
+    write into it is refused whether or not agy is installed"""
+    for installed in (True, False):
+        assert _rule("cp -R x/.agents $PWD", _rules_ctx(tmp_path, installed)) == "path_unreadable"
 
 
 @pytest.mark.parametrize("command", [
@@ -612,3 +810,316 @@ def test_an_array_holding_agys_login_is_refused(cluster_home, vendor, command):
     session, whatever its vendor"""
     s = spec(cluster_home)
     assert _bash(s, command, vendor) is not None, command
+
+
+def test_hook_answer_normalizes_root_conversation_id_and_restricts_child(cluster_home, conn):
+    """S8: `agy._hook_answer` normalizes `session_id` to `rootConversationId` while carrying
+    a child marker when `conversationId != rootConversationId`, refusing mutating cluster
+    verbs, allowing `cluster status`, and letting allowed recorded verbs authenticate against
+    the parent row without `forged_session`."""
+    import rows
+
+    from cluster import db, identity
+
+    s = spec(cluster_home)
+    Path(s["cwd"]).mkdir(parents=True, exist_ok=True)
+    Path(s["dir"]).mkdir(parents=True, exist_ok=True)
+    parent_conv = "11111111-1111-1111-1111-111111111111"
+    child_conv = "22222222-2222-2222-2222-222222222222"
+    rows.order(conn, "o-1", state="running", cluster_id=CID)
+    rows.session(conn, SID, "working", task_id="t-1", role="worker")
+    with db.write(conn):
+        conn.execute("UPDATE sessions SET claude_session_id = ?, cwd = ? WHERE session_id = ?",
+                     (parent_conv, s["cwd"], SID))
+
+    flags = ["--home", s["cluster_home"], "--session", SID, "--role", s["role"], "--branch",
+             s["branch"], "--user-home", s["user_home"], "--dir", s["dir"]]
+
+    def decide(conv: str, root: str | None, tool: str, args: dict, call_id: str) -> dict:
+        body: dict = {"hookEventName": "PreToolUse", "conversationId": conv, "cwd": s["cwd"],
+                      "toolCall": {"id": call_id, "name": tool, "args": args}}
+        if root is not None:
+            body["rootConversationId"] = root
+        return json.loads(agy.hook_decide(flags, json.dumps(body)))
+
+    # Child mutating cluster verbs are refused with subagent_verb_refused
+    for i, cmd in enumerate(["cluster delivered --pr 1", "cluster ask 'q?'",
+                             "cluster send lead 'hi'", "cluster complete --summary x",
+                             "cluster task new --title t --brief b", "cluster review 1 --pass"]):
+        ans = decide(child_conv, parent_conv, "run_command", {"CommandLine": cmd}, f"c-ref-{i}")
+        assert ans["decision"] == "deny" and "subagent_verb_refused" in ans["reason"], (cmd, ans)
+
+    # Child read-only cluster status is allowed
+    ans = decide(child_conv, parent_conv, "run_command", {"CommandLine": "cluster status"},
+                 "c-status")
+    assert ans["decision"] == "force_ask", ans
+
+    # Child write inside wt is allowed; write outside wt is denied
+    ans_in = decide(child_conv, parent_conv, "write_file",
+                    {"Path": f"{s['cwd']}/child.py", "Content": "x"}, "c-w-in")
+    assert ans_in["decision"] == "force_ask", ans_in
+    ans_out = decide(child_conv, parent_conv, "write_file",
+                     {"Path": "/etc/outside.txt", "Content": "x"}, "c-w-out")
+    assert ans_out["decision"] == "deny" and "write_outside" in ans_out["reason"], ans_out
+
+    # Child allowed recorded verb records parent rootConversationId -> no forged_session
+    ans_learn = decide(child_conv, parent_conv, "run_command",
+                       {"CommandLine": "cluster learning 'from child'"}, "c-learn")
+    assert ans_learn["decision"] == "force_ask", ans_learn
+    rec = conn.execute("SELECT claude_session_id, session_id FROM verb_calls"
+                       " WHERE tool_use_id = 'c-learn'").fetchone()
+    assert (rec["claude_session_id"], rec["session_id"]) == (parent_conv, SID)
+    env = agy.identity_env(s["cluster_home"], SID, s["role"], s["branch"], s["user_home"])
+    caller = identity.authenticate(conn, "learning", ["from child"], env, cwd=s["cwd"])
+    assert caller.session_id == SID
+
+    # Parent (same rootConversationId == conversationId) still calls cluster delivered freely
+    ans_parent = decide(parent_conv, parent_conv, "run_command",
+                        {"CommandLine": "cluster delivered --pr 9"}, "c-deliv")
+    assert ans_parent["decision"] == "force_ask", ans_parent
+    rec_p = conn.execute("SELECT claude_session_id FROM verb_calls"
+                         " WHERE tool_use_id = 'c-deliv'").fetchone()
+    assert rec_p["claude_session_id"] == parent_conv
+
+
+# -- per-node subclusters on agy (S5, S6, S9, S12, S14)
+
+
+def _subcluster_flags(s: dict, *, allow: bool) -> list[str]:
+    flags = ["--home", s["cluster_home"], "--session", SID, "--role", s["role"], "--branch",
+             s["branch"], "--user-home", s["user_home"], "--dir", s["dir"]]
+    if allow:
+        flags += ["--allow-subcluster", "1"]
+    return flags
+
+
+def _hook_call(flags: list[str], cwd: str, tool: str, args: dict, *,
+               conv: str = "parent-1", root: str | None = "parent-1",
+               call_id: str = "c-1") -> dict:
+    payload: dict = {"hookEventName": "PreToolUse", "conversationId": conv, "cwd": cwd,
+                     "toolCall": {"id": call_id, "name": tool, "args": args}}
+    if root is not None:
+        payload["rootConversationId"] = root
+    return json.loads(agy.hook_decide(flags, json.dumps(payload)))
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("invoke_subagent", {"TypeName": "self", "Role": "Explorer", "Prompt": "check files"}),
+    ("define_subagent", {"Name": "helper", "Description": "d", "SystemPrompt": "p"}),
+    ("manage_subagents", {"Action": "list"}),
+    ("send_message", {"Recipient": "child-1", "Message": "hi"}),
+])
+def test_subagent_tools_denied_when_allow_subcluster_is_false(cluster_home, tool, args):
+    """S5: All four subagent tools are denied in Gate 1 and Gate 2 when allow_subcluster=False."""
+    s = spec(cluster_home)
+    Path(s["dir"]).mkdir(parents=True, exist_ok=True)
+    with pytest.raises(ValueError, match="allow_subcluster"):
+        agy.translate(tool, args)
+    with pytest.raises(ValueError, match="allow_subcluster"):
+        agy.translate(tool, args, allow_subcluster=False)
+    assert agy.permission(s, tool, args) is not None
+    assert agy.permission({**s, "allow_subcluster": False}, tool, args) is not None
+    ans = _hook_call(_subcluster_flags(s, allow=False), s["cwd"], tool, args)
+    assert ans["decision"] == "deny", ans
+
+
+@pytest.mark.parametrize("ws_args", [
+    {},
+    {"Workspace": None},
+    {"Workspace": "inherit"},
+    {"workspace": None},
+    {"workspace": "inherit"},
+])
+def test_invoke_subagent_allowed_only_with_inherit_workspace(cluster_home, ws_args):
+    """S5/S9: invoke_subagent allows omitted, None, or 'inherit' workspace in both gates and
+    Gate 1 emits force_ask (never silent allow)."""
+    s = {**spec(cluster_home), "allow_subcluster": True}
+    Path(s["dir"]).mkdir(parents=True, exist_ok=True)
+    args = {"TypeName": "self", "Role": "Explorer", "Prompt": "inspect", **ws_args}
+    assert agy.translate("invoke_subagent", args, allow_subcluster=True) == ("invoke_subagent", {})
+    assert agy.permission(s, "invoke_subagent", args) is None
+    ans = _hook_call(_subcluster_flags(s, allow=True), s["cwd"], "invoke_subagent", args)
+    assert ans["decision"] == "force_ask", ans
+
+
+@pytest.mark.parametrize("ws_args", [
+    {"Workspace": "share"},
+    {"Workspace": "branch"},
+    {"workspace": "share"},
+    {"workspace": "branch"},
+    {"Workspace": ""},
+    {"Workspace": 123},
+    {"Workspace": True},
+    {"workspace": ["inherit"]},
+    {"Workspace": "inherit", "workspace": "share"},
+])
+def test_invoke_subagent_refuses_non_inherit_workspace_in_both_gates(cluster_home, ws_args):
+    """S5/S9: Any workspace other than omitted/None/'inherit' is refused in Gate 1 and Gate 2."""
+    s = {**spec(cluster_home), "allow_subcluster": True}
+    Path(s["dir"]).mkdir(parents=True, exist_ok=True)
+    args = {"TypeName": "self", "Role": "Explorer", "Prompt": "inspect", **ws_args}
+    with pytest.raises(ValueError, match="workspace"):
+        agy.translate("invoke_subagent", args, allow_subcluster=True)
+    assert agy.permission(s, "invoke_subagent", args) is not None
+    ans = _hook_call(_subcluster_flags(s, allow=True), s["cwd"], "invoke_subagent", args)
+    assert ans["decision"] == "deny", ans
+
+
+def test_subagent_schema_validation_and_send_message_confinement(cluster_home):
+    """S5/S12: Strict schema checks for define_subagent, manage_subagents, and send_message."""
+    s = {**spec(cluster_home), "allow_subcluster": True}
+    Path(s["dir"]).mkdir(parents=True, exist_ok=True)
+    flags = _subcluster_flags(s, allow=True)
+
+    # define_subagent: allowed without MCP/nested subagents; refused with either enabled
+    good_def = {"Name": "helper", "Description": "reads", "SystemPrompt": "help",
+                "EnableWriteTools": False}
+    assert agy.permission(s, "define_subagent", good_def) is None
+    assert _hook_call(flags, s["cwd"], "define_subagent", good_def)["decision"] == "force_ask"
+    for bad_def in ({**good_def, "EnableMCPTools": True},
+                    {**good_def, "EnableSubagentTools": True},
+                    {**good_def, "Unknown": 1}):
+        assert agy.permission(s, "define_subagent", bad_def) is not None
+        assert _hook_call(flags, s["cwd"], "define_subagent", bad_def)["decision"] == "deny"
+
+    # manage_subagents: list / kill with ids / kill_all allowed; bad action or empty kill denied
+    for good_mgmt in ({"Action": "list"}, {"Action": "kill", "ConversationIds": ["child-1"]},
+                      {"Action": "kill_all"}):
+        assert agy.permission(s, "manage_subagents", good_mgmt) is None
+        assert _hook_call(flags, s["cwd"], "manage_subagents", good_mgmt)["decision"] \
+            == "force_ask"
+    for bad_mgmt in ({"Action": "kill"}, {"Action": "kill", "ConversationIds": []},
+                     {"Action": "spawn"}, {"Action": "list", "Extra": 1}):
+        assert agy.permission(s, "manage_subagents", bad_mgmt) is not None
+        assert _hook_call(flags, s["cwd"], "manage_subagents", bad_mgmt)["decision"] == "deny"
+
+    # send_message: allowed ONLY for known tracked child; fails closed when child_conversations
+    # is absent, unreadable, or lacks the recipient, and refuses alias smuggling
+    s_tracked = {**s, "conversation_id": "parent-1", "child_conversations": ["child-1"]}
+    assert agy.permission(s_tracked, "send_message",
+                          {"Recipient": "child-1", "Message": "go"}) is None
+    assert agy.permission(s_tracked, "send_message",
+                          {"Recipient": "parent-1", "Message": "spoof"}) is not None
+    assert agy.permission(s_tracked, "send_message",
+                          {"Recipient": "other-conv", "Message": "x"}) is not None
+    # Fail closed in Gate 2 when child_conversations is absent
+    assert agy.permission(s, "send_message",
+                          {"Recipient": "other-conv", "Message": "x"}) is not None
+    assert agy.permission(s, "send_message",
+                          {"Recipient": "child-1", "Message": "x"}) is not None
+    # Fail closed in Gate 1 when --dir is missing, state.json is missing/unreadable/lacks key
+    flags_no_dir = [x for i, x in enumerate(flags)
+                    if x != "--dir" and (i == 0 or flags[i - 1] != "--dir")]
+    assert _hook_call(flags_no_dir, s["cwd"], "send_message",
+                      {"Recipient": "child-1", "Message": "go"})["decision"] == "deny"
+    assert _hook_call(flags, s["cwd"], "send_message",
+                      {"Recipient": "child-1", "Message": "go"})["decision"] == "deny"
+    (Path(s["dir"]) / "state.json").write_text("{not-json")
+    assert _hook_call(flags, s["cwd"], "send_message",
+                      {"Recipient": "child-1", "Message": "go"})["decision"] == "deny"
+    agy._write(Path(s["dir"]) / "state.json", {"conversation_id": "parent-1"})
+    assert _hook_call(flags, s["cwd"], "send_message",
+                      {"Recipient": "child-1", "Message": "go"})["decision"] == "deny"
+    agy._write(Path(s["dir"]) / "state.json",
+               {"conversation_id": "parent-1", "child_conversations": ["child-1"]})
+    assert _hook_call(flags, s["cwd"], "send_message",
+                      {"Recipient": "child-1", "Message": "go"})["decision"] == "force_ask"
+    assert _hook_call(flags, s["cwd"], "send_message",
+                      {"Recipient": "other-conv", "Message": "go"})["decision"] == "deny"
+
+    # Duplicate PascalCase + snake_case aliases are refused in both Gate 1 and Gate 2
+    for dup_tool, dup_args in (
+        ("send_message", {"Recipient": "child-1", "recipient": "other-conv", "Message": "hi"}),
+        ("send_message", {"Recipient": "child-1", "Message": "hi", "message": "bye"}),
+        ("manage_subagents", {"Action": "list", "action": "kill_all"}),
+        ("manage_subagents", {"Action": "kill", "ConversationIds": ["child-1"],
+                              "conversation_ids": ["other"]}),
+        ("define_subagent", {"EnableMCPTools": False, "enable_mcp_tools": True}),
+    ):
+        with pytest.raises(ValueError, match="cannot specify both"):
+            agy.translate(dup_tool, dup_args, allow_subcluster=True)
+        assert agy.permission(s_tracked, dup_tool, dup_args) is not None
+        assert _hook_call(flags, s["cwd"], dup_tool, dup_args)["decision"] == "deny"
+
+    for bad_rcpt in ("", "all", "coordinator", "parent", "*", "child 1"):
+        assert agy.permission(s_tracked, "send_message",
+                              {"Recipient": bad_rcpt, "Message": "x"}) is not None
+        assert _hook_call(flags, s["cwd"], "send_message",
+                          {"Recipient": bad_rcpt, "Message": "x"})["decision"] == "deny"
+    # Gate 1 blocks self/parent target directly
+    assert _hook_call(flags, s["cwd"], "send_message",
+                      {"Recipient": "parent-1", "Message": "x"},
+                      conv="parent-1", root="parent-1")["decision"] == "deny"
+
+
+@pytest.mark.parametrize("tool", ["run_workflow", "swarm", "post_message", "read_board",
+                                  "swarm_wait"])
+def test_excluded_tools_unconditionally_refused_even_with_allow_subcluster(cluster_home, tool):
+    """S6: /swarm tools and raw run_workflow stay refused in Gate 1 and Gate 2 even when
+    allow_subcluster=True."""
+    s = {**spec(cluster_home), "allow_subcluster": True}
+    Path(s["dir"]).mkdir(parents=True, exist_ok=True)
+    with pytest.raises(ValueError, match="refused"):
+        agy.translate(tool, {}, allow_subcluster=True)
+    assert agy.permission(s, tool, {}) is not None
+    ans = _hook_call(_subcluster_flags(s, allow=True), s["cwd"], tool, {})
+    assert ans["decision"] == "deny", ans
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("invoke_subagent", {"TypeName": "self", "Role": "Grandchild", "Prompt": "recurse"}),
+    ("define_subagent", {"Name": "nested", "Description": "d", "SystemPrompt": "p"}),
+])
+def test_child_subagent_cannot_spawn_or_define_grandchildren(cluster_home, tool, args):
+    """S12: max_depth = 1 refuses invoke_subagent/define_subagent from a child in Gate 1 & 2."""
+    s = {**spec(cluster_home), "allow_subcluster": True}
+    Path(s["dir"]).mkdir(parents=True, exist_ok=True)
+    flags = _subcluster_flags(s, allow=True)
+    ans = _hook_call(flags, s["cwd"], tool, args, conv="child-1", root="parent-1")
+    assert ans["decision"] == "deny" and "subagent_depth_exceeded" in ans["reason"], ans
+    gate2 = agy.permission(s, tool, args, is_child=True)
+    assert gate2 is not None and "subagent_depth_exceeded" in gate2, gate2
+
+
+def test_child_subagent_cannot_call_send_message_or_manage_subagents(cluster_home):
+    s = {**spec(cluster_home), "allow_subcluster": True}
+    Path(s["dir"]).mkdir(parents=True, exist_ok=True)
+    flags = _subcluster_flags(s, allow=True)
+    for tool, args in (("send_message", {"Recipient": "child-2", "Message": "hi"}),
+                       ("manage_subagents", {"Action": "kill_all"})):
+        ans = _hook_call(flags, s["cwd"], tool, args, conv="child-1", root="parent-1")
+        assert ans["decision"] == "deny", (tool, ans)
+        assert agy.permission(s, tool, args, is_child=True) is not None
+
+
+def test_agy_compose_propagates_subcluster_spec_and_validation_contract_note(cluster_home):
+    """S5/S12/S14: agy.compose propagates allow_subcluster and caps into spec, wires
+    --allow-subcluster in hooks_json only when enabled, and includes the Mode A
+    validation_contract prompt addendum for lead/worker/integrator."""
+    bundle = harness.load_default()
+    for role, allow, worker_allow, want_note in (
+        ("worker", True, None, True),
+        ("worker", False, None, True),
+        ("integrator", True, None, True),
+        ("lead", False, True, True),
+        ("reviewer", False, None, False),
+    ):
+        branch = f"work/{CID}/t-1" if role in ("worker", "integrator") else f"cluster/{CID}"
+        ctx = harness.SessionContext(
+            role=role, session_id=SID, cluster_home=str(cluster_home), home=os.environ["HOME"],
+            branch=branch, settings_path=str(cluster_home / f"{role}.json"),
+            allow_subcluster=allow, validation_contract="outer_owns_review",
+            worker_allow_subcluster=worker_allow,
+        )
+        composed = agy.VENDOR.compose(bundle, role, ctx)
+        sp = composed.settings
+        assert sp["allow_subcluster"] is allow
+        assert sp["max_subagents_per_turn"] == harness.DEFAULT_MAX_SUBAGENTS_PER_TURN
+        assert sp["max_subagents_per_session"] == harness.DEFAULT_MAX_SUBAGENTS_PER_SESSION
+        if want_note:
+            assert "outer_owns_review" in sp["system_prompt"]
+        else:
+            assert "outer_owns_review" not in sp["system_prompt"]
+        hooks_cmd = json.loads(agy.hooks_json(sp))["cluster"]["PreToolUse"][0]["hooks"][0][
+            "command"]
+        assert ("--allow-subcluster" in hooks_cmd) is allow

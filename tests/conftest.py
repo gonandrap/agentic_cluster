@@ -12,6 +12,7 @@ import homeguard
 import pytest
 from fakes.fake_agy import FakeAgy
 from fakes.fake_claude import FakeClaude
+from fakes.fake_codex import FakeCodex
 from fakes.fake_gh import FakeGh
 from homeguard import REAL_CLUSTER_HOME, REAL_HOME, REAL_HOME_WRITES
 
@@ -19,7 +20,7 @@ from cluster import db
 from cluster.cli import main
 
 FAKES = Path(__file__).parent / "fakes"
-BLOCKED = ("claude", "gh", "agy")
+BLOCKED = ("claude", "gh", "agy", "codex")
 SERIAL_RUN = "uv run pytest -n 0 -m serial"
 
 
@@ -85,7 +86,7 @@ def no_real_claude_or_gh(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(root / "claude-config"))
     monkeypatch.setenv("GH_CONFIG_DIR", str(root / "gh-config"))
-    for var in ("GH_TOKEN", "GITHUB_TOKEN", "GH_REPO"):
+    for var in ("GH_TOKEN", "GITHUB_TOKEN", "GH_REPO", "CODEX_HOME"):
         monkeypatch.delenv(var, raising=False)
     # a suite run from a Claude Code session must not record that session as a project
     # lead (`thin_client.leadcost`): the ids it would find are the running session's
@@ -139,6 +140,8 @@ def never_the_real_home(tmp_path, cluster_home, monkeypatch):
     fake_home = tmp_path / "test-user-home"
     fake_home.mkdir(exist_ok=True)
     monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(fake_home / ".config"))
+    monkeypatch.setenv("CLUSTER_REGISTRY", str(fake_home / ".config" / "cluster" / "homes.json"))
     _assert_isolated(tmp_path)
     before = len(REAL_HOME_WRITES)
     yield
@@ -148,6 +151,7 @@ def never_the_real_home(tmp_path, cluster_home, monkeypatch):
 
 def _assert_isolated(tmp_path: Path) -> None:
     from cluster import home as home_mod
+    from cluster import registry
 
     root = tmp_path.resolve()
     home = os.environ.get("HOME")
@@ -155,6 +159,8 @@ def _assert_isolated(tmp_path: Path) -> None:
     # a test may unset `$CLUSTER_HOME` (the `~/.cluster` default): it then resolves in HOME
     resolved = home_mod.cluster_home().resolve()
     assert resolved.is_relative_to(root) and resolved != REAL_CLUSTER_HOME
+    reg = registry.registry_path().resolve()
+    assert reg.is_relative_to(root), f"CLUSTER_REGISTRY={reg} left the tmp dir"
     assert Path.home().resolve() != REAL_HOME
 
 
@@ -218,6 +224,8 @@ def fake_agy(tmp_path, monkeypatch, cluster_home) -> Iterator[FakeAgy]:
     cache = agy_selftest.cache_file(cluster_home, agy.VERIFIED_VERSION)
     cache.parent.mkdir(parents=True)
     cache.write_text(json.dumps({"version": agy.VERIFIED_VERSION, "passed": True}))
+    sub_cache = agy_selftest.cache_file(cluster_home, agy.VERIFIED_VERSION, subcluster=True)
+    sub_cache.write_text(json.dumps({"version": agy.VERIFIED_VERSION, "passed": True}))
     yield fake
     for d in agy.agy_root(cluster_home).glob("k-*/s-*"):
         (d / "stop").write_text("")
@@ -226,3 +234,34 @@ def fake_agy(tmp_path, monkeypatch, cluster_home) -> Iterator[FakeAgy]:
     while any(agy.alive(d) for d in agy.agy_root(cluster_home).glob("k-*/s-*")):
         assert time.monotonic() < deadline, "an agy holder outlived its test"
         time.sleep(0.05)
+
+
+@pytest.fixture
+def fake_codex(tmp_path, monkeypatch, cluster_home) -> Iterator[FakeCodex]:
+    """The fake `codex` first on PATH, with its own state; the user's Codex login and model
+    catalog in `~/.codex`, and its version passed the self-test. At the end every fake and
+    every codex holder of the test is gone"""
+    from cluster.vendors import codex, codex_selftest, codex_vendor, holder
+
+    state = tmp_path / "fake-codex"
+    monkeypatch.setenv("PATH", f"{FAKES}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_CODEX_STATE", str(state))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    fake = FakeCodex(state)
+    assert Path(os.environ["HOME"]).resolve() != REAL_HOME  # never the user's own ~/.codex
+    user = Path(os.environ["HOME"]) / ".codex"
+    user.mkdir(parents=True, exist_ok=True)
+    (user / "auth.json").write_text('{"fake": true}')
+    (user / "models_cache.json").write_text(json.dumps({"models": [
+        {"slug": "gpt-test", "tool_mode": "code"}]}))
+    cache = codex_selftest.cache_file(cluster_home, codex_vendor.VERIFIED_VERSION)
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(json.dumps({"version": codex_vendor.VERIFIED_VERSION, "passed": True}))
+    yield fake
+    for d in codex.codex_root(cluster_home).glob("k-*/s-*"):
+        (d / "stop").write_text("")
+    deadline = time.monotonic() + 30
+    while any(holder.alive(d) for d in codex.codex_root(cluster_home).glob("k-*/s-*")):
+        assert time.monotonic() < deadline, "a codex holder outlived its test"
+        time.sleep(0.05)
+    fake.kill_all()
