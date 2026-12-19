@@ -2032,6 +2032,7 @@ def test_codex_holder_filters_unsafe_path_and_resolves_tmp_cli(cluster_home, fak
         "/usr/bin",
         "/bin",
     ])
+    monkeypatch.setenv("TMPDIR", str(tmpbin))
     monkeypatch.setenv("PATH", dirty)
     r.start()
     res = fake_codex.exec(r.conv, 'printf "%s" "$PATH" > path.txt', run=True)

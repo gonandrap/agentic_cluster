@@ -975,8 +975,10 @@ def test_codex_fetch_catalog_filters_unsafe_path_and_resolves_tmp_cli(cluster_ho
         "/usr/bin",
         "/bin",
     ])
-    models = codex.fetch_catalog(user, "0.174.0", {**os.environ, "PATH": dirty},
-                                 cluster_home=cluster_home)
+    models = codex.fetch_catalog(
+        user, "0.174.0", {**os.environ, "PATH": dirty, "TMPDIR": str(tmpbin)},
+        cluster_home=cluster_home,
+    )
     assert [m["slug"] for m in models] == ["gpt-cat"]
     got = seen_path.read_text().strip().split(os.pathsep)
     for bad in (str(tmpbin), ".", "rel/bin", str(cluster_home), "/tmp/evil", str(ww)):

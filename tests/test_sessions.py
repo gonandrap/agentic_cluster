@@ -1034,6 +1034,7 @@ def test_claude_spawn_and_roster_work_when_fake_binary_is_in_tmp_path(conn, made
         f'#!/bin/sh\nprintf "%s\\n" "$PATH" >> "{seen_path}"\nexec "{real_fake}" "$@"\n'
     )
     wrapper.chmod(0o755)
+    monkeypatch.setenv("TMPDIR", str(tmpbin))
     monkeypatch.setenv(
         "PATH",
         os.pathsep.join([str(tmpbin), str(Path(sys.executable).parent), "/usr/bin", "/bin"]),
