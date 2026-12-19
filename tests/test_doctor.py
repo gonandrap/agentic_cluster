@@ -575,3 +575,52 @@ exit 0
     # strictly read-only
     conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     assert _digest(path) == before
+
+
+def test_doctor_skips_missing_proc_on_darwin(conn, cluster_home, monkeypatch):
+    import sys
+
+    from cluster import units
+
+    _seed_healthy_ticks(conn, cluster_home)
+    real_exists = Path.exists
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(units, "PROC_ROOT", Path("/proc"))
+    monkeypatch.setattr(
+        Path, "exists",
+        lambda self, *, follow_symlinks=True: (
+            False if self == Path("/proc") else real_exists(self, follow_symlinks=follow_symlinks)
+        ),
+    )
+
+    assert units.scan_claude() == ([], [])
+    out = doctor.doctor(vendors=False)
+    assert out["claude_in_units"] == []
+    assert out["proc_unreadable"] == []
+    assert out["problems"] == []
+
+
+def test_doctor_reports_missing_proc_on_linux_and_nondefault_proc_on_darwin(
+        conn, cluster_home, tmp_path, monkeypatch):
+    import sys
+
+    from cluster import units
+
+    _seed_healthy_ticks(conn, cluster_home)
+    missing = tmp_path / "missing-proc"
+
+    # Linux with missing PROC_ROOT still reports unreadable process table
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(units, "PROC_ROOT", missing)
+    assert units.scan_claude() == ([], [0])
+    out_linux = doctor.doctor(vendors=False)
+    assert out_linux["proc_unreadable"] == [0]
+    assert any("process table could not be read" in p for p in out_linux["problems"])
+
+    # Darwin with a non-default monkeypatched missing PROC_ROOT still reports unreadable
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(units, "PROC_ROOT", missing)
+    assert units.scan_claude() == ([], [0])
+    out_darwin_custom = doctor.doctor(vendors=False)
+    assert out_darwin_custom["proc_unreadable"] == [0]
+    assert any("process table could not be read" in p for p in out_darwin_custom["problems"])

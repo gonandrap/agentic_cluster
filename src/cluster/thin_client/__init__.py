@@ -295,10 +295,13 @@ def _parser() -> Parser:
                        " orders and why, the loop's last tick")
     i.add_argument("--project", help="only this project's rows")
     i.add_argument("--order", help="only this order's rows")
-    u = sub.add_parser("unit", help="print a systemd user unit (or --launchd plist) for the"
-                       " loop (`client run`)")
+    u = sub.add_parser("unit", help="print a service unit (systemd or macOS LaunchAgent plist)"
+                       " for the loop (`client run`)")
+    u.add_argument("--format", choices=units.UNIT_FORMATS, default=None,
+                   help="unit format: systemd or launchd (default: launchd on macOS, systemd"
+                        " otherwise)")
     u.add_argument("--launchd", action="store_true",
-                   help="print a macOS LaunchAgent plist instead of a systemd unit")
+                   help="alias for --format launchd")
     for s in sub.choices.values():
         s.add_argument("--json", action="store_true", help="one JSON object on one line")
     return p
@@ -314,7 +317,12 @@ def main(verb: str, argv: list[str]) -> int:
     except SystemExit as exc:  # --help
         return int(exc.code or 0)
     if ns.sub == "unit" and not ns.json:
-        text = (units.launchd_plist(units.CLIENT) if ns.launchd
+        try:
+            fmt = units.resolve_unit_format(ns.format, launchd=ns.launchd)
+        except ValueError as exc:
+            boundary.emit({"ok": False, "error": "bad_args", "detail": str(exc)}, False)
+            return boundary.BAD_ARGS
+        text = (units.launchd_plist(units.CLIENT) if fmt == "launchd"
                 else units.unit_text(units.CLIENT))
         print(text, end="")
         return 0
@@ -325,7 +333,12 @@ def dispatch(ns: argparse.Namespace, transport: Transport | None = None) -> dict
     if ns.sub == "unit":
         from .. import CONTRACT
 
-        text = (units.launchd_plist(units.CLIENT) if getattr(ns, "launchd", False)
+        try:
+            fmt = units.resolve_unit_format(getattr(ns, "format", None),
+                                            launchd=getattr(ns, "launchd", False))
+        except ValueError as exc:
+            return {"ok": False, "error": "bad_args", "detail": str(exc)}
+        text = (units.launchd_plist(units.CLIENT) if fmt == "launchd"
                 else units.unit_text(units.CLIENT))
         return {"ok": True, "contract": CONTRACT, "unit": text}
     try:

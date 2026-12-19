@@ -1655,7 +1655,8 @@ def stop_all(conn: sqlite3.Connection, order_id: str | None = None,
 
 def main(verb: str, argv: list[str]) -> int:
     """`cluster supervisor run [--once] [--interval S]`, `supervisor tick`,
-    `supervisor unit [--launchd] [--json]`, `supervisor stop-all [--order <id>]`"""
+    `supervisor unit [--format {systemd,launchd}] [--launchd] [--json]`,
+    `supervisor stop-all [--order <id>]`"""
     as_json = "--json" in argv
     rest = [a for a in argv if a != "--json"]
     p = _Parser(prog="cluster supervisor", description="the cluster's loop")
@@ -1664,28 +1665,40 @@ def main(verb: str, argv: list[str]) -> int:
     run.add_argument("--once", action="store_true", help="one tick, then exit")
     run.add_argument("--interval", type=float, default=Config.interval)
     sub.add_parser("tick", help="one tick, its result printed")
-    u = sub.add_parser("unit", help="print a systemd user unit (or --launchd plist) for this"
-                       " cluster home")
+    u = sub.add_parser("unit", help="print a service unit (systemd or macOS LaunchAgent plist)"
+                       " for this cluster home")
+    u.add_argument("--format", choices=units.UNIT_FORMATS, default=None,
+                   help="unit format: systemd or launchd (default: launchd on macOS, systemd"
+                        " otherwise)")
     u.add_argument("--launchd", action="store_true",
-                   help="print a macOS LaunchAgent plist instead of a systemd unit")
+                   help="alias for --format launchd")
     sa = sub.add_parser("stop-all", help="stop every live session now, without the loop")
     sa.add_argument("--order", default=None, help="only this order's sessions")
 
     if rest[:1] == ["unit"] and not as_json:
         try:
             ns = p.parse_args(rest)
+            fmt = units.resolve_unit_format(ns.format, launchd=ns.launchd)
         except VerbError as exc:
             boundary.emit(exc.payload(), as_json)
             return boundary.BAD_ARGS
+        except ValueError as exc:
+            boundary.emit(VerbError("bad_args", detail=str(exc)).payload(), as_json)
+            return boundary.BAD_ARGS
         except SystemExit as exc:  # --help
             return int(exc.code or 0)
-        print(unit_text(launchd=ns.launchd), end="")
+        print(unit_text(launchd=(fmt == "launchd")), end="")
         return 0
 
     def body() -> dict[str, Any]:
         ns = p.parse_args(rest)
         if ns.action == "unit":
-            return {"ok": True, "contract": CONTRACT, "unit": unit_text(launchd=ns.launchd)}
+            try:
+                fmt = units.resolve_unit_format(ns.format, launchd=ns.launchd)
+            except ValueError as exc:
+                raise VerbError("bad_args", detail=str(exc)) from exc
+            return {"ok": True, "contract": CONTRACT,
+                    "unit": unit_text(launchd=(fmt == "launchd"))}
         if ns.action == "stop-all":
             conn = db.connect()
             try:
