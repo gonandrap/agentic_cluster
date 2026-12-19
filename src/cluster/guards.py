@@ -3497,13 +3497,19 @@ def _git_output_targets(sub: str, args: list[Word], home: str) -> list[Word]:
             targets.append(_opt_target(val, v.raw, v.glob, from_brace, home))
         elif sub == "format-patch" and _abbrev_of(name, ("--output-directory",)):
             if sep:
-                if trusted_opt and val:
+                if not val:
+                    has_fp_dir = False
+                elif trusted_opt:
                     has_fp_dir = True
                 targets.append(_opt_target(val, v.raw, v.glob, from_brace, home))
             elif nxt is not None:
-                if trusted_opt and nxt.text:
+                if not nxt.text:
+                    has_fp_dir = False
+                elif trusted_opt:
                     has_fp_dir = True
                 targets.append(nxt)
+            else:
+                has_fp_dir = False
         elif (sub in ("format-patch", "archive") and t.startswith("-")
               and not t.startswith("--") and "o" in t[1:]):
             letters = t[1:]
@@ -3517,9 +3523,14 @@ def _git_output_targets(sub: str, args: list[Word], home: str) -> list[Word]:
                         has_fp_dir = True
                     targets.append(Word(rest, v.raw, v.glob))
                 elif nxt is not None:
-                    if sub == "format-patch" and trusted_opt and nxt.text:
-                        has_fp_dir = True
+                    if sub == "format-patch":
+                        if not nxt.text:
+                            has_fp_dir = False
+                        elif trusted_opt:
+                            has_fp_dir = True
                     targets.append(nxt)
+                elif sub == "format-patch":
+                    has_fp_dir = False
         if sub == "format-patch":
             prev_may_take_val = not _is_fp_no_arg(t)
     if sub == "format-patch" and not has_fp_dir and not fp_stdout and not fp_help:
