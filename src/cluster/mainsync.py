@@ -21,7 +21,7 @@ changes.
 
 import sqlite3
 
-from . import db, events, gitcmd, ids, layout, machines
+from . import db, events, gitcmd, ids, integrity, layout, machines
 from . import queuestate as qs
 from .orders import base_sha_of
 from .queuestate import Ctx
@@ -146,12 +146,13 @@ def _main_conflict(ctx: Ctx, main_sha: str, cluster_sha: str, files: list[str]) 
             "SELECT 1 FROM tasks WHERE task_id = ?", (t,)).fetchone() is not None)
         branch = layout.task_branch(ctx.cluster_id, tid, ctx.default_branch)
         brief = _brief(ctx, main_sha, files)
+        seal = integrity.task_seal(tid, ctx.order_id, branch, home=ctx.home)
         conn.execute(
             "INSERT INTO tasks (task_id, order_id, kind, title, brief, state, reason, branch,"
-            " created_at, updated_at) VALUES (?, ?, 'main_sync', ?, ?, 'pending',"
-            " 'main_conflict', ?, ?, ?)",
+            " created_at, updated_at, seal) VALUES (?, ?, 'main_sync', ?, ?, 'pending',"
+            " 'main_conflict', ?, ?, ?, ?)",
             (tid, ctx.order_id, f"Merge {ctx.default_branch} into {ctx.branch}", brief, branch,
-             ctx.now, ctx.now))
+             ctx.now, ctx.now, seal))
         qs.put(conn, qs.key(tid, "repair"), {"cause": "main_conflict", "pr": None,
                                              "brief": brief})
         qs.tell(conn, ctx.order_id,

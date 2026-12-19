@@ -9,7 +9,18 @@ import threading
 import pytest
 from gitfix import new_cluster
 
-from cluster import db, events, harness, machines, roster, sessions, trust, vendors, worktrees
+from cluster import (
+    db,
+    events,
+    harness,
+    integrity,
+    machines,
+    roster,
+    sessions,
+    trust,
+    vendors,
+    worktrees,
+)
 from cluster.errors import VerbError
 
 CID = "k-0000000a"
@@ -25,11 +36,12 @@ def made(conn, tmp_path, fake_claude):
 
 @pytest.fixture
 def task(conn, made):
+    branch = f"work/{CID}/{TASK}"
     with db.write(conn):
         conn.execute("INSERT INTO tasks (task_id, order_id, kind, title, brief, state, branch,"
-                     " created_at, updated_at) VALUES (?, 'o-1', 'work', 'Fix it',"
-                     " 'Fix the thing.', 'running', ?, 1, 1)",
-                     (TASK, f"work/{CID}/{TASK}"))
+                     " created_at, updated_at, seal) VALUES (?, 'o-1', 'work', 'Fix it',"
+                     " 'Fix the thing.', 'running', ?, 1, 1, ?)",
+                     (TASK, branch, integrity.task_seal(TASK, "o-1", branch)))
     return worktrees.add_task_worktree(conn, "o-1", TASK, config=trust.config_path())
 
 
@@ -142,8 +154,9 @@ def test_roles_and_tasks_must_match(conn, made, fake_claude):
     with pytest.raises(VerbError) as e:
         with db.write(conn):
             conn.execute("INSERT INTO tasks (task_id, order_id, kind, title, brief, state,"
-                         " created_at, updated_at) VALUES (?, 'o-1', 'work', 't', 'b',"
-                         " 'running', 1, 1)", ("t-0000000c",))
+                         " created_at, updated_at, seal) VALUES (?, 'o-1', 'work', 't', 'b',"
+                         " 'running', 1, 1, ?)",
+                         ("t-0000000c", integrity.task_seal("t-0000000c", "o-1", None)))
         sessions.spawn(conn, "o-1", "worker", "t-0000000c")  # no worktree yet
     assert e.value.error == "no_worktree"
 
@@ -225,10 +238,11 @@ def test_spawning_without_a_roster_entry_is_respawned_once_then_lost(conn, made,
                                                                      monkeypatch):
     with db.write(conn):  # a row whose writer died before it claimed the start
         conn.execute("INSERT INTO sessions (session_id, name, order_id, role, cwd,"
-                     " settings_path, state, bundle, created_at) VALUES ('s-00000001',"
-                     " ?, 'o-1', 'lead', ?, ?, 'spawning', 'default@1', 1000)",
+                     " settings_path, state, bundle, created_at, seal) VALUES ('s-00000001',"
+                     " ?, 'o-1', 'lead', ?, ?, 'spawning', 'default@1', 1000, ?)",
                      (f"{CID}-lead-lead-1", str(made.path),
-                      str(sessions.settings_path(CID, "s-00000001"))))
+                      str(sessions.settings_path(CID, "s-00000001")),
+                      integrity.session_seal("s-00000001", "o-1", "lead", None, str(made.path))))
     sid = "s-00000001"
     assert rec(conn, sid, [], now=1010).action == "wait"
     d = rec(conn, sid, [], now=1061)

@@ -2,7 +2,7 @@
 
 import sqlite3
 
-from cluster import db
+from cluster import db, integrity
 
 
 def order(conn: sqlite3.Connection, order_id: str = "o-1", state: str = "held",
@@ -16,12 +16,13 @@ def order(conn: sqlite3.Connection, order_id: str = "o-1", state: str = "held",
 
 
 def task(conn: sqlite3.Connection, task_id: str, state: str, order_id: str = "o-1",
-         asked_from: str | None = None) -> None:
+         asked_from: str | None = None, branch: str | None = None) -> None:
+    seal = integrity.task_seal(task_id, order_id, branch)
     with db.write(conn):
         conn.execute(
-            "INSERT INTO tasks (task_id, order_id, kind, title, brief, state, asked_from,"
-            " created_at, updated_at) VALUES (?, ?, 'work', 't', 'b', ?, ?, 1, 1)",
-            (task_id, order_id, state, asked_from))
+            "INSERT INTO tasks (task_id, order_id, kind, title, brief, state, branch, asked_from,"
+            " created_at, updated_at, seal) VALUES (?, ?, 'work', 't', 'b', ?, ?, ?, 1, 1, ?)",
+            (task_id, order_id, state, branch, asked_from, seal))
 
 
 def question(conn: sqlite3.Connection, question_id: str, state: str = "open",
@@ -35,12 +36,13 @@ def question(conn: sqlite3.Connection, question_id: str, state: str = "open",
 
 
 def session(conn: sqlite3.Connection, session_id: str, state: str, order_id: str = "o-1",
-            task_id: str | None = None, role: str = "worker") -> None:
+            task_id: str | None = None, role: str = "worker", cwd: str | None = None) -> None:
+    seal = integrity.session_seal(session_id, order_id, role, task_id, cwd)
     with db.write(conn):
         conn.execute(
-            "INSERT INTO sessions (session_id, name, order_id, task_id, role, state, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, 1)",
-            (session_id, f"name-{session_id}", order_id, task_id, role, state))
+            "INSERT INTO sessions (session_id, name, order_id, task_id, role, cwd, state,"
+            " created_at, seal) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)",
+            (session_id, f"name-{session_id}", order_id, task_id, role, cwd, state, seal))
 
 
 def command(conn: sqlite3.Connection, command_id: str, state: str,

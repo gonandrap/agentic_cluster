@@ -46,7 +46,18 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-from . import CONTRACT, db, events, layout, machines, orderwait, questions, sessions, worktrees
+from . import (
+    CONTRACT,
+    db,
+    events,
+    integrity,
+    layout,
+    machines,
+    orderwait,
+    questions,
+    sessions,
+    worktrees,
+)
 from . import queuestate as qs
 from .errors import VerbError
 
@@ -194,6 +205,11 @@ def request(conn: sqlite3.Connection, order: sqlite3.Row, task: sqlite3.Row, tex
                        if w else "it never had one")
                     + f"): {NEW_TASK_HINT}"))
     assert w is not None
+    integrity.verify_task(conn, task, session_id=w["session_id"])
+    integrity.validate_task_branch(
+        task["branch"], order["cluster_id"], tid, order["default_branch"],
+        conn=conn, order_id=order["order_id"], session_id=w["session_id"])
+    integrity.verify_session(conn, w)
     prior = record(conn, tid) or {}
     n = int(prior.get("n") or 0) + 1
     try:
@@ -203,8 +219,10 @@ def request(conn: sqlite3.Connection, order: sqlite3.Row, task: sqlite3.Row, tex
     old = task["pr"]
     pr = conn.execute("SELECT merge_sha, head_sha FROM prs WHERE order_id = ? AND number = ?",
                       (order["order_id"], old)).fetchone() if old is not None else None
+    new_seal = integrity.task_seal(tid, order["order_id"], branch)
     machines.move_task(conn, tid, "integrated", "running", reason="reopened",
-                       sets={"pr": None, "delivered_at": None, "branch": branch}, now=now)
+                       sets={"pr": None, "delivered_at": None, "branch": branch, "seal": new_seal},
+                       now=now)
     qs.put(conn, key(tid), {
         "n": n, "state": "requested", "session_id": w["session_id"], "text": text,
         "from_pr": old, "from_branch": task["branch"], "from_delivered_at": task["delivered_at"],
@@ -242,8 +260,17 @@ def _revert(conn: sqlite3.Connection, task_id: str, rec: dict[str, Any], phase: 
     marked for stopping, `phase` recorded and appended"""
     db.require_write(conn)
     t = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
-    restore = {"pr": rec.get("from_pr"), "branch": rec.get("from_branch"),
-               "delivered_at": rec.get("from_delivered_at")}
+    from_branch = rec.get("from_branch")
+    if from_branch is not None:
+        o = conn.execute("SELECT cluster_id, default_branch FROM orders WHERE order_id = ?",
+                         (t["order_id"],)).fetchone()
+        if o is not None:
+            from_branch = integrity.validate_task_branch(
+                from_branch, o["cluster_id"], task_id, o["default_branch"],
+                conn=conn, order_id=t["order_id"])
+    restore = {"pr": rec.get("from_pr"), "branch": from_branch,
+               "delivered_at": rec.get("from_delivered_at"),
+               "seal": integrity.task_seal(task_id, t["order_id"], from_branch)}
     state = t["state"]
     if state == "asking":
         questions.withdraw_for_task(conn, task_id, "task_ended", now)
@@ -327,9 +354,14 @@ def refresh(conn: sqlite3.Connection, order: sqlite3.Row, task: sqlite3.Row,
     left: build caches). Returns {head, files (changed on the integration branch since the PR
     merged, or None), discarded, removed (untracked), kept_tip, branch, integration}"""
     cid, tid = order["cluster_id"], task["task_id"]
+    integrity.verify_task(conn, task, home=home)
+    branch = integrity.validate_task_branch(
+        task["branch"], cid, tid, order["default_branch"],
+        conn=conn, order_id=order["order_id"], allow_none=False)
     clone = layout.clone_dir(cid, home)
     integ_branch = layout.cluster_branch(cid, order["default_branch"])
-    branch = str(task["branch"])
+    integrity.check_branch_ref_safe(clone, branch, conn=conn,
+                                    order_id=order["order_id"], task_id=tid)
     qs.git("fetch", "-q", "--prune", "origin", cwd=clone, timeout=qs.GIT_REMOTE_TIMEOUT_S)
     integ = f"refs/remotes/origin/{integ_branch}"
     wt = layout.task_worktree(cid, tid, home)
@@ -352,6 +384,8 @@ def refresh(conn: sqlite3.Connection, order: sqlite3.Row, task: sqlite3.Row,
     # what is left behind is named to the worker
     landed = tip is None or under(tip, integ) or under(tip, rec.get("head_sha"))
     kept_tip = None if landed else tip
+    integrity.check_branch_ref_safe(wt, branch, conn=conn,
+                                    order_id=order["order_id"], task_id=tid)
     qs.git("checkout", "-q", "--force", "--no-track", "-B", branch, integ, cwd=wt)
     base = layout.task_branch(cid, tid, order["default_branch"])
     for old in qs.git("for-each-ref", "--format=%(refname:short)", f"refs/heads/{base}-r*",
@@ -441,12 +475,20 @@ def deliver(conn: sqlite3.Connection, task_id: str, *, now: float, cluster_bin: 
     if task["state"] != "running":
         return fail(conn, task_id, f"the task left `running` ({task['state']}) before its "
                     "worker was resumed", now)
+    assert w is not None
+    integrity.verify_task(conn, task, home=home, session_id=sid)
+    integrity.validate_task_branch(
+        task["branch"], order["cluster_id"], task_id, order["default_branch"],
+        conn=conn, order_id=order["order_id"], session_id=sid, allow_none=False)
+    integrity.verify_session(conn, w, home=home)
     if rec["state"] == "requested":
         owner = f"reopen/{task_id}"
         if not qs.claim(conn, order["order_id"], owner, now, lease=LEASE_S):
             return {"waiting": "the merge queue holds the clone"}
         try:
             done = refresh(conn, order, task, rec, home=home, config=config)
+        except integrity.StoreIntegrityError:
+            raise
         except Exception as exc:  # git or a worktree refusal: counted, retried, then given up
             return _count(conn, task_id, rec, f"refresh failed: {str(exc)[:200]}", now)
         finally:
@@ -461,6 +503,8 @@ def deliver(conn: sqlite3.Connection, task_id: str, *, now: float, cluster_bin: 
         sessions.recompose(conn, sid, cluster_bin=cluster_bin, env=env, home=home)  # the new branch
         sessions.send(conn, sid, cluster_bin=cluster_bin, env=env, config=config, home=home,
                       states=sessions.REOPEN_STATES)
+    except integrity.StoreIntegrityError:
+        raise
     except (sessions.ResumeRefused, sessions.ResumeForked) as exc:
         return fail(conn, task_id, f"its worker session {sid} could not be resumed ({exc.error})",
                     now, gone=True)
@@ -795,7 +839,12 @@ def drop_branch(conn: sqlite3.Connection, task_id: str, *, now: float,
     order = conn.execute("SELECT * FROM orders WHERE order_id = ?",
                          (task["order_id"],)).fetchone()
     cid = order["cluster_id"]
+    branch = integrity.validate_task_branch(
+        branch, cid, task_id, order["default_branch"],
+        conn=conn, order_id=order["order_id"], allow_none=False)
     clone = layout.clone_dir(cid, home)
+    integrity.check_branch_ref_safe(clone, branch, conn=conn,
+                                    order_id=order["order_id"], task_id=task_id)
     owner = f"reopen/{task_id}"
     if not qs.claim(conn, order["order_id"], owner, now, lease=LEASE_S):
         return None
