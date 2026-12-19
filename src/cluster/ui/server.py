@@ -173,21 +173,26 @@ def _port(value: str) -> int:
 
 def _unit_main(argv: list[str]) -> int:
     p = _Args(prog="cluster ui unit",
-              description="print a systemd user unit (or --launchd plist) for the status page")
+              description="print a service unit (systemd or macOS LaunchAgent plist) for the"
+                          " status page")
     p.add_argument("--port", type=_port, default=None,
                    help="pass --port N in the unit (default: omit --port, server uses 8790)")
+    p.add_argument("--format", choices=units.UNIT_FORMATS, default=None,
+                   help="unit format: systemd or launchd (default: launchd on macOS, systemd"
+                        " otherwise)")
     p.add_argument("--launchd", action="store_true",
-                   help="print a macOS LaunchAgent plist instead of a systemd unit")
+                   help="alias for --format launchd")
     p.add_argument("--json", action="store_true", help="print the unit as one JSON object")
     try:
         a = p.parse_args(argv)
+        fmt = units.resolve_unit_format(a.format, launchd=a.launchd)
     except ValueError as exc:
         print(json.dumps({"ok": False, "error": "bad_args", "detail": str(exc),
                           "contract": CONTRACT}))
         return 2
     except SystemExit as exc:  # --help
         return int(exc.code or 0)
-    text = (units.launchd_plist(units.UI, port=a.port) if a.launchd
+    text = (units.launchd_plist(units.UI, port=a.port) if fmt == "launchd"
             else units.unit_text(units.UI, port=a.port))
     if a.json:
         print(json.dumps({"ok": True, "contract": CONTRACT, "unit": text}, sort_keys=True))
@@ -198,8 +203,8 @@ def _unit_main(argv: list[str]) -> int:
 
 def main(verb: str, argv: list[str]) -> int:
     """`cluster ui [--port N] [--host 127.0.0.1] [--json]`: serve until interrupted
-    (Ctrl-C, SIGTERM); `cluster ui unit [--port N] [--launchd] [--json]` prints a systemd
-    user unit or macOS LaunchAgent plist for it"""
+    (Ctrl-C, SIGTERM); `cluster ui unit [--port N] [--format {systemd,launchd}] [--launchd]
+    [--json]` prints a systemd user unit or macOS LaunchAgent plist for it"""
     if argv[:1] == ["unit"]:
         return _unit_main(argv[1:])
     p = _Args(prog="cluster ui", description="the local, read-only status page")

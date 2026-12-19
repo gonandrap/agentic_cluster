@@ -836,11 +836,18 @@ crash-safe, so the next start picks up where it stopped. The units (`cluster sup
 process only, and SIGKILL to what is left of the unit only after the main process exited or
 `TimeoutStopSec` (180 s for the supervisor, 90 s for the client loop, 15 s for the UI) ran out.
 Under the default `KillMode=control-group` every child got SIGTERM at once and died mid-step.
-With `--launchd`, each unit verb renders a macOS LaunchAgent XML plist instead (rendering only:
-no `launchctl` calls and no directories or files created) with `Label`
+All three unit verbs accept `--format {systemd,launchd}` (defaulting to `launchd` on macOS and
+`systemd` otherwise; `--launchd` is kept as a backwards-compatible alias for `--format launchd`
+and conflicts with `--format systemd`). In `launchd` format each verb renders a macOS LaunchAgent
+XML plist (rendering only: no `launchctl` calls and no directories or files created) with `Label`
 `com.cluster.<home-hash>.{supervisor,client,ui}` (8-char sha256 of resolved `$CLUSTER_HOME`),
 `ProgramArguments`, `EnvironmentVariables` (`CLUSTER_HOME`, `PATH`, and any non-empty variable on
-`units.IDENTITY_ENV`), `RunAtLoad = true`,
+`units.IDENTITY_ENV`), `ProcessType = Interactive` (preventing macOS launchd background QoS
+throttling of the services and their child processes such as `pytest`, `git`, `gh`, and vendor
+CLIs `agy`/`claude`/`codex`), `AbandonProcessGroup = true` (detached session daemons and vendor
+holders such as `claude --bg`, `agy-holder`, and `codex-holder` survive supervisor/client restarts
+and `launchctl bootout`/`kickstart`, matching Linux `KillMode=mixed` + `systemd-run --scope`),
+`RunAtLoad = true`,
 `KeepAlive = true` for supervisor and client (`{SuccessfulExit: false}` for ui),
 `ThrottleInterval = 5`, `ExitTimeOut` matching `TimeoutStopSec` (180 / 90 / 15 s), and
 `StandardOutPath` / `StandardErrorPath` under `$CLUSTER_HOME/logs/` (`<unit>.out.log`,
@@ -879,16 +886,22 @@ as they start and remove it as they exit. A record names its process exactly: th
 start time (`/proc/<pid>/stat` field 22), so a pid the kernel has since given to another program
 is not taken for it. `cluster doctor` lists the live ones as `processes` and reports each one
 still running another commit than the installed package (a problem line: restart it).
-`cluster upgrade` (README "Upgrading") installs another commit and restarts the units around
-it at once, one upgrade per home at a time (`upgrade.lock`); it waits for a quiet moment only
-when asked (`--wait-quiet MIN`). From the SIGTERM it sends
-a unit on, the upgrade owns bringing that unit back: a slow exit is waited for, then escalated
-to `systemctl --user stop`, and every way out (done, failed, rolled back, Ctrl-C, SIGTERM,
-SIGHUP, an unexpected error) ends with a working commit installed and each unit it stopped
-started again, or names the unit left down (`down`) with the command to start it. With the
+`cluster upgrade` (README "Upgrading") installs another commit and restarts the services around
+it at once across both Linux (`systemd --user`) and macOS (`launchd` / `launchctl` in
+`gui/<uid>`, using `bootout`, `bootstrap`, and `kickstart` without modifying plists), one upgrade
+per home at a time (`upgrade.lock`); it waits for a quiet moment only
+when asked (`--wait-quiet MIN`). From the stop signal it sends
+a service on, the upgrade owns bringing that service back: on Linux a slow exit is waited for,
+then escalated to `systemctl --user stop`; on macOS `launchctl bootout` unloads the service so
+`KeepAlive` does not respawn during the swap, and `launchctl bootstrap` / `kickstart` brings it
+back. Every way out (done, failed, rolled back, Ctrl-C, SIGTERM,
+SIGHUP, an unexpected error) ends with a working commit installed and each service it stopped
+started again, or names the service left down (`down`) with the command to start it. With the
 target installed already, it restarts only the services doctor reports on an older commit.
-It fails its check on an old-commit process only when that process is the `MainPID` of a unit
-it started; any other one is a note.
+It fails its check on an old-commit process only when that process is the `MainPID` of a service
+it started (or a managed supervisor/client/holder); a hand-started UI is a note. On macOS where
+Linux `/proc` does not exist, `units.scan_claude()` skips the `/proc/<pid>/cgroup` walk (returning
+`([], [])`) so `cluster doctor` does not emit a false-positive unreadable process-table problem.
 
 **Upgrading while sessions work.** Sessions are `claude` processes of the Claude Code daemon;
 the supervisor and the client loop only start, resume, stop and observe them, so an upgrade
@@ -1590,8 +1603,9 @@ disables this hold), it releases the oldest `held` order, so releases never race
 do not pile up unmerged. `ready_for_main` still is not live (2.4); the hold is the client's own. It
 runs `notify_cmd` with one line per client event (2.3) and `learn_cmd` per `learning` (for Jarvis:
 `jarvis learn add --project <p> -- <text>`); the cluster never calls `jarvis`. The user works
-through `cluster inbox` and `cluster answer`. `client run` runs under its own user unit (`cluster client unit [--launchd] [--json]`, systemd
-`KillMode=mixed`, `Restart=on-failure`, or LaunchAgent plist); on SIGTERM it finishes the
+through `cluster inbox` and `cluster answer`. `client run` runs under its own service unit (`cluster client unit [--format {systemd,launchd}] [--launchd] [--json]`, systemd
+`KillMode=mixed`, `Restart=on-failure`, or macOS LaunchAgent plist with `ProcessType=Interactive`
+and `AbandonProcessGroup=true`); on SIGTERM it finishes the
 tick's step in flight, starts no later step and exits 0 (3.2 "A graceful stop").
 
 ## 5. The UI
@@ -1599,7 +1613,7 @@ tick's step in flight, starts no later step and exits 0 (3.2 "A graceful stop").
 `cluster ui [--port 8790] [--host 127.0.0.1]`: binds 127.0.0.1 (`--host` takes loopback addresses
 only); answers 421 unless `Host` is `127.0.0.1:<port>`, `localhost:<port>` or the bound address;
 GET only; renders `status` (2.5), each session's start context and last wake beside its target,
-and "as of". `cluster ui unit [--port N] [--launchd] [--json]` prints a systemd user unit or
+and "as of". `cluster ui unit [--port N] [--format {systemd,launchd}] [--launchd] [--json]` prints a systemd user unit or
 macOS LaunchAgent plist for it (with `--port N`, `ExecStart` / `ProgramArguments` pass
 `--port N`; without `--port`, the flag is omitted and the server binds its 8790 default); a ui
 left running after an install keeps the old code, which `cluster doctor` reports (3.2 "Which

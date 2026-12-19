@@ -14,6 +14,7 @@ import os
 import plistlib
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -395,7 +396,9 @@ def test_unit_text_carries_all_identity_vars_and_never_writes_secrets(cluster_ho
     }
 
 
-def test_the_verbs_print_the_units(capsys, cluster_home):
+def test_the_verbs_print_the_units(capsys, cluster_home, monkeypatch):
+    # Linux default: systemd user units
+    monkeypatch.setattr(sys, "platform", "linux")
     for argv, command in ((["supervisor", "unit"], "supervisor run"),
                           (["client", "unit"], "client run"), (["ui", "unit"], " ui")):
         assert main(argv) == 0
@@ -405,6 +408,19 @@ def test_the_verbs_print_the_units(capsys, cluster_home):
         assert exec_line.endswith(command) and exec_line.split("=", 1)[1].startswith("/")
     assert main(["client", "unit", "--json"]) == 0
     assert "client run" in capsys.readouterr().out
+
+    # macOS default: LaunchAgent plists
+    monkeypatch.setattr(sys, "platform", "darwin")
+    for argv, tail in ((["supervisor", "unit"], ["supervisor", "run"]),
+                       (["client", "unit"], ["client", "run"]),
+                       (["ui", "unit"], ["ui"])):
+        assert main(argv) == 0
+        plist = plistlib.loads(capsys.readouterr().out.encode("utf-8"))
+        assert plist["ProgramArguments"][0].startswith("/")
+        assert plist["ProgramArguments"][1:] == tail
+        assert plist["EnvironmentVariables"]["CLUSTER_HOME"] == str(layout.home_dir(cluster_home))
+        assert plist["ProcessType"] == "Interactive"
+        assert plist["AbandonProcessGroup"] is True
 
 
 def test_the_client_unit_starts_after_the_supervisor(cluster_home):
@@ -451,6 +467,8 @@ def test_launchd_plist_rendering(cluster_home, name, short, cmd_args, keep_alive
         "CLUSTER_HOME": str(resolved),
         "PATH": "/opt/x/bin:/usr/bin",
     }
+    assert plist["ProcessType"] == "Interactive"
+    assert plist["AbandonProcessGroup"] is True
     assert plist["RunAtLoad"] is True
     assert plist["KeepAlive"] == keep_alive and type(plist["KeepAlive"]) is type(keep_alive)
     assert plist["ThrottleInterval"] == 5
@@ -479,18 +497,8 @@ def test_non_ui_units_reject_port(cluster_home, name):
             units.launchd_plist(name, exe="/x/c", path="/x", port=port)
 
 
-def test_unit_cli_verbs_launchd_port_and_json(capsys, cluster_home):
-    cases = [
-        (["supervisor", "unit"], False, ["supervisor", "run"]),
-        (["supervisor", "unit", "--launchd"], True, ["supervisor", "run"]),
-        (["client", "unit"], False, ["client", "run"]),
-        (["client", "unit", "--launchd"], True, ["client", "run"]),
-        (["ui", "unit"], False, ["ui"]),
-        (["ui", "unit", "--port", "8791"], False, ["ui", "--port", "8791"]),
-        (["ui", "unit", "--launchd"], True, ["ui"]),
-        (["ui", "unit", "--launchd", "--port", "8791"], True, ["ui", "--port", "8791"]),
-    ]
-    for argv, is_launchd, tail in cases:
+def test_unit_cli_verbs_launchd_port_and_json(capsys, cluster_home, monkeypatch):
+    def check(argv: list[str], is_launchd: bool, tail: list[str]) -> None:
         assert main(argv) == 0
         raw = capsys.readouterr().out
         assert raw.endswith("\n") and not raw.endswith("\n\n")
@@ -500,6 +508,8 @@ def test_unit_cli_verbs_launchd_port_and_json(capsys, cluster_home):
             assert plist["ProgramArguments"][1:] == tail
             env_home = plist["EnvironmentVariables"]["CLUSTER_HOME"]
             assert env_home == str(layout.home_dir(cluster_home))
+            assert plist["ProcessType"] == "Interactive"
+            assert plist["AbandonProcessGroup"] is True
         else:
             exec_line = next(x for x in raw.splitlines() if x.startswith("ExecStart="))
             assert exec_line.endswith(" " + " ".join(tail))
@@ -508,12 +518,66 @@ def test_unit_cli_verbs_launchd_port_and_json(capsys, cluster_home):
         payload = json.loads(capsys.readouterr().out)
         assert payload == {"ok": True, "contract": CONTRACT, "unit": raw}
 
-    # supervisor.unit_text remains backwards-compatible
+    # Linux platform defaults to systemd; --format and --launchd override cleanly
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert units.default_unit_format() == "systemd"
+    for argv, is_launchd, tail in [
+        (["supervisor", "unit"], False, ["supervisor", "run"]),
+        (["supervisor", "unit", "--format", "systemd"], False, ["supervisor", "run"]),
+        (["supervisor", "unit", "--format", "launchd"], True, ["supervisor", "run"]),
+        (["supervisor", "unit", "--launchd"], True, ["supervisor", "run"]),
+        (["supervisor", "unit", "--launchd", "--format", "launchd"], True, ["supervisor", "run"]),
+        (["client", "unit"], False, ["client", "run"]),
+        (["client", "unit", "--format", "systemd"], False, ["client", "run"]),
+        (["client", "unit", "--format", "launchd"], True, ["client", "run"]),
+        (["client", "unit", "--launchd"], True, ["client", "run"]),
+        (["ui", "unit"], False, ["ui"]),
+        (["ui", "unit", "--port", "8791"], False, ["ui", "--port", "8791"]),
+        (["ui", "unit", "--format", "systemd", "--port", "8791"], False, ["ui", "--port", "8791"]),
+        (["ui", "unit", "--format", "launchd"], True, ["ui"]),
+        (["ui", "unit", "--launchd"], True, ["ui"]),
+        (["ui", "unit", "--launchd", "--port", "8791"], True, ["ui", "--port", "8791"]),
+        (["ui", "unit", "--format", "launchd", "--port", "8791"], True, ["ui", "--port", "8791"]),
+    ]:
+        check(argv, is_launchd, tail)
+
+    # macOS platform defaults to launchd; --format systemd overrides cleanly
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert units.default_unit_format() == "launchd"
+    for argv, is_launchd, tail in [
+        (["supervisor", "unit"], True, ["supervisor", "run"]),
+        (["supervisor", "unit", "--format", "systemd"], False, ["supervisor", "run"]),
+        (["supervisor", "unit", "--format", "launchd"], True, ["supervisor", "run"]),
+        (["supervisor", "unit", "--launchd"], True, ["supervisor", "run"]),
+        (["client", "unit"], True, ["client", "run"]),
+        (["client", "unit", "--format", "systemd"], False, ["client", "run"]),
+        (["ui", "unit"], True, ["ui"]),
+        (["ui", "unit", "--port", "8791"], True, ["ui", "--port", "8791"]),
+        (["ui", "unit", "--format", "systemd", "--port", "8791"], False, ["ui", "--port", "8791"]),
+    ]:
+        check(argv, is_launchd, tail)
+
+    # Conflicting --launchd --format systemd and unknown --format return bad_args (exit 2)
+    for verb in ("supervisor", "client", "ui"):
+        for extra in (
+            ["--launchd", "--format", "systemd"],
+            ["--launchd", "--format", "systemd", "--json"],
+            ["--format", "invalid"],
+            ["--format", "invalid", "--json"],
+        ):
+            assert main([verb, "unit", *extra]) == 2
+            out = json.loads(capsys.readouterr().out)
+            assert out["ok"] is False and out["error"] == "bad_args"
+            assert out["contract"] == CONTRACT
+
+    # supervisor.unit_text remains backwards-compatible regardless of platform
     compat = sv.unit_text(cluster_home, "/opt/x/cluster", "/opt/x")
     assert "ExecStart=/opt/x/cluster supervisor run" in compat.splitlines()
     compat_plist = plistlib.loads(
         sv.unit_text(cluster_home, "/opt/x/cluster", "/opt/x", launchd=True).encode("utf-8"))
     assert compat_plist["ProgramArguments"] == ["/opt/x/cluster", "supervisor", "run"]
+    assert compat_plist["ProcessType"] == "Interactive"
+    assert compat_plist["AbandonProcessGroup"] is True
 
 
 def test_launchd_rendering_creates_no_dirs_and_never_calls_launchctl(tmp_path, monkeypatch):
