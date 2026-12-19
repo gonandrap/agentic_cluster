@@ -13,13 +13,16 @@ Implements Decisions E3, E10, E11, and E12 (`docs/decisions/experiments.md`):
 """
 
 import argparse
+import errno
 import json
 import os
+import posixpath
 import random
 import re
 import secrets
 import shutil
 import sqlite3
+import stat
 import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -55,6 +58,9 @@ from .identity import Caller
 #: Inline diff size guard (Decision E10): keep prompt lean when exceeded
 MAX_INLINE_DIFF_BYTES = 256 * 1024
 MAX_INLINE_ARM_DIFF_BYTES = 128 * 1024
+#: Maximum size of a `--scores-file` or `--scores-json` judgement payload (1 MiB)
+MAX_SCORES_FILE_BYTES = 1024 * 1024
+_TMP_ROOTS = ("/tmp", "/var/tmp", "/dev/shm")
 
 RUBRIC_DIMS = ("correctness", "completeness", "architecture", "tests", "diff_hygiene")
 BUG_SEVERITIES = ("blocker", "major", "minor")
@@ -610,22 +616,417 @@ def build_judge_prompt(judgement_id: str, workspace: JudgeWorkspace) -> str:
 # -- payload loading & strict validation (Decision E11)
 
 
-def load_scores_payload(scores_json: str | None, scores_file: str | None) -> Any:
-    """Parse JSON from `--scores-json` or `--scores-file`; raises `VerbError("bad_args")`"""
+@dataclass(frozen=True)
+class ScoresFilePolicy:
+    """Allowed and excluded root directories for reading `cluster judge --scores-file`."""
+
+    workspace_roots: tuple[str, ...]
+    temp_roots: tuple[str, ...] = ()
+    excluded_roots: tuple[str, ...] = ()
+    cwd: str | None = None
+
+
+def _norm_abs(path: str) -> str:
+    p = posixpath.normpath(path)
+    return "/" + p.lstrip("/") if p.startswith("//") else p
+
+
+def _under(path: str, root: str) -> bool:
+    r = root.rstrip("/")
+    if not r:
+        return path.startswith("/")
+    return path == r or path.startswith(r + "/")
+
+
+def _strictly_under(path: str, root: str) -> str | None:
+    r = root.rstrip("/")
+    prefix = "/" if not r else r + "/"
+    if path.startswith(prefix) and len(path) > len(prefix):
+        return path[len(prefix):]
+    return None
+
+
+def _root_pairs(roots: Sequence[Path | str]) -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for raw in roots:
+        s = str(raw)
+        if not s.startswith("/"):
+            continue
+        named = _norm_abs(s)
+        try:
+            real = _norm_abs(os.path.realpath(named))
+        except OSError:
+            continue
+        if not os.path.isdir(real):
+            continue
+        pair = (named, real)
+        if pair not in seen:
+            seen.add(pair)
+            pairs.append(pair)
+    return pairs
+
+
+def _expand_excluded(roots: Sequence[Path | str]) -> tuple[str, ...]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in roots:
+        s = str(raw)
+        if not s.startswith("/"):
+            continue
+        named = _norm_abs(s)
+        candidates = [named]
+        try:
+            candidates.append(_norm_abs(os.path.realpath(named)))
+        except OSError:
+            pass
+        for c in candidates:
+            if c not in seen:
+                seen.add(c)
+                out.append(c)
+    return tuple(out)
+
+
+def _authorize_judgement_row(
+    conn: sqlite3.Connection, caller: Caller, judgement_id: str
+) -> sqlite3.Row:
+    if caller.role != "reviewer":
+        raise VerbError(
+            "role_refused", judgement_id=judgement_id,
+            detail="only a reviewer session may submit a judgement",
+        )
+    if not status.has_table(conn, "experiment_judgements"):
+        raise VerbError("unknown_judgement", judgement_id=judgement_id)
+    row = conn.execute(
+        "SELECT * FROM experiment_judgements WHERE judgement_id = ?", (judgement_id,)
+    ).fetchone()
+    if row is None:
+        raise VerbError("unknown_judgement", judgement_id=judgement_id)
+    if row["session_id"] != caller.session_id:
+        raise VerbError(
+            "role_refused", judgement_id=judgement_id,
+            detail="only the judge session assigned to this judgement may submit it",
+        )
+    if row["state"] != "running":
+        raise VerbError("state_changed", judgement_id=judgement_id, state=row["state"])
+    return row
+
+
+def resolve_scores_policy(
+    conn: sqlite3.Connection,
+    caller: Caller,
+    judgement_id: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    home: Path | None = None,
+) -> ScoresFilePolicy:
+    """Authorize the judge caller and derive the confined read policy for `--scores-file`.
+
+    Allows only the assigned judge's workspace (`tree/`) and fixed system temp roots
+    (`/tmp`, `/var/tmp`, `/dev/shm`), while always excluding `$CLUSTER_HOME` (outside `tree/`)
+    and user credential/config directories from temp roots. Never trusts caller-controlled
+    `TMPDIR` from the judge process environment.
+    """
+    def _fetch() -> tuple[sqlite3.Row, sqlite3.Row | None]:
+        jrow = _authorize_judgement_row(conn, caller, judgement_id)
+        srow = conn.execute(
+            "SELECT cwd FROM sessions WHERE session_id = ?", (caller.session_id,)
+        ).fetchone()
+        return jrow, srow
+
+    if conn.in_transaction:
+        row, sess = _fetch()
+    else:
+        with db.read(conn):
+            row, sess = _fetch()
+
+    base_env = os.environ if env is None else env
+    raw_ch = env.get("CLUSTER_HOME") if env is not None else os.environ.get("CLUSTER_HOME")
+    if home is not None:
+        ch_path = layout.home_dir(home)
+    elif raw_ch and raw_ch.startswith("/"):
+        ch_path = layout.home_dir(Path(raw_ch))
+    else:
+        ch_path = layout.home_dir(None)
+
+    tree = judge_dir(str(row["exp_id"]), judgement_id, ch_path) / "tree"
+    tree_real = _norm_abs(os.path.realpath(str(tree)))
+    workspace_roots: list[str] = [_norm_abs(str(tree))]
+    if sess is not None and isinstance(sess["cwd"], str) and sess["cwd"].startswith("/"):
+        sess_cwd = _norm_abs(sess["cwd"])
+        try:
+            if (
+                _norm_abs(os.path.realpath(sess_cwd)) == tree_real
+                and sess_cwd not in workspace_roots
+            ):
+                workspace_roots.append(sess_cwd)
+        except OSError:
+            pass
+
+    user_homes: list[str] = []
+    for cand in (
+        base_env.get("CLUSTER_USER_HOME"),
+        base_env.get("HOME"),
+        os.environ.get("HOME"),
+        str(Path.home()),
+    ):
+        if cand and cand.startswith("/"):
+            norm_h = _norm_abs(cand)
+            if norm_h not in user_homes:
+                user_homes.append(norm_h)
+
+    excluded_raw: list[str] = [str(ch_path)]
+    if raw_ch and raw_ch.startswith("/"):
+        excluded_raw.append(raw_ch)
+    for var in ("CLAUDE_CONFIG_DIR", "GH_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME"):
+        for src in (base_env, os.environ):
+            val = src.get(var)
+            if val and val.startswith("/"):
+                excluded_raw.append(val)
+    for h in user_homes:
+        for rel_cfg in (
+            ".ssh", ".claude", ".config/gh", ".config/git", ".gemini", ".codex",
+            ".netrc", ".git-credentials",
+        ):
+            excluded_raw.append(posixpath.join(h, rel_cfg))
+
+    temp_roots: list[str] = [t for t in _TMP_ROOTS if os.path.isdir(t)]
+
+    return ScoresFilePolicy(
+        workspace_roots=tuple(workspace_roots),
+        temp_roots=tuple(temp_roots),
+        excluded_roots=_expand_excluded(excluded_raw),
+    )
+
+
+def _read_confined_scores_file(
+    scores_file: str,
+    policy: ScoresFilePolicy,
+    *,
+    max_bytes: int = MAX_SCORES_FILE_BYTES,
+) -> str:
+    if not isinstance(scores_file, str) or not scores_file or "\x00" in scores_file:
+        raise VerbError("bad_args", detail="invalid --scores-file path")
+    if ".." in Path(scores_file).parts:
+        raise VerbError("bad_args", detail="--scores-file path must not contain '..'")
+
+    if scores_file.startswith("/"):
+        candidate = _norm_abs(scores_file)
+    else:
+        base_cwd = policy.cwd
+        if base_cwd is None:
+            try:
+                base_cwd = os.getcwd()
+            except OSError:
+                raise VerbError(
+                    "bad_args",
+                    detail="--scores-file path is outside the allowed judge workspace",
+                ) from None
+        if not base_cwd.startswith("/"):
+            raise VerbError(
+                "bad_args",
+                detail="--scores-file path is outside the allowed judge workspace",
+            )
+        candidate = _norm_abs(posixpath.join(base_cwd, scores_file))
+
+    workspace_pairs = _root_pairs(policy.workspace_roots)
+    temp_pairs = _root_pairs(policy.temp_roots)
+    if not workspace_pairs and not temp_pairs:
+        raise VerbError(
+            "bad_args",
+            detail="--scores-file is not permitted without an allowed workspace",
+        )
+    excluded = _expand_excluded(policy.excluded_roots)
+
+    matched_real_root: str | None = None
+    rel_path: str | None = None
+    is_workspace = False
+
+    # 1. Judge workspace roots (`tree/`), allowed even though they live under $CLUSTER_HOME
+    for named, real in workspace_pairs:
+        for root in dict.fromkeys((named, real)):
+            if candidate == root:
+                raise VerbError("bad_args", detail="--scores-file must be a regular file")
+            rel = _strictly_under(candidate, root)
+            if rel is not None:
+                matched_real_root = real
+                rel_path = rel
+                is_workspace = True
+                break
+        if matched_real_root is not None:
+            break
+
+    # 2. Explicitly allowed temp roots, never covering $CLUSTER_HOME or guarded config dirs
+    if matched_real_root is None:
+        if any(_under(candidate, ex) for ex in excluded):
+            raise VerbError(
+                "bad_args",
+                detail="--scores-file path is outside the allowed judge workspace",
+            )
+        for named, real in temp_pairs:
+            for root in dict.fromkeys((named, real)):
+                if candidate == root:
+                    raise VerbError("bad_args", detail="--scores-file must be a regular file")
+                rel = _strictly_under(candidate, root)
+                if rel is not None:
+                    canonical = _norm_abs(posixpath.join(real, rel))
+                    if any(_under(canonical, ex) for ex in excluded):
+                        raise VerbError(
+                            "bad_args",
+                            detail="--scores-file path is outside the allowed judge workspace",
+                        )
+                    matched_real_root = real
+                    rel_path = rel
+                    break
+            if matched_real_root is not None:
+                break
+
+    if matched_real_root is None or rel_path is None:
+        raise VerbError(
+            "bad_args",
+            detail="--scores-file path is outside the allowed judge workspace",
+        )
+
+    parts = [p for p in rel_path.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise VerbError("bad_args", detail="invalid --scores-file path")
+
+    # Verify resolved realpath stays inside matched_real_root (and outside excluded roots)
+    joined = posixpath.join(matched_real_root, *parts)
+    try:
+        resolved = _norm_abs(os.path.realpath(joined))
+    except OSError:
+        raise VerbError("bad_args", detail="--scores-file could not be read") from None
+    if _strictly_under(resolved, matched_real_root) is None:
+        raise VerbError(
+            "bad_args", detail="--scores-file must not be or traverse a symlink"
+        )
+    if not is_workspace and any(_under(resolved, ex) for ex in excluded):
+        raise VerbError(
+            "bad_args",
+            detail="--scores-file path is outside the allowed judge workspace",
+        )
+
+    # Open component-by-component with dir_fd + O_NOFOLLOW to prevent symlinks & TOCTOU races
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    if hasattr(os, "O_CLOEXEC"):
+        dir_flags |= os.O_CLOEXEC
+    file_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+    if hasattr(os, "O_CLOEXEC"):
+        file_flags |= os.O_CLOEXEC
+
+    try:
+        cur_fd = os.open(matched_real_root, dir_flags)
+    except OSError:
+        raise VerbError("bad_args", detail="--scores-file could not be read") from None
+
+    file_fd: int | None = None
+    try:
+        for comp in parts[:-1]:
+            try:
+                next_fd = os.open(comp, dir_flags | os.O_NOFOLLOW, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise VerbError(
+                        "bad_args", detail="--scores-file must not be or traverse a symlink"
+                    ) from None
+                if exc.errno == errno.ENOTDIR:
+                    try:
+                        st_c = os.lstat(comp, dir_fd=cur_fd)
+                    except OSError:
+                        st_c = None
+                    if st_c is not None and stat.S_ISLNK(st_c.st_mode):
+                        raise VerbError(
+                            "bad_args", detail="--scores-file must not be or traverse a symlink"
+                        ) from None
+                    raise VerbError(
+                        "bad_args", detail="--scores-file must be a regular file"
+                    ) from None
+                raise VerbError("bad_args", detail="--scores-file could not be read") from None
+            os.close(cur_fd)
+            cur_fd = next_fd
+
+        try:
+            file_fd = os.open(parts[-1], file_flags, dir_fd=cur_fd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise VerbError(
+                    "bad_args", detail="--scores-file must not be or traverse a symlink"
+                ) from None
+            if exc.errno in (errno.EISDIR, errno.ENOTDIR, errno.ENXIO):
+                raise VerbError(
+                    "bad_args", detail="--scores-file must be a regular file"
+                ) from None
+            raise VerbError("bad_args", detail="--scores-file could not be read") from None
+    finally:
+        os.close(cur_fd)
+
+    try:
+        st = os.fstat(file_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise VerbError("bad_args", detail="--scores-file must be a regular file")
+        if st.st_uid != os.getuid():
+            raise VerbError(
+                "bad_args", detail="--scores-file must be owned by the current user"
+            )
+        if st.st_nlink != 1:
+            raise VerbError("bad_args", detail="--scores-file must not be a hard link")
+        if st.st_size > max_bytes:
+            raise VerbError("bad_args", detail="--scores-file exceeds maximum allowed size")
+        chunks: list[bytes] = []
+        remaining = max_bytes + 1
+        while remaining > 0:
+            chunk = os.read(file_fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks)
+    except VerbError:
+        raise
+    except OSError:
+        raise VerbError("bad_args", detail="--scores-file could not be read") from None
+    finally:
+        os.close(file_fd)
+
+    if len(data) > max_bytes:
+        raise VerbError("bad_args", detail="--scores-file exceeds maximum allowed size")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise VerbError("bad_args", detail="--scores-file must be valid UTF-8") from None
+
+
+def load_scores_payload(
+    scores_json: str | None,
+    scores_file: str | None,
+    *,
+    policy: ScoresFilePolicy | None = None,
+    max_bytes: int = MAX_SCORES_FILE_BYTES,
+) -> Any:
+    """Parse JSON from `--scores-json` or `--scores-file`; raises `VerbError("bad_args")`.
+
+    When `--scores-file` is provided, `policy` is required and confines reads strictly to the
+    allowed judge workspace/temp roots without following symlinks or echoing file contents.
+    """
     if (scores_json is None) == (scores_file is None):
         raise VerbError("bad_args", detail="give exactly one of --scores-file or --scores-json")
     if scores_file is not None:
-        try:
-            raw = Path(scores_file).read_text(encoding="utf-8")
-        except OSError as exc:
-            raise VerbError("bad_args", detail=f"cannot read --scores-file: {exc}") from None
+        if policy is None:
+            raise VerbError(
+                "bad_args",
+                detail="--scores-file is not permitted without an allowed workspace",
+            )
+        raw = _read_confined_scores_file(scores_file, policy, max_bytes=max_bytes)
     else:
         assert scores_json is not None
+        if len(scores_json.encode("utf-8")) > max_bytes:
+            raise VerbError("bad_args", detail="--scores-json exceeds maximum allowed size")
         raw = scores_json
     try:
         return json.loads(raw)
-    except ValueError as exc:
-        raise VerbError("bad_args", detail=f"scores payload is not valid JSON: {exc}") from None
+    except ValueError:
+        raise VerbError("bad_args", detail="scores payload is not valid JSON") from None
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -648,12 +1049,13 @@ def validate_judgement_payload(payload: Any, label_map: Mapping[str, str]) -> di
     actual_labels = set(arms.keys())
     if actual_labels != expected_labels:
         missing = sorted(expected_labels - actual_labels)
-        extra = sorted(actual_labels - expected_labels)
-        raise VerbError(
-            "bad_args",
-            detail=f"'arms' keys must match labels {sorted(expected_labels)} exactly"
-                   f" (missing={missing}, extra={extra})",
-        )
+        extra_count = len(actual_labels - expected_labels)
+        parts = [f"'arms' keys must match labels {sorted(expected_labels)} exactly"]
+        if missing:
+            parts.append(f"missing={missing}")
+        if extra_count:
+            parts.append(f"unexpected={extra_count}")
+        raise VerbError("bad_args", detail="; ".join(parts))
 
     normalized_arms: dict[str, dict[str, Any]] = {}
     for label in sorted(expected_labels):
@@ -666,19 +1068,20 @@ def validate_judgement_payload(payload: Any, label_map: Mapping[str, str]) -> di
             raise VerbError("bad_args", detail=f"arms.{label}.scores must be a JSON object")
         if set(scores.keys()) != set(RUBRIC_DIMS):
             missing_d = sorted(set(RUBRIC_DIMS) - set(scores.keys()))
-            extra_d = sorted(set(scores.keys()) - set(RUBRIC_DIMS))
-            raise VerbError(
-                "bad_args",
-                detail=f"arms.{label}.scores must contain exactly {list(RUBRIC_DIMS)}"
-                       f" (missing={missing_d}, extra={extra_d})",
-            )
+            extra_d_count = len(set(scores.keys()) - set(RUBRIC_DIMS))
+            parts = [f"arms.{label}.scores must contain exactly {list(RUBRIC_DIMS)}"]
+            if missing_d:
+                parts.append(f"missing={missing_d}")
+            if extra_d_count:
+                parts.append(f"unexpected={extra_d_count}")
+            raise VerbError("bad_args", detail="; ".join(parts))
         norm_scores: dict[str, int] = {}
         for dim in RUBRIC_DIMS:
             val = scores[dim]
             if not (_is_strict_int(val) and 1 <= val <= 5):
                 raise VerbError(
                     "bad_args",
-                    detail=f"arms.{label}.scores.{dim} must be an integer in 1..5, got {val!r}",
+                    detail=f"arms.{label}.scores.{dim} must be an integer in 1..5",
                 )
             norm_scores[dim] = int(val)
 
@@ -696,7 +1099,7 @@ def validate_judgement_payload(payload: Any, label_map: Mapping[str, str]) -> di
                 raise VerbError(
                     "bad_args",
                     detail=f"arms.{label}.external_bugs[{idx}].severity must be one of"
-                           f" {list(BUG_SEVERITIES)}, got {sev!r}",
+                           f" {list(BUG_SEVERITIES)}",
                 )
             fpath = bug.get("file")
             if not isinstance(fpath, str) or not fpath.strip():
@@ -708,8 +1111,7 @@ def validate_judgement_payload(payload: Any, label_map: Mapping[str, str]) -> di
             if line is not None and not (_is_strict_int(line) and line >= 1):
                 raise VerbError(
                     "bad_args",
-                    detail=f"arms.{label}.external_bugs[{idx}].line must be a positive int or"
-                           f" null, got {line!r}",
+                    detail=f"arms.{label}.external_bugs[{idx}].line must be a positive int or null",
                 )
             desc = bug.get("description")
             if not isinstance(desc, str) or not desc.strip():
@@ -748,7 +1150,7 @@ def validate_judgement_payload(payload: Any, label_map: Mapping[str, str]) -> di
     if not isinstance(winner, str) or winner not in (ranking[0], "tie"):
         raise VerbError(
             "bad_args",
-            detail=f"'winner' must be ranking[0] ({ranking[0]!r}) or 'tie', got {winner!r}",
+            detail=f"'winner' must be ranking[0] ({ranking[0]!r}) or 'tie'",
         )
 
     rationale = payload.get("rationale")
@@ -775,30 +1177,12 @@ def submit_judgement(
 
     Called inside `session_verbs.apply()`'s write transaction.
     """
-    if caller.role != "reviewer":
-        raise VerbError(
-            "role_refused", judgement_id=judgement_id,
-            detail="only a reviewer session may submit a judgement",
-        )
-    if not status.has_table(conn, "experiment_judgements"):
-        raise VerbError("unknown_judgement", judgement_id=judgement_id)
-    row = conn.execute(
-        "SELECT * FROM experiment_judgements WHERE judgement_id = ?", (judgement_id,)
-    ).fetchone()
-    if row is None:
-        raise VerbError("unknown_judgement", judgement_id=judgement_id)
-    if row["session_id"] != caller.session_id:
-        raise VerbError(
-            "role_refused", judgement_id=judgement_id,
-            detail="only the judge session assigned to this judgement may submit it",
-        )
-    if row["state"] != "running":
-        raise VerbError("state_changed", judgement_id=judgement_id, state=row["state"])
+    row = _authorize_judgement_row(conn, caller, judgement_id)
 
     try:
         label_map = json.loads(row["label_map_json"])
-    except ValueError as exc:
-        raise VerbError("bad_args", detail=f"corrupt label_map_json: {exc}") from None
+    except ValueError:
+        raise VerbError("bad_args", detail="corrupt label_map_json") from None
     if not isinstance(label_map, dict) or not all(
         isinstance(k, str) and isinstance(v, str) for k, v in label_map.items()
     ):
