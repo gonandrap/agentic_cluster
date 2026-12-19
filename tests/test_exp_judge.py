@@ -1812,9 +1812,12 @@ def test_scores_file_authorizes_caller_before_reading(
     assert rc == 1 and out["error"] == "role_refused", out
 
 
-def test_scores_file_private_tmpdir_policy(conn, tmp_path, cluster_home):
-    """`resolve_scores_policy` admits a private 0700 `$TMPDIR` that does not cover `HOME`,
-    `$CLUSTER_HOME`, or `tree/`, and rejects a world-writable or covering `$TMPDIR`."""
+def test_scores_file_ignores_caller_tmpdir_env(
+    conn, tmp_path, cluster_home, monkeypatch, capsys
+):
+    """Regression: `resolve_scores_policy` must never trust caller-controlled `TMPDIR` from the
+    judge shell environment (e.g., `export TMPDIR=~/Documents` or `~/.aws`) to expand
+    `--scores-file` allowed roots."""
     _, tree = _setup_running_judgement(
         conn, tmp_path, cluster_home, ["arm-a", "arm-b"],
         seed=17, judgement_id="j-88886666", session_id="s-88886666", claude_id="c-8887",
@@ -1823,30 +1826,47 @@ def test_scores_file_private_tmpdir_policy(conn, tmp_path, cluster_home):
     from cluster.identity import Caller
 
     caller = Caller(role="reviewer", session_id="s-88886666", order_id="exp-sec-tmpdir")
+    fake_home = tmp_path / "victim-home"
+    fake_home.mkdir()
 
-    # Private 0700 dir outside cluster_home and HOME -> admitted
-    priv = tmp_path / "priv-tmp"
-    priv.mkdir(mode=0o700)
-    priv.chmod(0o700)
-    priv_file = priv / "scores.json"
-    priv_file.write_text('{"ok": true}', encoding="utf-8")
-    pol_ok = exp_judge.resolve_scores_policy(
-        conn, caller, "j-88886666",
-        env={"HOME": str(tmp_path / "userhome"), "CLUSTER_HOME": str(cluster_home),
-             "TMPDIR": str(priv)},
-    )
-    assert exp_judge.load_scores_payload(None, str(priv_file), policy=pol_ok) == {"ok": True}
+    for idx, (dirname, mode) in enumerate([("Documents", 0o755), (".aws", 0o700)]):
+        victim_dir = fake_home / dirname
+        victim_dir.mkdir(mode=mode)
+        victim_dir.chmod(mode)
+        secret_file = victim_dir / "secret.json"
+        secret_file.write_text(
+            json.dumps({"arms": {"LEAKED_TMPDIR_KEY": "LEAKED_TMPDIR_SECRET"}}),
+            encoding="utf-8",
+        )
 
-    # Covering $TMPDIR (contains cluster_home) -> NOT admitted
-    pol_cover = exp_judge.resolve_scores_policy(
-        conn, caller, "j-88886666",
-        env={"HOME": str(tmp_path / "userhome"), "CLUSTER_HOME": str(cluster_home),
-             "TMPDIR": str(tmp_path)},
-    )
-    with pytest.raises(VerbError) as exc:
-        exp_judge.load_scores_payload(None, str(priv_file), policy=pol_cover)
-    assert exc.value.error == "bad_args"
-    assert str(tree) in pol_cover.workspace_roots
+        # Policy must NOT admit caller's TMPDIR
+        pol = exp_judge.resolve_scores_policy(
+            conn, caller, "j-88886666",
+            env={"HOME": str(fake_home), "CLUSTER_HOME": str(cluster_home),
+                 "TMPDIR": str(victim_dir)},
+        )
+        assert str(victim_dir) not in pol.temp_roots
+        assert str(tree) in pol.workspace_roots
+        with pytest.raises(VerbError) as exc:
+            exp_judge.load_scores_payload(None, str(secret_file), policy=pol)
+        assert exc.value.error == "bad_args"
+        assert "LEAKED_TMPDIR" not in str(exc.value.fields.get("detail", ""))
+
+        # End-to-end via `cluster judge --scores-file` with exported TMPDIR
+        argv = ["judge", "j-88886666", "--scores-file", str(secret_file), "--json"]
+        _record_verb(conn, "s-88886666", "c-8887", argv, tool_use_id=f"tu-tmpdir-{idx}")
+        monkeypatch.chdir(tree)
+        monkeypatch.setenv("CLUSTER_SESSION", "s-88886666")
+        monkeypatch.setenv("CLUSTER_ROLE", "reviewer")
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setenv("TMPDIR", str(victim_dir))
+        rc = main(argv)
+        out = json.loads(capsys.readouterr().out)
+        assert rc == 2 and out["error"] == "bad_args", out
+        detail = str(out.get("detail", ""))
+        assert "outside" in detail.lower()
+        assert "LEAKED_TMPDIR" not in detail
+        assert str(victim_dir) not in detail
 
 
 

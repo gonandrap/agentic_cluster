@@ -646,16 +646,6 @@ def _strictly_under(path: str, root: str) -> str | None:
     return None
 
 
-def _private_dir(path: str) -> bool:
-    """True when `path` is a non-symlink directory owned by the current user and not group/world
-    writable (matches `guards._private_dir`)."""
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return False
-    return stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not (st.st_mode & 0o022)
-
-
 def _root_pairs(roots: Sequence[Path | str]) -> list[tuple[str, str]]:
     pairs: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
@@ -732,9 +722,10 @@ def resolve_scores_policy(
 ) -> ScoresFilePolicy:
     """Authorize the judge caller and derive the confined read policy for `--scores-file`.
 
-    Allows only the assigned judge's workspace (`tree/`) and explicitly allowed temp roots
-    (`/tmp`, `/var/tmp`, `/dev/shm`, plus a validated private `$TMPDIR`), while always excluding
-    `$CLUSTER_HOME` (outside `tree/`) and user credential/config directories from temp roots.
+    Allows only the assigned judge's workspace (`tree/`) and fixed system temp roots
+    (`/tmp`, `/var/tmp`, `/dev/shm`), while always excluding `$CLUSTER_HOME` (outside `tree/`)
+    and user credential/config directories from temp roots. Never trusts caller-controlled
+    `TMPDIR` from the judge process environment.
     """
     def _fetch() -> tuple[sqlite3.Row, sqlite3.Row | None]:
         jrow = _authorize_judgement_row(conn, caller, judgement_id)
@@ -800,24 +791,6 @@ def resolve_scores_policy(
             excluded_raw.append(posixpath.join(h, rel_cfg))
 
     temp_roots: list[str] = [t for t in _TMP_ROOTS if os.path.isdir(t)]
-    tmpdir = base_env.get("TMPDIR", "")
-    if tmpdir.startswith("/"):
-        t = _norm_abs(tmpdir)
-        try:
-            t_real = _norm_abs(os.path.realpath(t))
-        except OSError:
-            t_real = ""
-        if t != "/" and t_real and t_real != "/" and _private_dir(t):
-            ch_places = _expand_excluded([str(ch_path), *(
-                [raw_ch] if raw_ch and raw_ch.startswith("/") else []
-            )])
-            protected = _expand_excluded([*user_homes, *ch_places, *workspace_roots])
-            covers_protected = any(
-                _under(p, t) or _under(p, t_real) for p in protected
-            )
-            under_ch = any(_under(t, c) or _under(t_real, c) for c in ch_places)
-            if not covers_protected and not under_ch:
-                temp_roots.append(t)
 
     return ScoresFilePolicy(
         workspace_roots=tuple(workspace_roots),
