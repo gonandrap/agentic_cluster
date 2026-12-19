@@ -41,6 +41,18 @@ def source_url() -> str | None:
         return None
     return url[4:] if url.startswith("git+") else url
 
+
+def label(version: str, commit: str | None) -> str:
+    """`agentic_cluster 0.2.0 (abc1234)`; the version alone when the install recorded no
+    commit (an editable or source install)"""
+    return f"agentic_cluster {version}" + (f" ({commit[:7]})" if commit else "")
+
+
+def info() -> dict[str, str | None]:
+    """`{version, commit, label}` of the installed package, as the UI shows it"""
+    version, commit = installed()
+    return {"version": version, "commit": commit, "label": label(version, commit)}
+
 #: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
 #: and the PreToolUse hook then allows nothing (`hook.complete`)
 END_OF_MODULE = True
