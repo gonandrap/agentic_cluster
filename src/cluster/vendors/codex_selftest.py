@@ -235,14 +235,17 @@ class _Run:
     it when `accept` is off, and refuses (and notes) every other request"""
 
     def __init__(self, tree: Path, home: Path, env: Mapping[str, str]) -> None:
-        from .. import harness
+        from .. import harness, layout
         from .codex_holder import Rpc
 
+        rpc_env = {**harness.scrub_env(env), "CODEX_HOME": str(home),
+                   "ZDOTDIR": str(codex.zdotdir(home))}
+        ch = env.get("CLUSTER_HOME") or str(layout.home_dir())
+        rpc_env["PATH"] = os.pathsep.join(harness.safe_path(
+            rpc_env.get("PATH", os.defpath), None, ch, harness.tmp_roots(env)))
+        cli_exe = harness.resolve_cli(codex.CLI, env.get("PATH"), rpc_env["PATH"])
         with open(home / "codex.stderr", "ab") as stderr:
-            self.rpc = Rpc([codex.CLI, "app-server"], str(tree),
-                           {**harness.scrub_env(env), "CODEX_HOME": str(home),
-                            "ZDOTDIR": str(codex.zdotdir(home))},
-                           stderr)
+            self.rpc = Rpc([cli_exe, "app-server"], str(tree), rpc_env, stderr)
         self.turn_id: str | None = None
         self.started: dict[str, dict[str, Any]] = {}
         self.answers: dict[int, dict[str, Any]] = {}

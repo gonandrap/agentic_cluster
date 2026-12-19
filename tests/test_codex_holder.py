@@ -1994,3 +1994,51 @@ def test_turn_completed_before_turn_start_reply_unlinks_records_and_validates(cl
     rpc3.inbox.put({"id": 1, "result": {"turn": {"id": "t999", "status": "inProgress"}}})
     h3.step(0.0)
     assert h3.state["failure"]["code"] == "codex_malformed_request"
+
+
+def test_codex_holder_filters_unsafe_path_and_resolves_tmp_cli(cluster_home, fake_codex,
+                                                               tmp_path, monkeypatch):
+    """Issue #173 Section E: a Codex session's tool shell receives a safe_path-filtered PATH,
+    and a fake `codex` placed in `tmp_path` still starts cleanly without leaving `tmp_path`
+    on the session PATH."""
+    import shutil
+
+    real_fake = shutil.which("codex")
+    assert real_fake is not None
+    tmpbin = tmp_path / "tmp-codex-bin"
+    tmpbin.mkdir()
+    wrapper = tmpbin / "codex"
+    wrapper.write_text(f'#!/bin/sh\nexec "{real_fake}" "$@"\n')
+    wrapper.chmod(0o755)
+    ww = tmp_path / "ww"
+    ww.mkdir()
+    ww.chmod(0o777)
+
+    r = Run(cluster_home, fake_codex)
+    tree_bin = Path(r.spec["cwd"]) / "bin"
+    tree_bin.mkdir(parents=True, exist_ok=True)
+    user_local = "/home/codex-holder-user/.local/bin"
+    dirty = os.pathsep.join([
+        str(tmpbin),
+        str(tree_bin),
+        ".",
+        "",
+        "rel/bin",
+        str(cluster_home),
+        "/tmp/evil",
+        str(ww),
+        user_local,
+        str(Path(sys.executable).parent),
+        "/usr/bin",
+        "/bin",
+    ])
+    monkeypatch.setenv("PATH", dirty)
+    r.start()
+    res = fake_codex.exec(r.conv, 'printf "%s" "$PATH" > path.txt', run=True)
+    assert res["asked"] and not res["blocked"]
+    got = (Path(r.spec["cwd"]) / "path.txt").read_text().split(os.pathsep)
+    for bad in (str(tmpbin), str(tree_bin), ".", "", "rel/bin", str(cluster_home),
+                "/tmp/evil", str(ww)):
+        assert bad not in got, (bad, got)
+    assert "/usr/bin" in got and "/bin" in got and user_local in got
+    r.end_turn()

@@ -960,3 +960,92 @@ def test_an_agy_session_keeps_no_per_call_numbers(conn, idle_lead, tmp_path):
     assert json.loads(row["usage"])["cache_read"] == 1_400_000  # the turn's sums are kept
     assert not vendors.per_call_usage("agy")
     assert vendors.per_call_usage("claude") and vendors.per_call_usage(None)
+
+
+def test_claude_spawn_and_resume_filter_unsafe_path_entries(conn, made, task, fake_claude,
+                                                            tmp_path, monkeypatch):
+    """Issue #173 Section E: Claude sessions (and any daemon they start) receive a PATH
+    filtered by safe_path — no relative, cluster-home, temp-root, world-writable, or
+    session-writable entries — while keeping /usr/bin, /bin, and ~/.local/bin."""
+    ch = os.environ["CLUSTER_HOME"]
+    ww = tmp_path / "ww"
+    ww.mkdir()
+    ww.chmod(0o777)
+    custom_tmp = tmp_path / "my-tmp"
+    (custom_tmp / "bin").mkdir(parents=True)
+    own_bin = task / "bin"
+    own_bin.mkdir()
+    other_bin = os.path.join(ch, "clusters", CID, "wt", "t-other", "bin")
+    os.makedirs(other_bin, exist_ok=True)
+    user_local = "/home/claude-test-user/.local/bin"
+    dirty = os.pathsep.join([
+        str(own_bin),
+        ".",
+        "",
+        "relative/bin",
+        other_bin,
+        ch,
+        "/tmp/evil",
+        "/private/tmp/evil",
+        str(custom_tmp / "bin"),
+        str(ww),
+        os.environ["PATH"],
+        user_local,
+        "/usr/bin",
+        "/bin",
+    ])
+    monkeypatch.setenv("TMPDIR", str(custom_tmp))
+    monkeypatch.setenv("PATH", dirty)
+
+    row = sessions.spawn(conn, "o-1", "worker", TASK)
+    spawned_path = fake_claude.row(row["short_id"])["_env"]["PATH"].split(os.pathsep)
+    for bad in (str(own_bin), ".", "", "relative/bin", other_bin, ch,
+                "/tmp/evil", "/private/tmp/evil", str(custom_tmp / "bin"), str(ww)):
+        assert bad not in spawned_path, bad
+    assert "/usr/bin" in spawned_path and "/bin" in spawned_path
+    assert user_local in spawned_path
+
+    # Bare resume also receives safe_path
+    to_state(conn, row["session_id"], "idle")
+    sessions.resume(conn, row["session_id"], "continue")
+    resumed_path = fake_claude.row(row["short_id"])["_env"]["PATH"].split(os.pathsep)
+    for bad in (str(own_bin), ".", "", "relative/bin", other_bin, ch,
+                "/tmp/evil", "/private/tmp/evil", str(custom_tmp / "bin"), str(ww)):
+        assert bad not in resumed_path, bad
+    assert "/usr/bin" in resumed_path and user_local in resumed_path
+
+
+def test_claude_spawn_and_roster_work_when_fake_binary_is_in_tmp_path(conn, made, fake_claude,
+                                                                      tmp_path, monkeypatch):
+    """A test placing a fake `claude` executable in `tmp_path` still runs cleanly because the
+    explicit binary path is resolved before `safe_path` strips `tmp_path` from the session
+    PATH."""
+    import shutil
+    import sys
+    from pathlib import Path
+
+    real_fake = shutil.which("claude")
+    assert real_fake is not None
+    tmpbin = tmp_path / "tmp-claude-bin"
+    tmpbin.mkdir()
+    seen_path = tmp_path / "seen-path.txt"
+    wrapper = tmpbin / "claude"
+    wrapper.write_text(
+        f'#!/bin/sh\nprintf "%s\\n" "$PATH" >> "{seen_path}"\nexec "{real_fake}" "$@"\n'
+    )
+    wrapper.chmod(0o755)
+    monkeypatch.setenv(
+        "PATH",
+        os.pathsep.join([str(tmpbin), str(Path(sys.executable).parent), "/usr/bin", "/bin"]),
+    )
+
+    row = sessions.spawn(conn, "o-1", "lead", prompt="Check tmp cli.")
+    assert row["claude_session_id"] is not None
+    lines = seen_path.read_text().splitlines()
+    assert lines  # wrapper was invoked (both roster and spawn)
+    for line in lines:
+        entries = line.split(os.pathsep)
+        assert str(tmpbin) not in entries, entries
+        assert "/usr/bin" in entries and "/bin" in entries
+    live_path = fake_claude.row(row["short_id"])["_env"]["PATH"].split(os.pathsep)
+    assert str(tmpbin) not in live_path

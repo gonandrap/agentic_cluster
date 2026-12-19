@@ -15,7 +15,7 @@ import os
 import re
 import shutil
 import tempfile
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -266,6 +266,86 @@ def scrub_env(base: Mapping[str, str]) -> dict[str, str]:
     exact = {n for n in names if not n.endswith("*")}
     prefixes = tuple(n[:-1] for n in names if n.endswith("*"))
     return {k: v for k, v in base.items() if k not in exact and not k.startswith(prefixes)}
+
+
+#: Temp roots beyond the guard's own (`guards.TMP_ROOTS`): their real spellings and macOS's
+#: per-user temp dirs
+MORE_TMP_ROOTS = ("/private/tmp", "/private/var/tmp", "/var/folders", "/private/var/folders")
+
+
+def tmp_roots(environ: Mapping[str, str]) -> tuple[str, ...]:
+    """Every temp root, as spelled and as real paths: the guard's `TMP_ROOTS`, theirs real,
+    `MORE_TMP_ROOTS`, `tempfile.gettempdir()` and `$TMPDIR`"""
+    from . import guards
+
+    raw = [*guards.TMP_ROOTS, *MORE_TMP_ROOTS, tempfile.gettempdir(),
+           *(t for t in (environ.get("TMPDIR"), os.environ.get("TMPDIR")) if t)]
+    return tuple(dict.fromkeys(x.rstrip("/") or "/" for r in raw
+                               for x in (r, os.path.realpath(r))))
+
+
+def _under_any(p: str, roots: Sequence[str]) -> bool:
+    return any(p == r or p.startswith(r.rstrip("/") + "/") for r in roots)
+
+
+def _world_writable(p: str) -> bool:
+    """A component of `p`, from `/` down, is world-writable (sticky or not); missing ones end
+    the walk"""
+    cur = "/"
+    for part in [x for x in p.split("/") if x]:
+        cur = os.path.join(cur, part)
+        try:
+            if os.stat(cur).st_mode & 0o002:
+                return True
+        except OSError:
+            return False
+    return False
+
+
+def safe_path(path: str, guard: Any, cluster_home: str | Path,
+              temp: Sequence[str] | None = None) -> list[str]:
+    """`path`'s entries less every one a session of the cluster may write: tool shells, and
+    the vendor CLIs themselves, look up programs there, so a program planted in one would
+    shadow programs the guard judges by name.
+    An entry is dropped when any of these holds, by its spelling or by its real path:
+    relative or empty; under the cluster home (every session's tree, any role); under a temp
+    root (`tmp_roots`); the session's own guard would let it write a file there (the tie to
+    the guard); a component from `/` down is world-writable. The user's own tool dirs
+    (`~/.local/bin`, Homebrew) stay: the guard refuses writes there (`write_outside`)."""
+    from . import guards
+
+    ch = str(cluster_home).rstrip("/")
+    homes = tuple(dict.fromkeys((ch, os.path.realpath(ch))))
+    temp = tmp_roots(os.environ) if temp is None else tuple(temp)
+    out = []
+    for e in path.split(os.pathsep):
+        if not e.startswith("/"):
+            continue
+        spellings = tuple(dict.fromkeys((os.path.normpath(e), os.path.realpath(e))))
+        if any(_under_any(x, homes) or _under_any(x, temp) or _world_writable(x)
+               for x in spellings):
+            continue
+        if guard is not None and any(
+                guards.decide("Write", {"file_path": f"{x.rstrip('/')}/git", "content": ""},
+                              guard).refusal is None for x in spellings):
+            continue
+        out.append(e)
+    return out
+
+
+def resolve_cli(cli: str, raw_path: str | None, filtered_path: str) -> str:
+    """The executable `cli` to pass to `subprocess`: `cli` itself when `filtered_path`
+    resolves to the same file as `raw_path` (or when `cli` is absent from `raw_path`), else
+    the absolute path resolved from `raw_path` before `safe_path` filtered it (so a test's
+    fake CLI in a temp directory still runs without leaving that directory on the session's
+    PATH)."""
+    before = shutil.which(cli, path=raw_path)
+    if before is None:
+        return cli
+    after = shutil.which(cli, path=filtered_path)
+    if after is not None and os.path.realpath(after) == os.path.realpath(before):
+        return cli
+    return before
 
 
 def parse_agent(text: str) -> tuple[dict[str, str], str]:
@@ -717,14 +797,32 @@ class Composed:
     #: Names (`*`: prefix) to remove from the spawning environment before adding `env`
     unset: tuple[str, ...] = SCRUB_ENV
 
-    def process_env(self, base: Mapping[str, str]) -> dict[str, str]:
-        """The environment to spawn the session with: the supervisor's own less the scrub list,
-        and never `env` (`CLUSTER_*`): a `claude` call that starts the daemon hands it its
-        environment, and every session the daemon hosts later inherits it, the user's own
-        included. The identity travels in the settings file's `env` and the hook command. The
-        scrub list itself cannot be relied on once a daemon runs: a session takes the
-        environment of whichever client started the daemon (design 3.6)."""
-        return scrub_env(base)
+    def process_env(self, base: Mapping[str, str], *,
+                    guard: Any = None,
+                    cluster_home: str | Path | None = None) -> dict[str, str]:
+        """The environment to spawn the session with: the supervisor's own less the scrub list
+        and with `PATH` filtered by `safe_path`, and never `env` (`CLUSTER_*`): a `claude` call
+        that starts the daemon hands it its environment, and every session the daemon hosts
+        later inherits it, the user's own included. The identity travels in the settings file's
+        `env` and the hook command. The scrub list itself cannot be relied on once a daemon
+        runs: a session takes the environment of whichever client started the daemon (design
+        3.6)."""
+        from . import guards
+
+        env = scrub_env(base)
+        ch = (cluster_home if cluster_home is not None
+              else self.env.get("CLUSTER_HOME") or self.settings.get("cluster_home"))
+        if ch:
+            ctx = guard
+            if ctx is None and {"CLUSTER_HOME", "CLUSTER_SESSION", "CLUSTER_ROLE",
+                                "CLUSTER_BRANCH"} <= set(self.env):
+                home_dir = base.get("HOME") or str(Path.home())
+                ident = {**guard_inputs(base), **self.env,
+                         "HOME": home_dir, "CLUSTER_USER_HOME": home_dir}
+                ctx = guards.context(ident)
+            env["PATH"] = os.pathsep.join(safe_path(
+                env.get("PATH", os.defpath), ctx, ch, tmp_roots(base)))
+        return env
 
     @property
     def settings_text(self) -> str:

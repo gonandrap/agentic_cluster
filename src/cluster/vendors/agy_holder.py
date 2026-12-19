@@ -496,12 +496,13 @@ class Holder:
         from . import agy_selftest
 
         # the kept verdict only: the self-test runs outside a start (the supervisor's)
-        status, why, self.verified = agy_selftest.check(env, Path(s["cluster_home"]))
+        check_env = {**env, "PATH": os.environ.get("PATH", os.defpath)}
+        status, why, self.verified = agy_selftest.check(check_env, Path(s["cluster_home"]))
         if status != "passed":
             raise Failure("agy_unverified", why or status)
         if s.get("allow_subcluster") is True:
             sub_status, sub_why, _ = agy_selftest.check(
-                env, Path(s["cluster_home"]), subcluster=True)
+                check_env, Path(s["cluster_home"]), subcluster=True)
             if sub_status != "passed":
                 raise Failure("agy_subcluster_unverified", sub_why or sub_status)
         # the agy of a holder that died (SIGKILL) may still run, with its async commands:
@@ -510,7 +511,8 @@ class Holder:
             raise Failure("agy_still_running", "the agy of an earlier holder did not end")
         if self.stopping or (self.d / "stop").exists():
             raise Failure("start_failed", "setup: holder stopping")
-        self.acp = Acp([agy.CLI, "acp", "--gemini-dir", str(g), agy.NO_DEFAULTS], str(tree),
+        cli_exe = agy.harness.resolve_cli(agy.CLI, os.environ.get("PATH"), env["PATH"])
+        self.acp = Acp([cli_exe, "acp", "--gemini-dir", str(g), agy.NO_DEFAULTS], str(tree),
                        env, open(self.d / "agy.stderr", "ab"))
         # recorded (one atomic write) before agy gets any request: the next holder or a stop
         # must be able to tell this agy's group, and a group it cannot tell is ended

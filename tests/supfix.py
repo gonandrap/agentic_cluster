@@ -4,9 +4,12 @@ remote, the fake `claude` running the real hooks, the fake `gh`. Sessions act th
 and the test runs the verb in process, as the real command would."""
 
 import json
+import os
 import shlex
+import shutil
 import sqlite3
 import subprocess
+import sys
 import time
 import uuid
 from collections.abc import Callable
@@ -26,6 +29,35 @@ REPO = "acme/app"
 DEFAULT = "trunk"
 ORDER = "o-1"
 CI = "ci"
+FAKES = Path(__file__).resolve().parent / "fakes"
+
+
+def hermetic_path() -> str:
+    """An explicit PATH independent of host user/tool directories: the test fakes (`agy`,
+    `claude`, `codex`, `gh`), this Python's bin directory (for `#!/usr/bin/env python3` and
+    this worktree's `cluster`), `/usr/bin:/bin`, plus only the directory of `git` or `zsh` if
+    absent from `/usr/bin:/bin`."""
+    dirs: list[str] = [str(FAKES), str(Path(sys.executable).parent)]
+    for tool in ("git", "zsh"):
+        if not any(os.path.isfile(f"{d}/{tool}") and os.access(f"{d}/{tool}", os.X_OK)
+                   for d in ("/usr/bin", "/bin")):
+            found = shutil.which(tool)
+            if found:
+                dirs.append(os.path.dirname(found))
+    dirs.extend(("/usr/bin", "/bin"))
+    return os.pathsep.join(dict.fromkeys(d for d in dirs if d and os.path.isdir(d)))
+
+
+def cluster_bin_for_test(tmp_path: Path) -> str:
+    """The absolute `cluster` executable beside this test Python, or a wrapper invoking
+    `sys.executable -I -m cluster` when no console script is installed there."""
+    cand = Path(sys.executable).parent / "cluster"
+    if cand.is_file() and os.access(cand, os.X_OK):
+        return str(cand)
+    exe = tmp_path / "cluster"
+    exe.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -I -m cluster \"$@\"\n")
+    exe.chmod(0o755)
+    return str(exe)
 
 
 @dataclass
@@ -185,9 +217,11 @@ def make(conn: sqlite3.Connection, cli: Any, fake_claude: FakeClaude, fake_gh: F
     bare = make_remote(tmp_path / "remote.git", DEFAULT)
     fake_gh.add_repo(REPO, bare)
     config.setdefault("finish_poll_s", 1.0)  # CI pending re-read at the next 1 s tick
+    rt = config.pop("rt", None)
     cfg = Config(threaded_queue=config.pop("threaded_queue", False),
-                 source=lambda _o: str(bare), rt=Runtime(), **config)
+                 source=lambda _o: str(bare), rt=Runtime() if rt is None else rt, **config)
     return SupWorld(conn, cli, fake_claude, fake_gh, bare, tmp_path, Supervisor(cfg))
 
 
-__all__ = ["CI", "DEFAULT", "ORDER", "REPO", "SupWorld", "db", "make"]
+__all__ = ["CI", "DEFAULT", "FAKES", "ORDER", "REPO", "SupWorld", "cluster_bin_for_test",
+           "db", "hermetic_path", "make"]

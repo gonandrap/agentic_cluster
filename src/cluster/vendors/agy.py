@@ -47,6 +47,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .. import harness, roster
+from ..harness import (  # noqa: F401 - re-exported for callers/tests
+    MORE_TMP_ROOTS,
+    _under_any,
+    _world_writable,
+    safe_path,
+    tmp_roots,
+)
 from . import Vendor
 
 if TYPE_CHECKING:
@@ -472,76 +479,8 @@ def session_env(base: Mapping[str, str], d: Path, cluster_home: str | Path,
     fresh_dir(z)
     env["ZDOTDIR"] = str(z)
     env["PATH"] = os.pathsep.join(safe_path(env.get("PATH", os.defpath), guard,
-                                            cluster_home))
+                                            cluster_home, tmp_roots(base)))
     return env
-
-
-#: Temp roots beyond the guard's own (`guards.TMP_ROOTS`): their real spellings and macOS's
-#: per-user temp dirs
-MORE_TMP_ROOTS = ("/private/tmp", "/private/var/tmp", "/var/folders", "/private/var/folders")
-
-
-def tmp_roots(environ: Mapping[str, str]) -> tuple[str, ...]:
-    """Every temp root, as spelled and as real paths: the guard's `TMP_ROOTS`, theirs real,
-    `MORE_TMP_ROOTS`, `tempfile.gettempdir()` and `$TMPDIR`"""
-    import tempfile
-
-    from .. import guards
-
-    raw = [*guards.TMP_ROOTS, *MORE_TMP_ROOTS, tempfile.gettempdir(),
-           *(t for t in (environ.get("TMPDIR"), os.environ.get("TMPDIR")) if t)]
-    return tuple(dict.fromkeys(x.rstrip("/") or "/" for r in raw
-                               for x in (r, os.path.realpath(r))))
-
-
-def _under_any(p: str, roots: Sequence[str]) -> bool:
-    return any(p == r or p.startswith(r.rstrip("/") + "/") for r in roots)
-
-
-def _world_writable(p: str) -> bool:
-    """A component of `p`, from `/` down, is world-writable (sticky or not); missing ones end
-    the walk"""
-    cur = "/"
-    for part in [x for x in p.split("/") if x]:
-        cur = os.path.join(cur, part)
-        try:
-            if os.stat(cur).st_mode & 0o002:
-                return True
-        except OSError:
-            return False
-    return False
-
-
-def safe_path(path: str, guard: "guards.Context | None", cluster_home: str | Path,
-              temp: Sequence[str] | None = None) -> list[str]:
-    """`path`'s entries less every one a session of the cluster may write: agy's tool shells,
-    and agy itself, look up programs there (agy runs `zsh -c` with `zsh` from PATH: probe
-    e2e-evidence-acp/fixes/shell-probe), so a program planted in one would run unguarded.
-    An entry is dropped when any of these holds, by its spelling or by its real path:
-    relative or empty; under the cluster home (every session's tree, any role); under a temp
-    root (`tmp_roots`); the session's own guard would let it write a file there (the tie to
-    the guard); a component from `/` down is world-writable. The user's own tool dirs
-    (`~/.local/bin`, Homebrew) stay: the guard refuses writes there (`write_outside`).
-    agy's PATH is fixed at its start: no later change to check"""
-    from .. import guards
-
-    ch = str(cluster_home).rstrip("/")
-    homes = tuple(dict.fromkeys((ch, os.path.realpath(ch))))
-    temp = tmp_roots(os.environ) if temp is None else tuple(temp)
-    out = []
-    for e in path.split(os.pathsep):
-        if not e.startswith("/"):
-            continue
-        spellings = tuple(dict.fromkeys((os.path.normpath(e), os.path.realpath(e))))
-        if any(_under_any(x, homes) or _under_any(x, temp) or _world_writable(x)
-               for x in spellings):
-            continue
-        if guard is not None and any(
-                guards.decide("Write", {"file_path": f"{x.rstrip('/')}/git", "content": ""},
-                              guard).refusal is None for x in spellings):
-            continue
-        out.append(e)
-    return out
 
 
 def fresh_dir(z: Path) -> None:

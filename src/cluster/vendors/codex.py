@@ -678,9 +678,11 @@ def _rpc_call(rpc: Any, method: str, params: dict[str, Any], timeout: float) -> 
             return res if isinstance(res, dict) else {}
 
 
-def fetch_catalog(users: Path, version: str, env: Mapping[str, str]) -> list[dict[str, Any]]:
+def fetch_catalog(users: Path, version: str, env: Mapping[str, str], *,
+                  cluster_home: str | Path | None = None) -> list[dict[str, Any]]:
     """Fetch `version`'s own model catalog via `codex app-server` `model/list` in an isolated
     scratch CODEX_HOME (linking the user's login, never modifying the user's `~/.codex`)"""
+    from .. import layout
     from . import codex_selftest
     from .codex_holder import Rpc
 
@@ -691,8 +693,12 @@ def fetch_catalog(users: Path, version: str, env: Mapping[str, str]) -> list[dic
         (scratch / "config.toml").write_text("check_for_update_on_startup = false\n")
         rpc_env = {**harness.scrub_env(env), "CODEX_HOME": str(scratch),
                    "ZDOTDIR": str(zdotdir(scratch))}
+        ch = cluster_home if cluster_home is not None else layout.home_dir()
+        rpc_env["PATH"] = os.pathsep.join(harness.safe_path(
+            rpc_env.get("PATH", os.defpath), None, ch, harness.tmp_roots(env)))
+        cli_exe = harness.resolve_cli(CLI, env.get("PATH"), rpc_env["PATH"])
         with open(scratch / "codex.stderr", "ab") as stderr:
-            rpc = Rpc([CLI, "app-server"], str(scratch), rpc_env, stderr)
+            rpc = Rpc([cli_exe, "app-server"], str(scratch), rpc_env, stderr)
         try:
             init = _rpc_call(rpc, "initialize",
                              {"clientInfo": {"name": "cluster-catalog", "version": "1"},
@@ -745,7 +751,8 @@ def resolve_models(users: Path, *, version: str | None = None,
                 if hit is not None:
                     return hit
                 try:
-                    fetched = fetch_catalog(users, version, env)
+                    fetched = fetch_catalog(users, version, env,
+                                            cluster_home=catalog_root.parent)
                 except Exception as e:  # noqa: BLE001 - fall back to stale cache or fail closed
                     stale = _read_cluster_catalog(cpath, version, auth_fp, allow_expired=True)
                     if stale is not None:
@@ -828,10 +835,14 @@ def shell_vars(guard: Mapping[str, str], d: str | Path | None) -> dict[str, str]
 
 def app_server_env(base: Mapping[str, str], spec: Mapping[str, Any]) -> dict[str, str]:
     """The app-server's environment: `base` (the holder's) scrubbed as a Claude session's is
-    (no `BASH_ENV`, `ENV`, CLUSTER_*, ...), with the `harness.SHELL_VARS` the guard expands
-    for the session (`shell_vars`: the launch's guard inputs, zsh's empty startup directory)
-    and no other, the session's identity (what the `cluster` verbs a session runs see), and
-    its CODEX_HOME (which the tool shell does not get: `POLICY_EXCLUDE`)"""
+    (no `BASH_ENV`, `ENV`, CLUSTER_*, ...), with `PATH` filtered through `harness.safe_path`
+    so no writable, relative, cluster-home, temp-root, or world-writable directory reaches
+    the session or its tool shells, with the `harness.SHELL_VARS` the guard expands for the
+    session (`shell_vars`: the launch's guard inputs, zsh's empty startup directory) and no
+    other, the session's identity (what the `cluster` verbs a session runs see), and its
+    CODEX_HOME (which the tool shell does not get: `POLICY_EXCLUDE`)"""
+    from .. import guards
+
     env = harness.scrub_env(base)
     for k in harness.SHELL_VARS:
         env.pop(k, None)
@@ -844,6 +855,9 @@ def app_server_env(base: Mapping[str, str], spec: Mapping[str, Any]) -> dict[str
         env["TMPDIR"] = tmp
     else:
         env.pop("TMPDIR", None)
+    guard = guards.context(gate_env(spec), spec.get("cwd"))
+    env["PATH"] = os.pathsep.join(harness.safe_path(
+        env.get("PATH", os.defpath), guard, spec["cluster_home"], harness.tmp_roots(base)))
     return env
 
 
