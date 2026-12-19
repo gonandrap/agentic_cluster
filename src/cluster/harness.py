@@ -15,7 +15,7 @@ import os
 import re
 import shutil
 import tempfile
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -266,6 +266,71 @@ def scrub_env(base: Mapping[str, str]) -> dict[str, str]:
     exact = {n for n in names if not n.endswith("*")}
     prefixes = tuple(n[:-1] for n in names if n.endswith("*"))
     return {k: v for k, v in base.items() if k not in exact and not k.startswith(prefixes)}
+
+
+#: Temp roots beyond the guard's own (`guards.TMP_ROOTS`): their real spellings and macOS's
+#: per-user temp dirs
+MORE_TMP_ROOTS = ("/private/tmp", "/private/var/tmp", "/var/folders", "/private/var/folders")
+
+
+def tmp_roots(environ: Mapping[str, str]) -> tuple[str, ...]:
+    """Every temp root, as spelled and as real paths: the guard's `TMP_ROOTS`, theirs real,
+    `MORE_TMP_ROOTS`, `tempfile.gettempdir()` and `$TMPDIR`"""
+    from . import guards
+
+    raw = [*guards.TMP_ROOTS, *MORE_TMP_ROOTS, tempfile.gettempdir(),
+           *(t for t in (environ.get("TMPDIR"), os.environ.get("TMPDIR")) if t)]
+    return tuple(dict.fromkeys(x.rstrip("/") or "/" for r in raw
+                               for x in (r, os.path.realpath(r))))
+
+
+def _under_any(p: str, roots: Sequence[str]) -> bool:
+    return any(p == r or p.startswith(r.rstrip("/") + "/") for r in roots)
+
+
+def _world_writable(p: str) -> bool:
+    """A component of `p`, from `/` down, is world-writable (sticky or not); missing ones end
+    the walk"""
+    cur = "/"
+    for part in [x for x in p.split("/") if x]:
+        cur = os.path.join(cur, part)
+        try:
+            if os.stat(cur).st_mode & 0o002:
+                return True
+        except OSError:
+            return False
+    return False
+
+
+def safe_path(path: str, guard: Any, cluster_home: str | Path,
+              temp: Sequence[str] | None = None) -> list[str]:
+    """`path`'s entries less every one a session of the cluster may write: tool shells, and
+    the vendor CLIs themselves, look up programs there, so a program planted in one would
+    shadow programs the guard judges by name.
+    An entry is dropped when any of these holds, by its spelling or by its real path:
+    relative or empty; under the cluster home (every session's tree, any role); under a temp
+    root (`tmp_roots`); the session's own guard would let it write a file there (the tie to
+    the guard); a component from `/` down is world-writable. The user's own tool dirs
+    (`~/.local/bin`, Homebrew) stay: the guard refuses writes there (`write_outside`)."""
+    from . import guards
+
+    ch = str(cluster_home).rstrip("/")
+    homes = tuple(dict.fromkeys((ch, os.path.realpath(ch))))
+    temp = tmp_roots(os.environ) if temp is None else tuple(temp)
+    out = []
+    for e in path.split(os.pathsep):
+        if not e.startswith("/"):
+            continue
+        spellings = tuple(dict.fromkeys((os.path.normpath(e), os.path.realpath(e))))
+        if any(_under_any(x, homes) or _under_any(x, temp) or _world_writable(x)
+               for x in spellings):
+            continue
+        if guard is not None and any(
+                guards.decide("Write", {"file_path": f"{x.rstrip('/')}/git", "content": ""},
+                              guard).refusal is None for x in spellings):
+            continue
+        out.append(e)
+    return out
 
 
 def parse_agent(text: str) -> tuple[dict[str, str], str]:
@@ -717,14 +782,32 @@ class Composed:
     #: Names (`*`: prefix) to remove from the spawning environment before adding `env`
     unset: tuple[str, ...] = SCRUB_ENV
 
-    def process_env(self, base: Mapping[str, str]) -> dict[str, str]:
-        """The environment to spawn the session with: the supervisor's own less the scrub list,
-        and never `env` (`CLUSTER_*`): a `claude` call that starts the daemon hands it its
-        environment, and every session the daemon hosts later inherits it, the user's own
-        included. The identity travels in the settings file's `env` and the hook command. The
-        scrub list itself cannot be relied on once a daemon runs: a session takes the
-        environment of whichever client started the daemon (design 3.6)."""
-        return scrub_env(base)
+    def process_env(self, base: Mapping[str, str], *,
+                    guard: Any = None,
+                    cluster_home: str | Path | None = None) -> dict[str, str]:
+        """The environment to spawn the session with: the supervisor's own less the scrub list
+        and with `PATH` filtered by `safe_path`, and never `env` (`CLUSTER_*`): a `claude` call
+        that starts the daemon hands it its environment, and every session the daemon hosts
+        later inherits it, the user's own included. The identity travels in the settings file's
+        `env` and the hook command. The scrub list itself cannot be relied on once a daemon
+        runs: a session takes the environment of whichever client started the daemon (design
+        3.6)."""
+        from . import guards
+
+        env = scrub_env(base)
+        ch = (cluster_home if cluster_home is not None
+              else self.env.get("CLUSTER_HOME") or self.settings.get("cluster_home"))
+        if ch:
+            ctx = guard
+            if ctx is None and {"CLUSTER_HOME", "CLUSTER_SESSION", "CLUSTER_ROLE",
+                                "CLUSTER_BRANCH"} <= set(self.env):
+                home_dir = base.get("HOME") or str(Path.home())
+                ident = {**guard_inputs(base), **self.env,
+                         "HOME": home_dir, "CLUSTER_USER_HOME": home_dir}
+                ctx = guards.context(ident)
+            env["PATH"] = os.pathsep.join(safe_path(
+                env.get("PATH", os.defpath), ctx, ch, tmp_roots(base)))
+        return env
 
     @property
     def settings_text(self) -> str:
@@ -952,9 +1035,9 @@ def hook_entries(cluster_bin: str = "cluster", cluster_home: str | None = None,
     for flag, value in zip(rest[::2], rest[1::2], strict=True):
         command += f" {flag} {_quote(value)}"
     return {event: [{"hooks": [{"type": "command",
-                                "command": wait + (
-                                    fail_closed(command, cluster_bin, cluster_home)
-                                    if event == "PreToolUse" else command)}]}]
+                                "command": (
+                                    fail_closed(command, cluster_bin, cluster_home, wait=wait)
+                                    if event == "PreToolUse" else wait + command)}]}]
             for event in HOOK_EVENTS}
 
 
@@ -998,7 +1081,7 @@ FALLBACK_FILE = "hook-fallback"
 
 
 def fail_closed(command: str, cluster_bin: str = "cluster",
-                cluster_home: str | None = None) -> str:
+                cluster_home: str | None = None, *, wait: str = "") -> str:
     """The PreToolUse form of a hook command. `ALLOW_EXIT` becomes 0 (allow) and 2 stays 2
     (refuse), stdout untouched. Exit 0 is an allow only on positive proof that a complete
     package from before the protocol answered (`_PRE_PROTOCOL`): the package directory
@@ -1011,25 +1094,61 @@ def fail_closed(command: str, cluster_bin: str = "cluster",
     `FALLBACK_FILE` line. Anything else becomes 2 with one line on stderr: 0 from this
     code (it ended without deciding), 1 (an import failed), 126/127 (the binary removed or
     not executable mid-life, which Claude Code would treat as a non-blocking error and run
-    the tool unguarded). PostToolUse/Stop stay fail-open"""
+    the tool unguarded), or 128+sig (the inner hook killed by a signal). PostToolUse/Stop
+    stay fail-open.
+
+    Signal hardening (issue #173 C1):
+    - The outer wrapper traps catchable termination signals (TERM, INT, HUP, QUIT), terminates
+      any running inner hook child, writes a refusal line to stderr, and exits 2. Because
+      POSIX `/bin/sh` defers traps while waiting on a foreground command, the inner hook runs
+      asynchronously with stdin preserved over fd 3 (`exec 3<&0; ... <&3 3<&- & _pid=$!;
+      exec 3<&-; wait "$_pid"`), so trapped signals interrupt `wait` immediately.
+    - The wrapper command line keeps `_v=hook` at the front and references `$_v` everywhere
+      else so the outer wrapper's argv never contains the literal substring `cluster hook`
+      (nor matches `pkill -f "cluster hook"` or `pkill -9 -f "cluster hook"`): those kill
+      only the inner child, and the wrapper observes its non-allow status and exits 2.
+      `ALLOW_ENV` stays in the wrapper argv so `guards._HOOK_LINE` still recognizes a
+      parallel hook's wrapper shell.
+    - Unix boundary: `SIGKILL` sent directly to the top-level wrapper PID spawned by Claude
+      Code cannot be caught by any Unix process; only Claude Code itself or OS isolation (#57)
+      can change SIGKILL handling on its direct child."""
+    prefix = f"{_quote(cluster_bin)} hook"
+    if command == prefix or command.startswith(prefix + " "):
+        run_cmd = f'{_quote(cluster_bin)} "$_v"{command[len(prefix):]}'
+    else:
+        run_cmd = command
     record = ""
     if cluster_home is not None:
         run_dir = _quote(f"{cluster_home.rstrip('/')}/run")
+        fallback = FALLBACK_FILE.replace("hook", "$_v")
         record = (f' mkdir -p {run_dir} 2>/dev/null; date +%s >>'
-                  f' {run_dir}/{FALLBACK_FILE} 2>/dev/null;')
+                  f' {run_dir}/{fallback} 2>/dev/null;')
+    proto = PROTOCOL_HEADER.replace("hook", "$_v")
     pre = (f'_p=$(readlink -f "$(command -v {_quote(cluster_bin)})") &&'
            ' _d=$(dirname "$(dirname "$_p")") &&'
            ' for _k in "$_d"/lib/python*/site-packages/cluster; do :; done &&'
-           ' [ -f "$_k/cli.py" ] && [ -f "$_k/hook.py" ] &&'
-           f' {{ grep -rqsx --include="*.py" {_quote(PROTOCOL_HEADER)} "$_k"; [ "$?" -eq 1 ]; }}')
-    return (f"{ALLOW_ENV}={ALLOW_EXIT} {command}"
-            f'; c=$?; [ "$c" -eq {ALLOW_EXIT} ] && exit 0; [ "$c" -eq 2 ] && exit 2;'
+           ' [ -f "$_k/cli.py" ] && [ -f "$_k/$_v.py" ] &&'
+           f' {{ grep -rqsx --include="*.py" "{proto}" "$_k"; [ "$?" -eq 1 ]; }}')
+    # Trap catchable termination signals before swap_wait and child launch so any TERM/INT/
+    # HUP/QUIT to the wrapper fails closed (exit 2). Direct SIGKILL to the top-level wrapper
+    # PID is an uncatchable Unix OS boundary.
+    setup = (
+        '_v=hook; _pid="";'
+        ' _r() { trap \'\' TERM INT HUP QUIT;'
+        ' [ -n "$_pid" ] && kill -TERM "$_pid" 2>/dev/null;'
+        ' echo "cluster $_v interrupted by signal: tool call refused" >&2; exit 2; };'
+        ' trap _r TERM INT HUP QUIT; '
+    )
+    return (f'{setup}{wait}exec 3<&0;'
+            f' {ALLOW_ENV}={ALLOW_EXIT} {run_cmd} <&3 3<&- & _pid=$!;'
+            ' exec 3<&-; wait "$_pid"; c=$?; _pid="";'
+            f' [ "$c" -eq {ALLOW_EXIT} ] && exit 0; [ "$c" -eq 2 ] && exit 2;'
             f' if [ "$c" -eq 0 ] && {pre}; then'
-            ' echo "cluster hook: answered by an install from before the explicit-allow'
+            ' echo "cluster $_v: answered by an install from before the explicit-allow'
             ' protocol: its exit 0 taken as allow (run cluster upgrade)" >&2;'
             f'{record} exit 0; fi;'
-            ' echo "cluster hook could not run or decide (exit $c): tool call refused;'
-            ' retry it in a few seconds (a cluster upgrade may be replacing the hook)" >&2;'
+            ' echo "cluster $_v could not run or decide (exit $c): tool call refused;'
+            ' retry it in a few seconds (a cluster upgrade may be replacing the $_v)" >&2;'
             ' exit 2')
 
 

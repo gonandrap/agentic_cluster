@@ -346,9 +346,12 @@ def test_compose_invariants(role, monkeypatch):
         c = ctx(role)
         command = (f"cluster hook --home {CLUSTER_HOME} --session {c.session_id} --role {role}"
                    f" --branch {c.branch} --user-home {c.home} --config-dir {c.home}/.claude")
+        wait = harness.swap_wait(CLUSTER_HOME)  # waits out an upgrade's swap
         if event == "PreToolUse":  # allows on ALLOW_EXIT only, fails closed otherwise
-            command = harness.fail_closed(command, "cluster", CLUSTER_HOME)
-        command = harness.swap_wait(CLUSTER_HOME) + command  # waits out an upgrade's swap
+            command = harness.fail_closed(command, "cluster", CLUSTER_HOME, wait=wait)
+            assert "cluster hook" not in command
+        else:
+            command = wait + command
         assert groups == [{"hooks": [{"type": "command", "command": command}]}], event
     assert "matcher" not in s["hooks"]["PreToolUse"][0]  # every tool: Bash, writes, mcp__*
     assert s["permissions"]["defaultMode"] == m["permission_mode"]
@@ -806,3 +809,61 @@ def test_mode_a_validation_contract_note_in_composed_prompts():
                                      allow_subcluster=True))
     assert "outer_owns_review" in agy_out.settings["system_prompt"]
     assert "Do NOT spawn a code-review subagent" in agy_out.settings["system_prompt"]
+
+
+def test_safe_path_is_shared_and_drops_unsafe_entries(tmp_path):
+    from cluster import guards
+    from cluster.vendors import agy
+
+    assert agy.safe_path is harness.safe_path
+    assert agy.tmp_roots is harness.tmp_roots
+    ch = tmp_path / "ch"
+    tree = ch / "clusters" / "k-0000000a" / "wt" / "t-0000000b"
+    (tree / "bin").mkdir(parents=True)
+    other = ch / "clusters" / "k-0000000a" / "wt" / "t-0000000c" / "bin"
+    other.mkdir(parents=True)
+    ww = tmp_path / "ww"
+    ww.mkdir()
+    ww.chmod(0o777)
+    custom_tmp = tmp_path / "custom-tmp"
+    (custom_tmp / "bin").mkdir(parents=True)
+    user_local = "/home/u/.local/bin"
+    brew = ["/opt/homebrew/bin"] if os.path.isdir("/opt/homebrew/bin") else []
+    kept = ["/usr/bin", "/bin", *brew, user_local]
+    dropped = [
+        "", ".", "relative/bin",
+        f"{tree}/bin", str(other), str(ch),
+        "/tmp/x", "/private/tmp/x", "/var/tmp/x", str(custom_tmp / "bin"),
+        str(ww),
+    ]
+    ident = {
+        "CLUSTER_HOME": str(ch), "CLUSTER_SESSION": "s-00000002",
+        "CLUSTER_ROLE": "worker", "CLUSTER_BRANCH": "work/k-0000000a/t-0000000b",
+        "CLUSTER_USER_HOME": "/home/u", "HOME": "/home/u",
+    }
+    guard = guards.context(ident, str(tree))
+    roots = harness.tmp_roots({"TMPDIR": str(custom_tmp)})
+    raw = os.pathsep.join([kept[0], *dropped, *kept[1:]])
+    assert harness.safe_path(raw, guard, ch, roots) == kept
+
+
+def test_process_env_filters_unsafe_path_entries(tmp_path):
+    ww = tmp_path / "ww"
+    ww.mkdir()
+    ww.chmod(0o777)
+    out = harness.compose(harness.load_default(), "worker", ctx("worker"))
+    dirty = os.pathsep.join([
+        "/usr/bin",
+        ".",
+        "",
+        "rel/bin",
+        f"{CLUSTER_HOME}/clusters/k-0000000a/wt/t-0000000b/bin",
+        f"{CLUSTER_HOME}/clusters/k-0000000a/wt/t-other/bin",
+        "/tmp/evil",
+        "/private/tmp/evil",
+        str(ww),
+        f"{HOME}/.local/bin",
+        "/bin",
+    ])
+    env = out.process_env({"PATH": dirty, "HOME": HOME})
+    assert env["PATH"] == os.pathsep.join(["/usr/bin", f"{HOME}/.local/bin", "/bin"])

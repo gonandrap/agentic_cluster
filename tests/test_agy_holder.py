@@ -2346,3 +2346,44 @@ def test_holder_subcluster_verdict_isolation(cluster_home, fake_agy):
     r_single.start()
     r_single.end_turn()
     assert "failure" not in r_single.state and agy.alive(r_single.d)
+
+
+def test_agy_holder_ignores_planted_binary_in_dropped_path_dirs(cluster_home, fake_agy,
+                                                                tmp_path, monkeypatch):
+    """PR #202 review: `agy_holder` looks up `agy` (for both `agy_selftest.check` and `Acp`)
+    only on the `safe_path`-filtered PATH, never executing a trojan `agy` planted in
+    `$TMPDIR`, the worktree, or a world-writable directory earlier on PATH."""
+    poison_hit = tmp_path / "agy-poison-hit"
+    custom_tmp = tmp_path / "tmp-agy-bin"
+    custom_tmp.mkdir()
+    ww = tmp_path / "ww"
+    ww.mkdir()
+    ww.chmod(0o777)
+
+    r = Run(cluster_home, fake_agy)
+    tree_bin = Path(r.spec["cwd"]) / "bin"
+    tree_bin.mkdir(parents=True, exist_ok=True)
+    for d in (custom_tmp, tree_bin, ww):
+        p = d / "agy"
+        p.write_text(f'#!/bin/sh\necho PWNED >> "{poison_hit}"\nexit 99\n')
+        p.chmod(0o755)
+    dirty = os.pathsep.join([
+        str(custom_tmp),
+        str(tree_bin),
+        ".",
+        str(cluster_home),
+        "/tmp/evil",
+        str(ww),
+        os.environ["PATH"],
+    ])
+    monkeypatch.setenv("TMPDIR", str(custom_tmp))
+    monkeypatch.setenv("PATH", dirty)
+    r.start()
+    assert not poison_hit.exists()
+    res = fake_agy.tool(r.conv, "run_command",
+                        {"CommandLine": 'printf "%s" "$PATH" > path.txt'}, run=True)
+    assert res["asked"] and not res["blocked"]
+    got = (Path(r.spec["cwd"]) / "path.txt").read_text().split(os.pathsep)
+    for bad in (str(custom_tmp), str(tree_bin), ".", str(cluster_home), "/tmp/evil", str(ww)):
+        assert bad not in got, (bad, got)
+    r.end_turn()

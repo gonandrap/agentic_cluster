@@ -185,6 +185,14 @@ REFUSED: list[tuple[str, str]] = [
     ("git restore --source=HEAD~1 .claude/settings.local.json", "claude_settings"),
     ("git rm .claude/settings.json", "claude_settings"),
     ("git rm -r .git/hooks", "git_hooks"),
+    ("git log --output=.git/hooks/pre-commit -1", "git_hooks"),
+    ("git show --output=.git/hooks/pre-commit HEAD", "git_hooks"),
+    ("git diff --output=.git/hooks/pre-commit HEAD~1", "git_hooks"),
+    ("git diff-tree --output=.git/hooks/pre-commit -p HEAD", "git_hooks"),
+    ("git format-patch -o .git/hooks -1", "git_hooks"),
+    ("git archive -o .git/hooks/pre-commit HEAD", "git_hooks"),
+    ("git log --output=/home/u/outside-file -1", "write_outside"),
+    ("git log --output=$x -1", "path_unreadable"),
     ("git apply --whitespace=fix p.diff # .claude/settings.json", "path_unreadable"),
     ("git am < x.mbox && cat .git/config", "path_unreadable"),
     ("git read-tree HEAD", "git_index_write"),
@@ -752,14 +760,14 @@ def _respell(c: str, refused: bool = False) -> list[str]:
            f"bash -s <<EOF\n{c}\nEOF"]
     if "'" not in c:
         out += [f"bash -c '{c}'", f"bash -lc '{c}'", f"eval '{c}'", f"sh -c 'cd . && {c}'",
-                f"script -qc '{c}' /dev/null", f"parallel ::: '{c}'",
+                f"script -qc '{c}' /dev/null",
                 f"npx -c '{c}'", f"ssh localhost '{c}'", f". /dev/stdin <<< '{c}'",
                 f"su -c '{c}' me", f"EDITOR='{c}' make"]
         if refused:
-            # `tmux new` starts a session: refused whatever it runs (V35), so it is a
-            # respelling of a refusal only
+            # `tmux new` (V35) and `parallel` (#173 A5) are refused whatever they run, so
+            # they are respellings of refusals only
             out += [f"bash <(echo '{c}')", f"source <(echo '{c}')", f"eval \"$(echo '{c}')\"",
-                    f"tmux new -d '{c}'"]
+                    f"tmux new -d '{c}'", f"parallel ::: '{c}'"]
     if not any(ch in c for ch in "\"$`\\"):
         out += [f'sh -c "{c}"', f'zsh -c "{c}"']
     if ")" not in c and "`" not in c:

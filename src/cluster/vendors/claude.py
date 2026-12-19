@@ -7,11 +7,13 @@ Every method calls the code that did the job before vendors existed (`sessions`,
 this package.
 """
 
+import os
+import re
 import shutil
 import subprocess
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .. import harness, roster
 from . import Vendor
@@ -20,6 +22,43 @@ if TYPE_CHECKING:
     import sqlite3
 
 VERSION_TIMEOUT_S = 3.0
+_CLUSTER_ID = re.compile(r"k-[0-9a-f]{8}")
+
+
+def _cluster_home_from_cwd(cwd: str | None) -> str | None:
+    """Derive `cluster_home` from a session cwd (`<cluster_home>/clusters/<k-xxxxxxxx>/...`),
+    matching the innermost `clusters/<cluster_id>` segment and never returning `/`."""
+    if not cwd or not os.path.isabs(cwd):
+        return None
+    parts = Path(os.path.normpath(cwd)).parts
+    for idx in range(len(parts) - 2, 1, -1):
+        if parts[idx] == "clusters" and _CLUSTER_ID.fullmatch(parts[idx + 1]):
+            return str(Path(*parts[:idx]))
+    return None
+
+
+def session_env(base: Mapping[str, str], cluster_home: str | Path,
+                guard: Any = None) -> dict[str, str]:
+    """The environment a `claude` process (and any daemon it starts) runs with: scrubbed of
+    `harness.SCRUB_ENV` (no `CLUSTER_*`, `BASH_ENV`, ...) and with `PATH` filtered by
+    `harness.safe_path` so no writable, relative, cluster-home, temp-root, or world-writable
+    directory reaches the session or daemon."""
+    env = harness.scrub_env(base)
+    env["PATH"] = os.pathsep.join(harness.safe_path(
+        env.get("PATH", os.defpath), guard, cluster_home, harness.tmp_roots(base)))
+    return env
+
+
+def _guard_for(composed: harness.Composed, env: Mapping[str, str], cwd: str) -> Any:
+    from .. import guards
+
+    if not ({"CLUSTER_HOME", "CLUSTER_SESSION", "CLUSTER_ROLE", "CLUSTER_BRANCH"}
+            <= set(composed.env)):
+        return None
+    home_dir = env.get("HOME") or str(Path.home())
+    ident = {**harness.guard_inputs(env), **composed.env,
+             "HOME": home_dir, "CLUSTER_USER_HOME": home_dir}
+    return guards.context(ident, cwd)
 
 
 class Claude(Vendor):
@@ -74,9 +113,14 @@ class Claude(Vendor):
 
     def start(self, name: str, composed: harness.Composed, prompt: str, *, cwd: str,
               env: Mapping[str, str]) -> str:
-        from .. import sessions
+        from .. import layout, sessions
 
-        p = sessions._claude(sessions.spawn_argv(name, composed, prompt), cwd, env)
+        ch = composed.env.get("CLUSTER_HOME") or _cluster_home_from_cwd(cwd) or str(
+            layout.home_dir())
+        guard = _guard_for(composed, env, cwd)
+        run_env = session_env(env, ch, guard)
+        p = sessions._claude(sessions.spawn_argv(name, composed, prompt), cwd, run_env,
+                             cluster_home=ch, guard=guard)
         if p.returncode != 0:
             raise self.classify((p.stderr + "\n" + p.stdout).strip(), p.returncode)
         short = sessions.short_id_of(p.stdout)
@@ -88,14 +132,20 @@ class Claude(Vendor):
     def resume(self, session_id: str, message: str, *, cwd: str, env: Mapping[str, str],
                name: str | None = None, full: harness.Composed | None = None
                ) -> tuple[str | None, str]:
-        from .. import sessions
+        from .. import layout, sessions
 
         if full is None:
             argv = sessions.resume_argv(session_id, message)
+            ch = _cluster_home_from_cwd(cwd) or str(layout.home_dir())
+            guard = None
         else:
             assert name is not None
             argv = sessions.resume_full_argv(session_id, name, full, message)
-        p = sessions._claude(argv, cwd, env)
+            ch = full.env.get("CLUSTER_HOME") or _cluster_home_from_cwd(cwd) or str(
+                layout.home_dir())
+            guard = _guard_for(full, env, cwd)
+        run_env = session_env(env, ch, guard)
+        p = sessions._claude(argv, cwd, run_env, cluster_home=ch, guard=guard)
         if p.returncode != 0:
             raise self.classify((p.stderr + "\n" + p.stdout).strip(), p.returncode)
         return sessions.short_id_of(p.stdout), p.stderr

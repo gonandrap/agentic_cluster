@@ -1994,3 +1994,51 @@ def test_turn_completed_before_turn_start_reply_unlinks_records_and_validates(cl
     rpc3.inbox.put({"id": 1, "result": {"turn": {"id": "t999", "status": "inProgress"}}})
     h3.step(0.0)
     assert h3.state["failure"]["code"] == "codex_malformed_request"
+
+
+def test_codex_holder_filters_unsafe_path_and_ignores_planted_cli(cluster_home, fake_codex,
+                                                                  tmp_path, monkeypatch):
+    """Issue #173 Section E: a Codex session's app-server and tool shell receive a
+    safe_path-filtered PATH, and a trojan `codex` planted in `$TMPDIR`, the worktree, or a
+    world-writable directory earlier on PATH is never executed."""
+    poison_hit = tmp_path / "codex-poison-hit"
+    custom_tmp = tmp_path / "tmp-codex-bin"
+    custom_tmp.mkdir()
+    ww = tmp_path / "ww"
+    ww.mkdir()
+    ww.chmod(0o777)
+
+    r = Run(cluster_home, fake_codex)
+    tree_bin = Path(r.spec["cwd"]) / "bin"
+    tree_bin.mkdir(parents=True, exist_ok=True)
+    for d in (custom_tmp, tree_bin, ww):
+        p = d / "codex"
+        p.write_text(f'#!/bin/sh\necho PWNED >> "{poison_hit}"\nexit 99\n')
+        p.chmod(0o755)
+    user_local = "/home/codex-holder-user/.local/bin"
+    dirty = os.pathsep.join([
+        str(custom_tmp),
+        str(tree_bin),
+        ".",
+        "",
+        "rel/bin",
+        str(cluster_home),
+        "/tmp/evil",
+        str(ww),
+        os.environ["PATH"],
+        user_local,
+        "/usr/bin",
+        "/bin",
+    ])
+    monkeypatch.setenv("TMPDIR", str(custom_tmp))
+    monkeypatch.setenv("PATH", dirty)
+    r.start()
+    assert not poison_hit.exists()
+    res = fake_codex.exec(r.conv, 'printf "%s" "$PATH" > path.txt', run=True)
+    assert res["asked"] and not res["blocked"]
+    got = (Path(r.spec["cwd"]) / "path.txt").read_text().split(os.pathsep)
+    for bad in (str(custom_tmp), str(tree_bin), ".", "", "rel/bin", str(cluster_home),
+                "/tmp/evil", str(ww)):
+        assert bad not in got, (bad, got)
+    assert "/usr/bin" in got and "/bin" in got and user_local in got
+    r.end_turn()

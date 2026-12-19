@@ -316,8 +316,9 @@ def test_the_hook_selftest_passes_on_the_real_hook():
     exe = adapter.resolve_cluster_bin(None)
     out = adapter.hook_selftest(exe)
     assert (out["allow"], out["push_default"]) == (0, 2)
-    assert out["command"].startswith("_w=0; while [ -e /")  # the upgrade swap's wait
-    prefix = f"; done; {harness.ALLOW_ENV}={harness.ALLOW_EXIT} {exe} hook --home /"
+    assert "cluster hook" not in out["command"]
+    assert "trap _r TERM INT HUP QUIT; _w=0; while [ -e /" in out["command"]  # trap + swap wait
+    prefix = f'; done; exec 3<&0; {harness.ALLOW_ENV}={harness.ALLOW_EXIT} {exe} "$_v" --home /'
     assert prefix in out["command"]
 
 

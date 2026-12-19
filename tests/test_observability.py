@@ -595,5 +595,5 @@ def test_ui_page_renders_live_activity_badges(conn: sqlite3.Connection, cluster_
 
 
 def test_schema_version_unchanged():
-    assert schema.SCHEMA_VERSION == 5
+    assert schema.SCHEMA_VERSION == 6
     assert rows  # ensure fixture helper import remains valid

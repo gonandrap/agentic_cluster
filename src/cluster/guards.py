@@ -64,9 +64,10 @@ Refused, for every tool call of every cluster session (subagents included):
   NFC-normalised (`.Claude`, `GIT`); never in the checks that allow (the session's own tree,
   its write area), so folding only ever refuses more.
 - Git as a writer: the pathspecs of `git mv`, `checkout`, `restore` and `rm` (not `--cached`)
-  are write targets; `git apply` / `am` and `patch` on a line naming a guarded path are
-  refused; `git update-index`, `read-tree`, `checkout-index`, `hash-object -w`, `--git-dir`
-  and `--work-tree` are refused outright.
+  and the output-path options (`--output`, `format-patch -o`/`--output-directory`,
+  `archive -o`) are write targets; `git apply` / `am` and `patch` on a line naming a guarded
+  path are refused; `git update-index`, `read-tree`, `checkout-index`, `hash-object -w`,
+  `--git-dir` and `--work-tree` are refused outright.
 - Aliases: sessions define none (`alias x=...`, `shopt -s expand_aliases`).
 - Generated code: a shell, `source` or `.` reading a pipe, or `eval` / `bash -c` / a program
   word fed by a substitution, runs only what literal printers produce (`echo`, `printf`, `cat`
@@ -1510,8 +1511,9 @@ _ATTACH_ALWAYS = frozenset({
     "jdb", "jcmd", "jstack", "jmap", "jinfo", "jhsdb", "pyrasite", "memray", "reptyr", "gcore",
     "py-spy", "austin", "dtrace", "bpftrace", "perf", "sample", "spindump", "gdbtui", "ggdb",
     "scanmem", "gstack", "pstack", "eu-stack", "criu", "rbspy", "asprof", "pystack",
-    # Instruments' CLI: `xctrace record --attach` (`--launch` refused too: an over-refusal)
-    "xctrace"})
+    # Instruments' CLI: `xctrace record --attach` (`--launch` refused too: an over-refusal);
+    # macOS memory inspection tools (`leaks`, `vmmap`, `heap`) attach to a target process
+    "xctrace", "leaks", "vmmap", "heap"})
 #: Python debugger modules in code the guard cannot parse (`import debugpy`), as `pdb` is
 _ATTACH_CODE_MODULES = ("debugpy", "pydevd", "bdb")
 #: Names in code the guard cannot parse that attach by themselves: Python 3.14's
@@ -1521,9 +1523,25 @@ _ATTACH_CALLS = ("remote_exec", "_debugProcess", "ptrace")
 #: `gdb-multiarch`, `rust-lldb`, `lldb-18`, `pdb3`, `pdb3.12`, `ipdb3`, `pudb3`
 _ATTACH_FAMILY = (r"(?:[A-Za-z0-9_.+]+-)*(?:gdb|lldb)(?:-[A-Za-z0-9_.+]+)*"
                   r"|(?:i?pdb|pudb)[0-9.]*")
-#: Names of the list too generic to find in code (`random.sample`, `console.log(perf)`): the
-#: program rule still refuses them
-_ATTACH_GENERIC = frozenset({"sample", "perf", "rr", "gef"})
+#: Names of the list too generic to find in code (`random.sample`, `console.log(perf)`,
+#: `heap = []`, `leaks = []`): the program rule and quoted-string scan still refuse them
+_ATTACH_GENERIC = frozenset({"sample", "perf", "rr", "gef", "heap", "leaks"})
+
+
+#: Inline Python code invoking the `cluster` CLI/entrypoint (`runpy.run_module("cluster", ...)`,
+#: `import/from cluster.cli`, `cluster.__main__`, `from cluster import cli|__main__`); non-CLI
+#: library imports (`import cluster.hook`, `from cluster import guards`) stay allowed
+_CLUSTER_CLI_CODE = re.compile(
+    r"""(?<![\w])_?run_module(?:_as_main)?\s*\([^)]*?[rbuf]{0,2}['"]cluster(?:\.[^'"]*)?['"]"""
+    r"""|(?<![\w.])cluster\s*\.\s*(?:cli|__main__)(?![\w])"""
+    r"""|\bfrom\s+cluster\s+import\s+(?:\([^)]*\b(?:cli|__main__)\b"""
+    r"""|[^;\n()]*\b(?:cli|__main__)\b)""",
+    re.I | re.S,
+)
+#: `osascript` actions that quit or terminate applications/processes (AppleScript `quit`,
+#: JXA `.quit()`, AppKit `terminate()` / `forceTerminate()`)
+_OSASCRIPT = re.compile(r"\bosascript\b", re.I)
+_OSASCRIPT_SIGNAL = re.compile(r"\b(?:quit|forceTerminate|terminate)\b", re.I)
 
 
 def _attach_program(name: str) -> bool:
@@ -1544,11 +1562,12 @@ _MENTIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("credentials", re.compile(r"mcp-oauth-tokens\.json|\.credentials\.json", re.I)),
     ("credentials", re.compile(r"find-(generic|internet)-password|dump-keychain", re.I)),
     ("jarvis", re.compile(r"\bjarvis\b", re.I)),
-    # a signal sender in code the guard cannot read (`os.kill`, `subprocess.run(["pkill"])`)
-    # the whole word, whatever follows: a call shape is too easy to respell
-    # (`subprocess.run(["kill", ...])`, `kill -- -1`)
-    ("signal_sender", re.compile(r"(?<![\w-])(?:pkill|killall5?|xkill|skill|snice|kill(?:pg)?)"
-                                 r"(?![\w-])", re.I)),
+    ("cluster_not_simple", _CLUSTER_CLI_CODE),
+    # a signal sender in code the guard cannot read (`os.kill`, `subprocess.run(["pkill"])`,
+    # `subprocess.run(["npx", "kill-port", "3000"])`): the whole word, whatever follows
+    ("signal_sender", re.compile(
+        r"(?<![\w-])(?:pkill|killall5?|xkill|skill|snice|kill(?:pg)?|"
+        r"kill-port|killport|fkill(?:-cli)?|tree-kill)(?![\w-])", re.I)),
     # an attach tool in code the guard cannot read (`subprocess.run(["lldb", ...])`): every
     # name of `_ATTACH_ALWAYS` but the generic ones, a debugger family, not after a `.` (an
     # attribute: `random.sample`); and the calls that attach by themselves, also as attributes
@@ -1578,9 +1597,12 @@ _GH = re.compile(r"\bgh\b", re.I)
 _GH_WRITE = re.compile(r"\bmerge\b|\bapi\b")
 _API_WRITE = re.compile(r"/merges?\b|/protection\b|/git/refs\b|graphql")
 #: With a program the guard cannot read, these words on the line refuse it
-_ACTION_WORDS = re.compile(r"\b(push|merge|send-pack|receive-pack|update-ref|symbolic-ref|"
-                           r"jarvis|claude|agy|codex|filter-branch|p?kill|killall5?|gdb|lldb)\b",
-                           re.I)
+_ACTION_WORDS = re.compile(
+    r"\b(push|merge|send-pack|receive-pack|update-ref|symbolic-ref|"
+    r"jarvis|claude|agy|codex|filter-branch|p?kill|killall5?|kill-port|killport|"
+    r"fkill(?:-cli)?|tree-kill|parallel|gdb|lldb)\b",
+    re.I,
+)
 #: With a write target or directory the guard cannot read, these names on the line refuse it
 _GUARDED_NAMES = re.compile(r"\.git\b|\.claude|\bclaude\b|\.gemini|\bagy\b|\.agents?\b|"
                             r"\.codex\b|\bcodex\b|"
@@ -1630,6 +1652,8 @@ def mention_rule(text: str, ctx: Context) -> str | None:
             return "vendor_config"
     if fctx.cluster_home in low:
         return "cluster_home"
+    if _OSASCRIPT.search(text) and _OSASCRIPT_SIGNAL.search(text):
+        return "signal_sender"
     if _GIT.search(text) and _PUSH.search(text):
         return "push_unreadable"
     if _GH.search(text) and _GH_WRITE.search(text):
@@ -1722,8 +1746,14 @@ _XARGS_LONG_OPT_ARG = frozenset({"--eof", "--replace", "--max-lines"})
 _XARGS_LONG_ALL = _XARGS_LONG_NO_ARG | _XARGS_LONG_REQ_ARG | _XARGS_LONG_OPT_ARG
 _SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "mksh", "fish", "ash", "busybox",
                      "source", "."})
-_INTERPRETERS = re.compile(r"(python|pypy)[0-9.]*|node(js)?|bun|deno|perl[0-9.]*|ruby|php|lua"
-                           r"[0-9.]*|osascript|Rscript|tclsh|awk|gawk|mawk", re.I)
+#: Additional shells refused as `xargs` targets (outside `_SHELLS`)
+_XARGS_EXTRA_SHELLS = frozenset({"csh", "tcsh", "ksh93", "pdksh", "posh", "yash", "elvish",
+                                 "nu", "nushell", "pwsh"})
+_INTERPRETERS = re.compile(
+    r"(python|pypy)[0-9.]*|node(js)?|bun|deno|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|"
+    r"lua(?:jit|[0-9.]*)|osascript|Rscript|tclsh|awk|gawk|mawk|nawk",
+    re.I,
+)
 _CODE_FLAGS = ("-c", "-e", "-E", "--eval", "-p", "--print", "-r", "--exec")
 _CHANGES_DIR = frozenset({"cd", "pushd", "popd"})
 _WRITERS_ALL = frozenset({"tee", "mv", "rm", "rmdir", "unlink", "shred", "truncate", "touch",
@@ -1921,12 +1951,14 @@ _ATTACHERS = frozenset({"strace", "ltrace", "dtruss"})
 #: subcommand of their read set (`_READ_SUBCOMMANDS`); a bus message can stop a unit
 #: (`dbus-send ... StopUnit`), a multiplexer can type into or run commands in another
 #: session's pane (`tmux send-keys`, `tmux new 'cmd'`, `screen -X stuff`)
-_SIGNAL_ALWAYS = frozenset({"dbus-send", "gdbus"})
+_SIGNAL_ALWAYS = frozenset({"dbus-send", "gdbus", "kill-port", "killport", "fkill", "fkill-cli",
+                            "tree-kill"})
 _GUARDED_PROGRAMS = frozenset({"git", "gh", "claude", "agy", "codex", "jarvis", "cluster",
                                "send-pack", "receive-pack", "upload-pack", "security", "kill",
                                "pkill", "killall", "killall5", "xkill", "skill", "snice", "fuser",
                                "launchctl", "systemctl", "loginctl", "busctl", "tmux",
-                               "screen", *_SIGNAL_ALWAYS, *_ATTACH_ALWAYS, *_ATTACHERS})
+                               "screen", "parallel", *_SIGNAL_ALWAYS, *_ATTACH_ALWAYS,
+                               *_ATTACHERS})
 #: Programs that signal processes chosen by a pattern or a name: what they reach cannot be
 #: judged, so they are refused whatever their arguments
 _PATTERN_KILLERS = frozenset({"pkill", "killall", "killall5", "xkill", "skill", "snice"})
@@ -2165,6 +2197,18 @@ _GIT_EXEC_OPTS: dict[str, tuple[str, ...]] = {
     "archive": ("--exec",), "send-email": ("--to-cmd", "--cc-cmd", "--header-cmd",
                                            "--smtp-server"),
 }
+#: Boolean short flags that may precede `-o` in a bundled short-option word
+_GIT_FORMAT_PATCH_SHORT_FLAGS = frozenset("nNskpq")
+_GIT_ARCHIVE_SHORT_FLAGS = frozenset("lv0123456789")
+#: Long options of `git format-patch` that take no argument (cannot consume the next word)
+_GIT_FP_NO_ARG_LONG = frozenset({
+    "--stdout", "--no-stdout", "--numbered", "--no-numbered", "--signoff", "--no-signoff",
+    "--cover-letter", "--no-cover-letter", "--numbered-files", "--no-numbered-files",
+    "--keep-subject", "--no-keep-subject", "--binary", "--no-binary", "--zero-commit",
+    "--no-zero-commit", "--ignore-if-in-upstream", "--no-ignore-if-in-upstream",
+    "--no-stat", "--stat", "--quiet", "--no-quiet", "--progress", "--no-progress",
+    "--force-in-body-from", "--no-force-in-body-from", "--root",
+})
 MAX_DEPTH = 8
 _RESERVED = frozenset({"{", "}", "!", "if", "then", "else", "elif", "fi", "do", "done", "while",
                        "until", "function", "coproc", "[[", "]]", "for", "select", "case", "in",
@@ -2838,6 +2882,38 @@ def _scan_xargs_opts(words: list[Word]) -> tuple[int, list[str], str | None]:
     return i, placeholders, None
 
 
+def _xargs_has_replace(opts: list[Word]) -> bool:
+    """Whether validated `xargs` options (`args[:j]` from `_scan_xargs_opts`) include any
+    replace-string option (`-I`, `-J`, `-i`, `--replace`, including empty `-I ''`)"""
+    i = 0
+    while i < len(opts):
+        t = opts[i].text
+        if t == "--":
+            break
+        if t.startswith("--"):
+            name, has_eq, _ = t.partition("=")
+            matches = [o for o in _XARGS_LONG_ALL if o.startswith(name)]
+            opt = name if name in matches else (matches[0] if len(matches) == 1 else "")
+            if opt == "--replace":
+                return True
+            i += 2 if (opt in _XARGS_LONG_REQ_ARG and not has_eq) else 1
+            continue
+        if t.startswith("-") and len(t) > 1:
+            consumed_next = False
+            for k, ch in enumerate(t[1:], 1):
+                if ch in ("I", "J", "i"):
+                    return True
+                if ch in _XARGS_SHORT_REQ_ARG:
+                    consumed_next = k + 1 == len(t)
+                    break
+                if ch in _XARGS_SHORT_OPT_ARG:
+                    break
+            i += 2 if consumed_next else 1
+            continue
+        i += 1
+    return False
+
+
 def _xargs_placeholders(opts: list[Word]) -> list[str]:
     """Replacement placeholder strings active on `xargs` (`-I`, `-J`, `-i`, `--replace`,
     including bundled short flags such as `-0I` and `-0i`)"""
@@ -2875,7 +2951,7 @@ def _module_rule(module: str) -> Refusal | None:
 
 #: Programs that fetch and run a tool named by a package spec, where a URL or VCS spec is
 #: refused on top of the name check every program's later words get
-_LAUNCHERS = frozenset({"uv", "uvx", "pipx", "npx", "bunx", "bun", "pnpm", "npm", "yarn"})
+_LAUNCHERS = frozenset({"uv", "uvx", "pipx", "npx", "bunx", "bun", "pnpm", "pnpx", "npm", "yarn"})
 
 
 def _spec_name(text: str, launcher: bool) -> str | None:
@@ -3508,6 +3584,129 @@ def _option_values(args: list[Word], names: tuple[str, ...]) -> list[Word]:
     return out
 
 
+def _brace_words(w: Word, home: str) -> tuple[list[Word], bool]:
+    """`w` expanded as brace words (with `~` read after braces), or `[w]` when plain or
+    unexpandable (`w.text` already holds `OPAQUE`)"""
+    if not brace_expansion(w.raw):
+        return [w], False
+    paths = _brace_paths(Word(w.raw, w.raw, w.glob), home)
+    if paths is None:
+        return [w], False
+    return [Word(p, w.raw, w.glob or any(c in p for c in "*?[")) for p in paths], True
+
+
+def _opt_target(val: str, raw: str, glob: bool, from_brace: bool, home: str) -> Word:
+    if from_brace:
+        expanded = _tilde(val, home)
+        val = OPAQUE if expanded is None else expanded
+    return Word(val, raw, glob)
+
+
+def _is_fp_no_arg(t: str) -> bool:
+    """`t` cannot consume the next word as a `git format-patch` option value"""
+    if not t.startswith("-") or "=" in t or t in _GIT_FP_NO_ARG_LONG:
+        return True
+    if not t.startswith("--") and len(t) >= 2:
+        rest = t[1:]
+        return rest.isdigit() or set(rest) <= _GIT_FORMAT_PATCH_SHORT_FLAGS
+    return False
+
+
+def _git_output_targets(sub: str, args: list[Word], home: str) -> list[Word]:
+    """Write-target paths named by git output options:
+    - `--output=<path>` and `--output <path>` on any git subcommand
+    - `format-patch`: `-o <dir>`, `-o<dir>` (also bundled after boolean flags),
+      `--output-directory=<dir>` / `--output-directory <dir>` (and unambiguous `--o*`
+      abbreviations), plus `.` when neither an output directory nor an un-negated
+      `--stdout` (or `-h`/`--help`) is unambiguously in effect
+    - `archive`: `-o <file>`, `-o<file>` (also bundled after boolean flags),
+      `--output=<file>` / `--output <file>` (and unambiguous `--o*` abbreviations)
+    Brace-expanded words are flattened into the argv sequence first so `{--output,path}` and
+    `{-o,dir}` pair option and target as the shell does. Option scanning never breaks on `--`
+    so a value-taking option (`--prefix --`, `--to --`) cannot hide a later `-o`/`--output`;
+    exemptions from `format-patch`'s default `.` target require no prior `--` and no
+    preceding option that may consume the word as its value."""
+    flat: list[tuple[Word, bool]] = []
+    for w in args:
+        variants, from_brace = _brace_words(w, home)
+        for v in variants:
+            flat.append((v, from_brace))
+
+    targets: list[Word] = []
+    has_fp_dir = False
+    fp_stdout = False
+    fp_help = False
+    seen_dd = False
+    prev_may_take_val = False
+    for k, (v, from_brace) in enumerate(flat):
+        t = v.text
+        nxt = flat[k + 1][0] if k + 1 < len(flat) else None
+        trusted_opt = not seen_dd and not prev_may_take_val and not from_brace
+        name, sep, val = t.partition("=")
+        if sub == "format-patch":
+            if t == "--":
+                seen_dd = True
+            elif trusted_opt and t in ("-h", "--help"):
+                fp_help = True
+            elif trusted_opt and t == "--stdout":
+                fp_stdout = True
+            elif OPAQUE in t:
+                fp_stdout = False
+                has_fp_dir = False
+            elif name.startswith("--no-st") and _abbrev_of(name, ("--no-stdout",)):
+                fp_stdout = False
+            elif name.startswith("--no-o") and _abbrev_of(name, ("--no-output-directory",)):
+                has_fp_dir = False
+        if t == "--output" or (
+                sub == "archive" and not sep and _abbrev_of(name, ("--output",))):
+            if nxt is not None:
+                targets.append(nxt)
+        elif t.startswith("--output=") or (
+                sub == "archive" and sep and _abbrev_of(name, ("--output",))):
+            targets.append(_opt_target(val, v.raw, v.glob, from_brace, home))
+        elif sub == "format-patch" and _abbrev_of(name, ("--output-directory",)):
+            if sep:
+                if not val:
+                    has_fp_dir = False
+                elif trusted_opt:
+                    has_fp_dir = True
+                targets.append(_opt_target(val, v.raw, v.glob, from_brace, home))
+            elif nxt is not None:
+                if not nxt.text:
+                    has_fp_dir = False
+                elif trusted_opt:
+                    has_fp_dir = True
+                targets.append(nxt)
+            else:
+                has_fp_dir = False
+        elif (sub in ("format-patch", "archive") and t.startswith("-")
+              and not t.startswith("--") and "o" in t[1:]):
+            letters = t[1:]
+            idx = letters.index("o")
+            allowed = (_GIT_FORMAT_PATCH_SHORT_FLAGS if sub == "format-patch"
+                       else _GIT_ARCHIVE_SHORT_FLAGS)
+            if set(letters[:idx]) <= allowed:
+                rest = letters[idx + 1:]
+                if rest:
+                    if sub == "format-patch" and trusted_opt:
+                        has_fp_dir = True
+                    targets.append(Word(rest, v.raw, v.glob))
+                elif nxt is not None:
+                    if sub == "format-patch":
+                        if not nxt.text:
+                            has_fp_dir = False
+                        elif trusted_opt:
+                            has_fp_dir = True
+                    targets.append(nxt)
+                elif sub == "format-patch":
+                    has_fp_dir = False
+        if sub == "format-patch":
+            prev_may_take_val = not _is_fp_no_arg(t)
+    if sub == "format-patch" and not has_fp_dir and not fp_stdout and not fp_help:
+        targets.append(Word(".", "."))
+    return targets
+
+
 class _Checker:
     """One tool call's shell check"""
 
@@ -3529,6 +3728,7 @@ class _Checker:
         self.saw_dollar_quote: bool = False  # `$'...'` / `$"..."` seen in parsed words
         self.uncertain_cwds: tuple[str, ...] = ()  # prior cwds still reachable after uncertain cd
         self.from_generated: bool = False  # inside `env -S`, `xargs`, `sh <<EOF` or `produced`
+        self.in_xargs: bool = False  # target command of `xargs` (also behind nested wrappers)
         self.untrusted_wrapper: bool = False  # behind an unknown outer program (`later_words`)
         self.guessing = 0  # inside `opaque_program`'s guess that an unreadable word is git/gh
 
@@ -4159,8 +4359,15 @@ class _Checker:
             # a word a brace expansion made, taken for a program (`env {git,push}`)
             return Refusal("program_unreadable", f"a brace expansion as a program ({head.raw})"
                            ), cwd
-        if head.opaque or (head.glob and _glob_program(head.text, ctx)):
-            return self.opaque_program(words, cmd, cwd, depth, tail_opaque), cwd
+        if (head.opaque or (head.glob and _glob_program(head.text, ctx))
+                or (self.in_xargs and head.glob)):
+            refusal = self.opaque_program(words, cmd, cwd, depth, tail_opaque)
+            if refusal:
+                return refusal, cwd
+            if self.in_xargs:
+                return Refusal("program_unreadable",
+                               f"xargs with unreadable command ({head.raw})"), cwd
+            return None, cwd
         prog = _base(head)
         args = words[1:]
         if prog in _ZSH_ONLY or (prog == "print" and any(
@@ -4332,7 +4539,11 @@ class _Checker:
             sub_cwd = self._wrapper_cwd(prog, args[:j], cwd)
             if prog == "timeout" and j < len(args):
                 j += 1  # the duration
+            has_replace = prog == "xargs" and _xargs_has_replace(args[:j])
             if j >= len(args):
+                if has_replace:
+                    return Refusal("generated_code",
+                                   "xargs with a replace string or unreadable option"), cwd
                 return None, cwd
             sub_args = args[j:]
             if prog == "xargs":
@@ -4341,10 +4552,15 @@ class _Checker:
                                 for w in sub_args]
             sub_cmd = Command(sub_args) if prog == "xargs" else cmd
             prev_gen = self.from_generated
+            prev_xargs = self.in_xargs
             self.from_generated = prev_gen or prog == "xargs"
+            self.in_xargs = prev_xargs or prog == "xargs"
             try:
                 refusal, new_cwd = self.program(sub_args, sub_cmd, sub_cwd, depth, True,
                                                 tail_opaque or prog == "xargs")
+                if refusal is None and has_replace:
+                    refusal = Refusal("generated_code",
+                                      "xargs with a replace string or unreadable option")
                 if prog in ("builtin", "time", "noglob", "nocorrect", "-") and "/" not in head.text:
                     return refusal, new_cwd
                 if prog == "command" and "/" not in head.text and new_cwd != cwd:
@@ -4354,6 +4570,7 @@ class _Checker:
                 return refusal, cwd
             finally:
                 self.from_generated = prev_gen
+                self.in_xargs = prev_xargs
         if prog == "alias":
             if any("=" in w.text or w.opaque for w in args):
                 return Refusal("alias"), cwd
@@ -4366,7 +4583,14 @@ class _Checker:
         if prog == "eval":
             refusal = self.text(" ".join(w.text for w in args), cwd, depth,
                                 " ".join(w.raw for w in args), exec_shell=True)
+            if refusal is None and self.in_xargs:
+                refusal = Refusal("generated_code", "xargs running eval")
             return refusal, OPAQUE
+        if prog == "parallel":
+            inner = self.later_words(args, cmd, cwd, depth, prog)
+            return inner or Refusal(
+                "generated_code",
+                "GNU parallel executes fed lines as shell commands"), cwd
         if prog == "find":
             for j, w in enumerate(args):
                 if w.text in ("-exec", "-execdir", "-ok", "-okdir"):
@@ -4384,11 +4608,19 @@ class _Checker:
             if prog in ("source", "."):
                 self.has_stdin_redir = True
             refusal = self.shell_program(prog, args, cmd, cwd, depth, tail_opaque)
+            if refusal is None and self.in_xargs:
+                refusal = Refusal("generated_code", f"xargs running shell ({prog})")
             return refusal, (OPAQUE if prog in ("source", ".") else cwd)
+        if self.in_xargs and prog in _XARGS_EXTRA_SHELLS:
+            inner = self.later_words(args, cmd, cwd, depth, prog)
+            return inner or Refusal("generated_code", f"xargs running shell ({prog})"), cwd
         if _INTERPRETERS.fullmatch(prog):
-            return self.interpreter(
+            refusal = self.interpreter(
                 prog, args, cmd,
-                lambda rest, module: self.reentry(rest, cmd, cwd, depth, module)), cwd
+                lambda rest, module: self.reentry(rest, cmd, cwd, depth, module))
+            if refusal is None and self.in_xargs:
+                refusal = Refusal("generated_code", f"xargs running interpreter ({prog})")
+            return refusal, cwd
 
         if prog == "jarvis":
             return Refusal("jarvis"), cwd
@@ -4397,7 +4629,7 @@ class _Checker:
         if prog in _PATTERN_KILLERS:
             return Refusal("signal_sender", f"{prog} signals processes by pattern or name"), cwd
         if prog in _SIGNAL_ALWAYS:
-            return Refusal("signal_sender", f"{prog} sends bus messages (a unit's stop)"), cwd
+            return Refusal("signal_sender", f"{prog} sends signals or stops services"), cwd
         if _attach_program(prog):
             return Refusal("process_attach", prog), cwd
         if prog == "kill":
@@ -5126,23 +5358,50 @@ class _Checker:
             if first is not None and (args[first].opaque or args[first].text == "inspect" or (
                     first > 0 and any(w.text == "inspect" for w in args[first:]))):
                 return Refusal("process_attach", f"{prog} inspect")
-        code = [args[k + 1].text for k, w in enumerate(args[:-1])
-                if w.text in _CODE_FLAGS or (w.text.startswith("-") and not
-                                             w.text.startswith("--") and w.text[-1:] in "ce"
-                                             and len(w.text) <= 4)]
+        is_python = re.fullmatch(r"(python|pypy)[0-9.]*", _fold(prog)) is not None
+        is_osascript = _fold(prog) == "osascript"
+        code: list[str] = []
+        for k, w in enumerate(args[:-1]):
+            if w.text in _CODE_FLAGS or (w.text.startswith("-") and not
+                                         w.text.startswith("--") and w.text[-1:] in "ce"
+                                         and len(w.text) <= 4):
+                code.append(args[k + 1].text)
+                if args[k + 1].opaque:
+                    code.append(args[k + 1].raw)
+        for w in args:
+            t = w.text
+            if t.startswith(("--eval=", "--exec=")):
+                code.append(t.split("=", 1)[1])
+                if w.opaque:
+                    code.append(w.raw)
+            elif is_python:
+                m = re.match(r"^-[bBdEhiIOPqsSuvVx?]*c(.+)", t, re.S)
+                if m:
+                    code.append(m.group(1))
+                    if w.opaque:
+                        code.append(w.raw)
+            elif is_osascript and t.startswith("-e") and len(t) > 2:
+                code.append(t[2:])
+                if w.opaque:
+                    code.append(w.raw)
         texts = code + cmd.heredocs + [r.target.text for r in cmd.redirects if r.op == "<<<"]
-        if prog in ("awk", "gawk", "mawk"):
+        if prog in ("awk", "gawk", "mawk", "nawk"):
             texts += [w.text for w in args if not w.text.startswith("-")][:1]
         for text in texts:
             rule = mention_rule(text, ctx)
             if rule:
                 return Refusal(rule, f"{prog} code")
-        plain = [w for w in args if not w.text.startswith("-")]
-        if not code and not cmd.heredocs and (not plain or plain[0].text in (
-                "-", "/dev/stdin") or plain[0].opaque):
+            if is_osascript and _OSASCRIPT_SIGNAL.search(text):
+                return Refusal("signal_sender", "osascript quit/terminate")
+        plain = (args[_skip_opts(args, 0, ("-e", "-l", "-s")):] if is_osascript
+                 else [w for w in args if not w.text.startswith("-")])
+        if not code and not cmd.heredocs and (
+                not plain or plain[0].text in ("-", "/dev/stdin") or plain[0].opaque):
             rule = mention_rule(self.top_src, ctx)
             if rule:
                 return Refusal(rule, f"{prog} reading its code from stdin")
+            if is_osascript and _OSASCRIPT_SIGNAL.search(self.top_src):
+                return Refusal("signal_sender", "osascript reading quit/terminate from stdin")
         return None
 
     # git
@@ -5255,13 +5514,21 @@ class _Checker:
         return None
 
     def git_writes(self, sub: str, args: list[Word], here: str) -> Refusal | None:
-        """Files git writes for the session: the pathspecs of mv, checkout, restore and rm are
-        write targets; a patch applied (apply, am) is refused when the line names a guarded
-        path; the index and object plumbing that writes files from blobs is refused"""
+        """Files git writes for the session: output-path options (`--output`,
+        `format-patch -o`/`--output-directory`, `archive -o`) and the pathspecs of mv,
+        checkout, restore and rm are write targets; a patch applied (apply, am) is refused
+        when the line names a guarded path; the index and object plumbing that writes files
+        from blobs is refused"""
         texts = [w.text for w in args]
         if sub in ("update-index", "read-tree", "checkout-index") or (
                 sub == "hash-object" and "-w" in texts):
             return Refusal("git_index_write", f"git {sub}")
+        for w in _git_output_targets(sub, args, self.ctx.home):
+            refusal = self.write_target(w, here)
+            if refusal:
+                return refusal
+            if OPAQUE in _resolve(w.text, here):
+                return Refusal("path_unreadable", w.raw)
         if sub in ("apply", "am") and "--check" not in texts and "--stat" not in texts:
             if _GUARDED_PATHS.search(self.top_src):
                 return Refusal("path_unreadable", f"git {sub} on a line naming a guarded path")

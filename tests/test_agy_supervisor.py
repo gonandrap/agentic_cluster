@@ -6,8 +6,10 @@ import contextlib
 import json
 import os
 import shlex
+import shutil
 import signal
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,10 +17,19 @@ from typing import Any
 
 import pytest
 from gitfix import commit_to
-from supfix import DEFAULT, REPO, SupWorld, make
+from supfix import (
+    DEFAULT,
+    FAKES,
+    REPO,
+    SupWorld,
+    cluster_bin_for_test,
+    hermetic_path,
+    make,
+)
 
 from cluster import adapter, db, events, layout, machines, refusals, transcript
 from cluster import commands_apply as capply
+from cluster.adapter import Runtime
 from cluster.orders import order_row
 from cluster.vendors import agy
 
@@ -61,11 +72,26 @@ class AgyWorld(SupWorld):
 
 
 @pytest.fixture
-def w(conn, cli, fake_claude, fake_agy, fake_gh, tmp_path):
-    base = make(conn, cli, fake_claude, fake_gh, tmp_path)
+def w(conn, cli, fake_claude, fake_agy, fake_gh, tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", hermetic_path())
+    base = make(conn, cli, fake_claude, fake_gh, tmp_path,
+                rt=Runtime(cluster_bin=cluster_bin_for_test(tmp_path)))
     world = AgyWorld(**{k: getattr(base, k) for k in SupWorld.__dataclass_fields__})
     world.fake = fake_agy
     return world
+
+
+def test_agy_supervisor_fixture_is_hermetic_against_host_path(w):
+    """Issue #173 Section E: agy supervisor tests do not depend on host PATH."""
+    entries = os.environ["PATH"].split(os.pathsep)
+    assert entries[0] == str(FAKES)
+    assert str(Path(sys.executable).parent) in entries
+    assert "/usr/bin" in entries and "/bin" in entries
+    for name in ("agy", "claude", "gh"):
+        found = shutil.which(name)
+        assert found is not None and Path(found).parent == FAKES, (name, found)
+    assert os.path.isabs(w.sup.rt.cluster_bin)
+    assert Path(w.sup.rt.cluster_bin).parent in (Path(sys.executable).parent, w.tmp)
 
 
 def test_an_agy_order_goes_from_push_to_merged_and_its_sessions_are_cleaned(w, cluster_home):

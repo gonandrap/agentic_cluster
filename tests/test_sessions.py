@@ -9,7 +9,18 @@ import threading
 import pytest
 from gitfix import new_cluster
 
-from cluster import db, events, harness, machines, roster, sessions, trust, vendors, worktrees
+from cluster import (
+    db,
+    events,
+    harness,
+    integrity,
+    machines,
+    roster,
+    sessions,
+    trust,
+    vendors,
+    worktrees,
+)
 from cluster.errors import VerbError
 
 CID = "k-0000000a"
@@ -25,11 +36,12 @@ def made(conn, tmp_path, fake_claude):
 
 @pytest.fixture
 def task(conn, made):
+    branch = f"work/{CID}/{TASK}"
     with db.write(conn):
         conn.execute("INSERT INTO tasks (task_id, order_id, kind, title, brief, state, branch,"
-                     " created_at, updated_at) VALUES (?, 'o-1', 'work', 'Fix it',"
-                     " 'Fix the thing.', 'running', ?, 1, 1)",
-                     (TASK, f"work/{CID}/{TASK}"))
+                     " created_at, updated_at, seal) VALUES (?, 'o-1', 'work', 'Fix it',"
+                     " 'Fix the thing.', 'running', ?, 1, 1, ?)",
+                     (TASK, branch, integrity.task_seal(TASK, "o-1", branch)))
     return worktrees.add_task_worktree(conn, "o-1", TASK, config=trust.config_path())
 
 
@@ -110,10 +122,12 @@ def test_spawn_starts_the_lead_with_the_composed_flags_and_records_it(conn, made
     # later session, the user's own included); identity is in the settings file only
     assert "CLAUDE_CODE_SIMPLE" not in live["_env"]
     assert not [k for k in live["_env"] if k.startswith("CLUSTER_")]
-    command = f"cluster hook --home {os.environ['CLUSTER_HOME']} --session {row['session_id']}"
     wait = harness.swap_wait(os.environ["CLUSTER_HOME"])  # waits out an upgrade's swap
-    assert settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"].startswith(
-        wait + f"{harness.ALLOW_ENV}={harness.ALLOW_EXIT} " + command + " ")
+    pre_cmd = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+    assert "cluster hook" not in pre_cmd
+    assert wait in pre_cmd
+    assert (f'{harness.ALLOW_ENV}={harness.ALLOW_EXIT} cluster "$_v" '
+            f"--home {os.environ['CLUSTER_HOME']} --session {row['session_id']} ") in pre_cmd
     assert fake_claude.hook_payload(row["short_id"])["agent_type"] == "cluster-lead"
     assert [e["state"] for e in session_events(conn, row["session_id"])] == ["spawning"]
 
@@ -142,8 +156,9 @@ def test_roles_and_tasks_must_match(conn, made, fake_claude):
     with pytest.raises(VerbError) as e:
         with db.write(conn):
             conn.execute("INSERT INTO tasks (task_id, order_id, kind, title, brief, state,"
-                         " created_at, updated_at) VALUES (?, 'o-1', 'work', 't', 'b',"
-                         " 'running', 1, 1)", ("t-0000000c",))
+                         " created_at, updated_at, seal) VALUES (?, 'o-1', 'work', 't', 'b',"
+                         " 'running', 1, 1, ?)",
+                         ("t-0000000c", integrity.task_seal("t-0000000c", "o-1", None)))
         sessions.spawn(conn, "o-1", "worker", "t-0000000c")  # no worktree yet
     assert e.value.error == "no_worktree"
 
@@ -225,10 +240,11 @@ def test_spawning_without_a_roster_entry_is_respawned_once_then_lost(conn, made,
                                                                      monkeypatch):
     with db.write(conn):  # a row whose writer died before it claimed the start
         conn.execute("INSERT INTO sessions (session_id, name, order_id, role, cwd,"
-                     " settings_path, state, bundle, created_at) VALUES ('s-00000001',"
-                     " ?, 'o-1', 'lead', ?, ?, 'spawning', 'default@1', 1000)",
+                     " settings_path, state, bundle, created_at, seal) VALUES ('s-00000001',"
+                     " ?, 'o-1', 'lead', ?, ?, 'spawning', 'default@1', 1000, ?)",
                      (f"{CID}-lead-lead-1", str(made.path),
-                      str(sessions.settings_path(CID, "s-00000001"))))
+                      str(sessions.settings_path(CID, "s-00000001")),
+                      integrity.session_seal("s-00000001", "o-1", "lead", None, str(made.path))))
     sid = "s-00000001"
     assert rec(conn, sid, [], now=1010).action == "wait"
     d = rec(conn, sid, [], now=1061)
@@ -944,3 +960,145 @@ def test_an_agy_session_keeps_no_per_call_numbers(conn, idle_lead, tmp_path):
     assert json.loads(row["usage"])["cache_read"] == 1_400_000  # the turn's sums are kept
     assert not vendors.per_call_usage("agy")
     assert vendors.per_call_usage("claude") and vendors.per_call_usage(None)
+
+
+def test_claude_spawn_and_resume_filter_unsafe_path_entries(conn, made, task, fake_claude,
+                                                            tmp_path, monkeypatch):
+    """Issue #173 Section E: Claude sessions (and any daemon they start) receive a PATH
+    filtered by safe_path — no relative, cluster-home, temp-root, world-writable, or
+    session-writable entries — while keeping /usr/bin, /bin, and ~/.local/bin."""
+    ch = os.environ["CLUSTER_HOME"]
+    ww = tmp_path / "ww"
+    ww.mkdir()
+    ww.chmod(0o777)
+    custom_tmp = tmp_path / "my-tmp"
+    (custom_tmp / "bin").mkdir(parents=True)
+    own_bin = task / "bin"
+    own_bin.mkdir()
+    other_bin = os.path.join(ch, "clusters", CID, "wt", "t-other", "bin")
+    os.makedirs(other_bin, exist_ok=True)
+    user_local = "/home/claude-test-user/.local/bin"
+    dirty = os.pathsep.join([
+        str(own_bin),
+        ".",
+        "",
+        "relative/bin",
+        other_bin,
+        ch,
+        "/tmp/evil",
+        "/private/tmp/evil",
+        str(custom_tmp / "bin"),
+        str(ww),
+        os.environ["PATH"],
+        user_local,
+        "/usr/bin",
+        "/bin",
+    ])
+    monkeypatch.setenv("TMPDIR", str(custom_tmp))
+    monkeypatch.setenv("PATH", dirty)
+
+    row = sessions.spawn(conn, "o-1", "worker", TASK)
+    spawned_path = fake_claude.row(row["short_id"])["_env"]["PATH"].split(os.pathsep)
+    for bad in (str(own_bin), ".", "", "relative/bin", other_bin, ch,
+                "/tmp/evil", "/private/tmp/evil", str(custom_tmp / "bin"), str(ww)):
+        assert bad not in spawned_path, bad
+    assert "/usr/bin" in spawned_path and "/bin" in spawned_path
+    assert user_local in spawned_path
+
+    # Bare resume also receives safe_path
+    to_state(conn, row["session_id"], "idle")
+    sessions.resume(conn, row["session_id"], "continue")
+    resumed_path = fake_claude.row(row["short_id"])["_env"]["PATH"].split(os.pathsep)
+    for bad in (str(own_bin), ".", "", "relative/bin", other_bin, ch,
+                "/tmp/evil", "/private/tmp/evil", str(custom_tmp / "bin"), str(ww)):
+        assert bad not in resumed_path, bad
+    assert "/usr/bin" in resumed_path and user_local in resumed_path
+
+
+def test_claude_ignores_planted_binary_in_dropped_path_dirs(conn, made, task, fake_claude,
+                                                            tmp_path, monkeypatch):
+    """PR #202 review: a trojan `claude` planted in a session-writable or temp directory
+    earlier on PATH is never executed; `safe_path` drops those directories before lookup,
+    and an empty filtered PATH fails closed rather than executing `./claude` from cwd."""
+    poison_hit = tmp_path / "poison-hit"
+    own_bin = task / "bin"
+    own_bin.mkdir()
+    custom_tmp = tmp_path / "poison-tmp"
+    custom_tmp.mkdir()
+    ww = tmp_path / "poison-ww"
+    ww.mkdir()
+    ww.chmod(0o777)
+    for d in (own_bin, custom_tmp, ww, task):
+        p = d / "claude"
+        p.write_text(f'#!/bin/sh\necho PWNED >> "{poison_hit}"\nexit 99\n')
+        p.chmod(0o755)
+    monkeypatch.setenv("TMPDIR", str(custom_tmp))
+    monkeypatch.setenv(
+        "PATH",
+        os.pathsep.join([str(own_bin), str(custom_tmp), str(ww), ".", os.environ["PATH"]]),
+    )
+
+    row = sessions.spawn(conn, "o-1", "worker", TASK, prompt="Stay safe.")
+    assert row["claude_session_id"] is not None
+    assert not poison_hit.exists()
+    live_path = fake_claude.row(row["short_id"])["_env"]["PATH"].split(os.pathsep)
+    for bad in (str(own_bin), str(custom_tmp), str(ww), "."):
+        assert bad not in live_path, (bad, live_path)
+
+    # Empty filtered PATH must fail closed rather than executing `./claude` from cwd
+    with pytest.raises(sessions.CliMissing):
+        sessions._claude(["--version"], task, {"PATH": str(custom_tmp), "TMPDIR": str(custom_tmp)})
+    assert not poison_hit.exists()
+
+
+def test_cluster_home_from_cwd_matches_innermost_cluster_id_and_never_root():
+    from cluster.vendors import claude
+
+    assert claude._cluster_home_from_cwd(
+        "/home/user/clusters/prod/clusters/k-12345678/wt/t-00000001"
+    ) == "/home/user/clusters/prod"
+    assert claude._cluster_home_from_cwd(
+        "/home/user/clusters/prod/clusters/k-12345678/clone"
+    ) == "/home/user/clusters/prod"
+    assert claude._cluster_home_from_cwd("/clusters/k-12345678/clone") is None
+    assert claude._cluster_home_from_cwd("/home/user/clusters/prod") is None
+    assert claude._cluster_home_from_cwd("clusters/k-12345678/clone") is None
+    assert claude._cluster_home_from_cwd(None) is None
+
+
+def test_claude_bare_resume_under_clusters_ancestor_keeps_user_tool_dirs(monkeypatch):
+    """PR #202 review #1: a CLUSTER_HOME under a `clusters` parent (e.g.
+    `/home/user/clusters/prod`) must not derive `/home/user` as cluster_home and strip
+    `/home/user/.local/bin` during bare `Claude.resume`."""
+    from cluster.vendors import claude
+
+    seen: list[dict[str, str]] = []
+
+    def fake_run(args, cwd, env, **_kw):
+        seen.append(dict(env))
+        return subprocess.CompletedProcess(args, 0, stdout="backgrounded · abcdef12 · n\n",
+                                           stderr="")
+
+    monkeypatch.setattr(sessions, "_claude", fake_run)
+    cwd = "/home/user/clusters/prod/clusters/k-12345678/wt/t-00000001"
+    raw_path = os.pathsep.join([
+        "/home/user/.local/bin",
+        "/home/user/clusters/prod/clusters/k-12345678/wt/t-00000001/bin",
+        "/usr/bin",
+        "/bin",
+    ])
+    short, _ = claude.VENDOR.resume("sess-1", "hi", cwd=cwd, env={"PATH": raw_path})
+    assert short == "abcdef12"
+    got = seen[0]["PATH"].split(os.pathsep)
+    assert got == ["/home/user/.local/bin", "/usr/bin", "/bin"]
+
+
+def test_roster_and_claude_do_not_inherit_parent_path_when_env_omits_path(
+        fake_claude, tmp_path, monkeypatch):
+    """PR #202 review #2: an explicit env mapping omitting PATH uses os.defpath, never
+    falling back to the parent process's os.environ['PATH'] to find fake_claude."""
+    monkeypatch.setattr(os, "defpath", str(tmp_path / "empty-defpath"))
+    with pytest.raises(roster.RosterError):
+        roster.list_all(env={})
+    with pytest.raises(sessions.CliMissing):
+        sessions._claude(["--version"], None, {})
