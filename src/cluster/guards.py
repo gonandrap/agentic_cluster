@@ -5360,22 +5360,31 @@ class _Checker:
                 return Refusal("process_attach", f"{prog} inspect")
         is_python = re.fullmatch(r"(python|pypy)[0-9.]*", _fold(prog)) is not None
         is_osascript = _fold(prog) == "osascript"
-        code = [args[k + 1].text for k, w in enumerate(args[:-1])
-                if w.text in _CODE_FLAGS or (w.text.startswith("-") and not
-                                             w.text.startswith("--") and w.text[-1:] in "ce"
-                                             and len(w.text) <= 4)]
+        code: list[str] = []
+        for k, w in enumerate(args[:-1]):
+            if w.text in _CODE_FLAGS or (w.text.startswith("-") and not
+                                         w.text.startswith("--") and w.text[-1:] in "ce"
+                                         and len(w.text) <= 4):
+                code.append(args[k + 1].text)
+                if args[k + 1].opaque:
+                    code.append(args[k + 1].raw)
         for w in args:
             t = w.text
             if t.startswith(("--eval=", "--exec=")):
                 code.append(t.split("=", 1)[1])
+                if w.opaque:
+                    code.append(w.raw)
             elif is_python:
                 m = re.match(r"^-[bBdEhiIOPqsSuvVx?]*c(.+)", t, re.S)
                 if m:
                     code.append(m.group(1))
+                    if w.opaque:
+                        code.append(w.raw)
             elif is_osascript and t.startswith("-e") and len(t) > 2:
                 code.append(t[2:])
-        here_strings = [r.target.text for r in cmd.redirects if r.op == "<<<"]
-        texts = code + cmd.heredocs + here_strings
+                if w.opaque:
+                    code.append(w.raw)
+        texts = code + cmd.heredocs + [r.target.text for r in cmd.redirects if r.op == "<<<"]
         if prog in ("awk", "gawk", "mawk", "nawk"):
             texts += [w.text for w in args if not w.text.startswith("-")][:1]
         for text in texts:
@@ -5386,7 +5395,7 @@ class _Checker:
                 return Refusal("signal_sender", "osascript quit/terminate")
         plain = (args[_skip_opts(args, 0, ("-e", "-l", "-s")):] if is_osascript
                  else [w for w in args if not w.text.startswith("-")])
-        if not code and not cmd.heredocs and not here_strings and (
+        if not code and not cmd.heredocs and (
                 not plain or plain[0].text in ("-", "/dev/stdin") or plain[0].opaque):
             rule = mention_rule(self.top_src, ctx)
             if rule:

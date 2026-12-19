@@ -182,9 +182,12 @@ PYTHON_CLI_REFUSED = [
     # attached -c with trailing argv
     ("python3 -c'from cluster.cli import main; main()' status", "cluster_not_simple"),
     ("python3 -Ic'import runpy; runpy.run_module(\"cluster\")' hook", "cluster_not_simple"),
-    # heredoc and pipe
+    # heredoc, pipe, and opaque here-string / command substitution
     ("python3 - <<'EOF'\nfrom cluster.cli import main\nmain()\nEOF", "cluster_not_simple"),
     ("echo 'from cluster.cli import main; main()' | python3", "cluster_not_simple"),
+    ('python3 <<< "$(echo "from cluster.cli import main; main()")"', "cluster_not_simple"),
+    ('python3 -c "$(echo "from cluster.cli import main; main()")"', "cluster_not_simple"),
+    ('python3 <<< "$(echo "import os; os.kill(1, 9)")"', "signal_sender"),
     # jarvis CLI variants
     ('python3 -c \'import runpy; runpy.run_module("jarvis", run_name="__main__")\'', "jarvis"),
     ('python3 -c "import runpy; runpy.run_module(\\"jarvis\\", run_name=\\"__main__\\")"',
@@ -245,6 +248,8 @@ SIGNAL_TOOLS_REFUSED = [
     'osascript -l JavaScript -e \'app.forceTerminate()\'',
     "osascript <<'EOF'\nquit app \"Terminal\"\nEOF",
     'osascript <<< \'quit app "Terminal"\'',
+    'osascript <<< "$(echo "quit app Terminal")"',
+    'osascript -e "$(echo "quit app Terminal")"',
     'echo \'quit app "Terminal"\' | osascript',
     'echo \'Application("Terminal").quit()\' | osascript -l JavaScript',
     'osascript -e \'do shell script "kill -9 123"\'',
