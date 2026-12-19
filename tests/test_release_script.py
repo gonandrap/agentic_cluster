@@ -3,6 +3,7 @@ they read one. Neither git, gh nor uv runs here: the script's commands are exerc
 `--dry-run` against a real checkout, not in the suite."""
 
 import importlib.util
+import subprocess
 from pathlib import Path
 from types import ModuleType
 
@@ -120,12 +121,97 @@ def test_ci_verdict_ships_only_a_completed_success():
     sha = "f" * 40
     assert rel.ci_verdict([{"status": "completed", "conclusion": "success", "url": url}],
                           sha) is None
-    assert "no `ci` run" in rel.ci_verdict([], sha)
+    missing = rel.ci_verdict([], sha)
+    assert "no `ci` run" in missing and "wait" in missing
+    assert "workflow run" not in missing  # ci.yml has no manual trigger
     assert "still in_progress" in rel.ci_verdict(
         [{"status": "in_progress", "conclusion": "", "url": url}], sha)
     for bad in ("failure", "cancelled", "skipped"):
-        assert f"concluded {bad}" in rel.ci_verdict(
-            [{"status": "completed", "conclusion": bad, "url": url}], sha)
+        why = rel.ci_verdict([{"databaseId": 42, "status": "completed", "conclusion": bad,
+                               "url": url}], sha)
+        assert f"concluded {bad}" in why and "gh run rerun 42" in why
+
+
+def test_changelog_ready_wants_a_dated_section_and_nothing_unreleased():
+    rolled = rel.roll_changelog(CHANGELOG, "0.3.0", "2027-01-02")
+    assert rel.changelog_ready(rolled, "0.3.0") == "### Added\n\n- a verb"
+    with pytest.raises(rel.Refused, match="no dated"):
+        rel.changelog_ready(CHANGELOG, "0.1.0")  # never dated: never cut
+    # a PR merged after the release PR left a line under Unreleased
+    late = rolled.replace("## [Unreleased]\n", "## [Unreleased]\n\n- a late fix\n", 1)
+    with pytest.raises(rel.Refused, match="Unreleased"):
+        rel.changelog_ready(late, "0.3.0")
+
+
+# -- against a scratch repository and its bare origin (git only; no gh, no uv run)
+
+def git(cwd: Path, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True,
+                          text=True).stdout
+
+
+@pytest.fixture
+def repo(tmp_path, monkeypatch) -> Path:
+    for var, value in (("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@example.invalid"),
+                       ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@example.invalid")):
+        monkeypatch.setenv(var, value)
+    origin, work = tmp_path / "origin.git", tmp_path / "work"
+    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(origin))
+    git(tmp_path, "clone", "-q", str(origin), str(work))
+    (work / "src" / "cluster").mkdir(parents=True)
+    (work / "pyproject.toml").write_text('[project]\nname = "agentic-cluster"\n'
+                                         'version = "0.1.0"\n')
+    (work / rel.INIT).write_text('__version__ = "0.1.0"\n')
+    (work / "uv.lock").write_text('[[package]]\nname = "agentic-cluster"\nversion = "0.1.0"\n')
+    (work / "CHANGELOG.md").write_text(CHANGELOG.replace("## [0.2.0] - 2026-12-20\n\n"
+                                                         "### Fixed\n\n- a bug\n\n", ""))
+    git(work, "checkout", "-q", "-b", "main")
+    git(work, "add", "-A")
+    git(work, "commit", "-q", "-m", "init")
+    git(work, "push", "-q", "-u", "origin", "main")
+    monkeypatch.setattr(rel, "ROOT", work)
+    return work
+
+
+class FailingUv(rel.Ops):
+    """`uv lock` fails: everything prepare did before it must be undone"""
+    def write(self, *argv: str, cwd: Path | None = None) -> None:
+        if argv[0] == "uv":
+            raise rel.Refused("uv lock failed")
+        super().write(*argv, cwd=cwd)
+
+
+def test_a_failed_prepare_leaves_no_branch_or_worktree(repo):
+    with pytest.raises(rel.Refused, match="uv lock failed"):
+        rel.prepare(FailingUv(False), "minor")
+    assert git(repo, "branch", "--list", "release/v0.2.0") == ""
+    assert len(git(repo, "worktree", "list").splitlines()) == 1
+    with pytest.raises(rel.Refused, match="uv lock failed"):  # a re-run starts clean
+        rel.prepare(FailingUv(False), "minor")
+
+
+def test_prepare_refuses_a_release_branch_that_exists(repo, monkeypatch):
+    git(repo, "branch", "release/v0.2.0")
+    with pytest.raises(rel.Refused, match="git branch -D release/v0.2.0"):
+        rel.prepare(rel.Ops(False), "minor")
+    git(repo, "push", "-q", "origin", "release/v0.2.0")
+    git(repo, "branch", "-D", "release/v0.2.0")
+    monkeypatch.setattr(rel, "open_release_pr", lambda _ops, _b: "https://x/pull/7")
+    with pytest.raises(rel.Refused, match="already on origin, PR https://x/pull/7"):
+        rel.prepare(rel.Ops(False), "minor")
+
+
+def test_the_release_commit_is_the_one_that_set_the_version(repo):
+    """`cut` tags the merged release PR, not a later commit of main"""
+    (repo / rel.INIT).write_text('__version__ = "0.2.0"\n')
+    git(repo, "commit", "-q", "-am", "Release v0.2.0")
+    bump = git(repo, "rev-parse", "HEAD").strip()
+    (repo / "later.txt").write_text("x\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "a later PR")
+    assert rel.release_commit(rel.Ops(False), "0.2.0") == bump
+    with pytest.raises(rel.Refused, match="no commit of main"):
+        rel.release_commit(rel.Ops(False), "0.3.0")
 
 
 def test_bad_arguments_exit_2(capsys):

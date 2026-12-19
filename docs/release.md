@@ -38,9 +38,9 @@ git checkout main && git pull --ff-only
 scripts/release.py prepare minor --dry-run     # shows the version, the section, the commands
 scripts/release.py prepare minor               # or major, patch, or an explicit X.Y.Z
 
-# review and merge the PR once `ci` is green; then wait for `ci` on main's new commit
+# review and merge the PR promptly once `ci` is green; then wait for `ci` on its merge commit
 
-# 2. the tag and the GitHub release, on the merged commit
+# 2. the tag and the GitHub release, on the merged release commit
 git checkout main && git pull --ff-only
 scripts/release.py cut --dry-run               # shows the tag, the commit, the CI run, the notes
 scripts/release.py cut
@@ -50,15 +50,37 @@ scripts/release.py cut
 `## [Unreleased]`, a version not above the current one, and a tag that exists already. It
 bumps the version in a throwaway worktree and relocks; if `uv lock` moves anything but the
 package's own version line, it stops: relock on `main` in a pull request of its own first.
+It also refuses when `release/vX.Y.Z` already exists, locally (an earlier run that stopped:
+`git branch -D release/vX.Y.Z`) or on origin (an earlier release PR: merge or close it and
+delete the branch). A run that fails before the push removes its worktree and local branch, so
+running it again starts clean.
 
-`cut` releases the version `pyproject.toml` names. It refuses a dirty tree or a checkout that is
-not `origin/main`, a version with no dated CHANGELOG section (`prepare` writes it; 0.1.0 has
-none, so `cut` before the first `prepare` does nothing), a `pyproject.toml` and
-`cluster.__version__` that disagree, and a tag already on another commit. It runs no tests:
-the evidence is the `ci` run on the push of that exact commit to `main`, which must have
-concluded `success`. If it is still running, wait; if it failed or was cancelled (a later
-merge cancels it), fix `main` or re-run that run. Then it tags, pushes the tag and publishes
-the GitHub release. If it stops after the tag, run it again: a tag already on that commit is
+**Merge the release PR promptly, and re-check it right before merging.** A pull request opened
+from an older `main` can merge cleanly into the release PR's CHANGELOG and put its
+`## [Unreleased]` line under the dated `## [X.Y.Z]` heading instead. The `## [X.Y.Z]` section
+must list only what the release contains, and `## [Unreleased]` must be empty.
+
+`cut` releases the version `pyproject.toml` names, and tags the **release commit**: the commit
+of `main` that set `cluster.__version__` to that version, which is the merged release PR. When
+other pull requests merged after it, `main` is ahead of the release commit. `cut` still tags the
+release commit and says so: what merged after it waits for the next release, and the tag never
+carries changes its CHANGELOG section does not describe. It refuses:
+
+- a dirty tree, or a checkout that is not `origin/main`;
+- a `pyproject.toml` and `cluster.__version__` that disagree;
+- a release commit whose CHANGELOG has no dated `## [X.Y.Z] - <date>` section (`prepare`
+  writes it; 0.1.0 has none, so `cut` before the first `prepare` does nothing), or has lines
+  under `## [Unreleased]` (they would ship without being in the section: fix the merge order,
+  or prepare a new release that includes them);
+- a `## [X.Y.Z]` section on `main` that no longer matches the release commit's (a later merge
+  wrote into it: move those lines to `## [Unreleased]` in a pull request);
+- a tag already on another commit.
+
+It runs no tests: the evidence is the `ci` run on the push of the release commit to `main`,
+which must have concluded `success`. If it is still running, wait. `ci.yml` has no manual
+trigger, so a run that was cancelled (a merge right after cancels it) or failed on a flake is
+re-run with `gh run rerun <id>` (`cut` prints the id); a real failure needs a fix on `main` and
+a new release. Then it tags, pushes the tag and publishes the GitHub release. If it stops after the tag, run it again: a tag already on that commit is
 reused and an existing release page is left alone.
 
 ### The first release
@@ -90,12 +112,24 @@ uv tool install --force git+https://github.com/gonandrap/agentic_cluster@vX.Y.Z
 cluster --version                   # cluster X.Y.Z (contract 1)
 ```
 
+Over a running cluster, prefer `cluster upgrade`. After a hand install, restart the cluster's
+services (supervisor, client loop, UI: README, "Upgrading", "By hand"). Processes still running
+keep the old code, and `cluster doctor` lists each one as `STALE` until it restarts.
+
 The UI header and `cluster doctor` show the version and the commit the code was installed from.
 A release changes `cluster/__init__.py`, which is one of the guard sources of the `agy` and
 Codex self-tests (`GUARD_SOURCES`): every release has a new guard hash, and `cluster upgrade`
-runs the self-tests again for it. After a `uv tool install` by hand, an `agy` or Codex order
-waits while the supervisor runs the self-test for the new hash ([vendors.md](vendors.md) 4.6,
-5.5); `cluster doctor` shows its verdict.
+runs the self-tests again for it. After a `uv tool install` by hand, re-run them yourself for
+each cluster home that runs `agy` or Codex orders, with the new install's Python:
+
+```bash
+PY=$(uv tool dir)/agentic-cluster/bin/python
+CLUSTER_HOME=<home> $PY -I -m cluster.vendors.agy_selftest
+CLUSTER_HOME=<home> $PY -I -m cluster.vendors.codex_selftest
+```
+
+Without that, an `agy` or Codex order waits while the supervisor runs the self-test for the new
+hash ([vendors.md](vendors.md) 4.6, 5.5). `cluster doctor` shows each verdict.
 
 Rolling back is the same command with the previous tag.
 

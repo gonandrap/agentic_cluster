@@ -11,10 +11,13 @@ the package's own version line), turns `## [Unreleased]` in CHANGELOG.md into
 `release/vX.Y.Z`, pushes the branch and opens a PR against `main`. `main` takes changes only
 by pull request, so the bump is reviewed and merged like any other change.
 
-`cut` releases the merged result. From a clean checkout at `origin/main` whose version
-(`pyproject.toml`, equal to `cluster.__version__`) has a CHANGELOG section and no release
-yet, and whose `ci` run on that exact commit (the push to `main`) concluded `success`, it
-tags `vX.Y.Z` (annotated) on that commit, pushes the tag and publishes the GitHub release:
+`cut` releases the merged result. From a clean checkout at `origin/main` it finds the release
+commit: the commit of `main` that set `__version__` to the version `pyproject.toml` names (the
+merged release PR), which may lie behind `HEAD` when other PRs merged since. That commit's
+CHANGELOG must have the dated `## [X.Y.Z]` section and an empty `## [Unreleased]`, `HEAD`'s
+`## [X.Y.Z]` section must still read the same, and its own `ci` push run must have concluded
+`success`. Then it tags `vX.Y.Z` (annotated) on that commit, pushes the tag and publishes the
+GitHub release:
 the CHANGELOG section, the first-parent log since the previous tag (one line per landed PR)
 and a compare link. A re-run after a failure resumes: a tag already on that commit is
 reused, a release page that exists is left alone.
@@ -37,6 +40,7 @@ import sys
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "gonandrap/agentic_cluster"
@@ -142,17 +146,34 @@ def release_notes(changelog_body: str, log: str, prev_tag: str | None, tag: str)
     return "\n".join(out).rstrip() + "\n"
 
 
-def ci_verdict(runs: list[dict[str, str]], sha: str) -> str | None:
-    """None when the newest `ci` push run on `sha` passed, else why it cannot ship"""
+def changelog_ready(changelog: str, version: str) -> str:
+    """The release commit's `## [version]` body; refuses when the release PR did not date it
+    or left lines under `## [Unreleased]` (they would be released undescribed)"""
+    body = section(changelog, version)
+    if not body or not re.search(rf"^## \[{re.escape(version)}\] - \d{{4}}-\d{{2}}-\d{{2}}$",
+                                 changelog, re.M):
+        raise Refused(f"{CHANGELOG} has no dated `## [{version}] - <date>` section: run "
+                      "`scripts/release.py prepare` and merge its PR first")
+    if section(changelog, "Unreleased"):
+        raise Refused(f"the release commit's {CHANGELOG} has lines under `{UNRELEASED}`: they "
+                      f"would ship in {version} without being in its section. Fix the order "
+                      "of the merges, or prepare a new release that includes them")
+    return body
+
+
+def ci_verdict(runs: list[dict[str, Any]], sha: str) -> str | None:
+    """None when the newest `ci` push run on `sha` passed, else why it cannot ship. `ci.yml`
+    has no manual trigger: a missing or cancelled push run is re-run, never started anew"""
     if not runs:
-        return (f"no `ci` run on the push of {sha[:9]} to main: wait for it, or start one "
-                f"with `gh workflow run {WORKFLOW} --ref main`")
+        return (f"no `ci` run on the push of {sha[:9]} to main yet: wait for it (it starts "
+                "when the push lands)")
     run = runs[0]
+    rerun = f"`gh run rerun {run.get('databaseId')} --repo {REPO}`"
     if run.get("status") != "completed":
         return f"`ci` on {sha[:9]} is still {run.get('status')}: wait for it ({run.get('url')})"
     if run.get("conclusion") != "success":
-        return (f"`ci` on {sha[:9]} concluded {run.get('conclusion')}: main is not green "
-                f"({run.get('url')})")
+        return (f"`ci` on {sha[:9]} concluded {run.get('conclusion')} ({run.get('url')}): "
+                f"re-run it with {rerun} if it was cancelled or flaky, else fix main")
     return None
 
 
@@ -162,16 +183,16 @@ class Ops:
     def __init__(self, dry_run: bool) -> None:
         self.dry_run = dry_run
 
-    def read(self, *argv: str, cwd: Path = ROOT, check: bool = True) -> str:
-        p = subprocess.run(argv, cwd=cwd, capture_output=True, text=True)
+    def read(self, *argv: str, cwd: Path | None = None, check: bool = True) -> str:
+        p = subprocess.run(argv, cwd=cwd or ROOT, capture_output=True, text=True)
         if check and p.returncode != 0:
             raise Refused(f"`{' '.join(argv)}` exited {p.returncode}: {p.stderr.strip()[:500]}")
         return p.stdout
 
-    def write(self, *argv: str, cwd: Path = ROOT) -> None:
+    def write(self, *argv: str, cwd: Path | None = None) -> None:
         print(("  [dry-run] " if self.dry_run else "  $ ") + " ".join(argv))
         if not self.dry_run:
-            if subprocess.run(argv, cwd=cwd).returncode != 0:
+            if subprocess.run(argv, cwd=cwd or ROOT).returncode != 0:
                 raise Refused(f"`{' '.join(argv)}` failed")
 
 
@@ -202,6 +223,22 @@ def remote_tag_commit(ops: Ops, tag: str) -> str | None:
     return found.get(f"refs/tags/{tag}^{{}}") or found.get(f"refs/tags/{tag}")
 
 
+def release_commit(ops: Ops, version: str) -> str:
+    """The newest commit of `HEAD` that set `__version__` to `version`: the merged release PR"""
+    sha = ops.read("git", "log", "-1", "--format=%H", f'-S__version__ = "{version}"', "HEAD",
+                   "--", str(INIT)).strip()
+    if not sha:
+        raise Refused(f"no commit of main sets {INIT} to {version}")
+    return sha
+
+
+def open_release_pr(ops: Ops, branch: str) -> str | None:
+    """The URL of an open PR from `branch`, None when there is none"""
+    out = ops.read("gh", "pr", "list", "--repo", REPO, "--head", branch, "--state", "open",
+                   "--json", "url", "--jq", ".[0].url // empty")
+    return out.strip() or None
+
+
 def previous_tag(ops: Ops, version: str) -> str | None:
     tags = [t for t in ops.read("git", "tag", "-l", "v*").split() if _VERSION.match(t[1:])]
     below = sorted((parse(t[1:]), t) for t in tags if parse(t[1:]) < parse(version))
@@ -216,6 +253,13 @@ def prepare(ops: Ops, spec: str) -> int:
     tag, branch = f"v{version}", f"release/v{version}"
     if remote_tag_commit(ops, tag):
         raise Refused(f"{tag} is already on origin")
+    if ops.read("git", "rev-parse", "-q", "--verify", f"refs/heads/{branch}", check=False).strip():
+        raise Refused(f"a local branch {branch} exists (an earlier prepare?): "
+                      f"`git branch -D {branch}` and re-run")
+    if ops.read("git", "ls-remote", "--heads", "origin", f"refs/heads/{branch}").strip():
+        url = open_release_pr(ops, branch)
+        raise Refused(f"{branch} is already on origin" + (f", PR {url}" if url else "") +
+                      ": merge or close that one (and delete the branch) first")
     date = datetime.date.today().isoformat()
     changelog = roll_changelog((ROOT / CHANGELOG).read_text(), version, date)
     say(f"preparing {tag} ({current} -> {version}) on {branch}")
@@ -227,6 +271,7 @@ def prepare(ops: Ops, spec: str) -> int:
     wt = Path(tempfile.mkdtemp(prefix="cluster-release-"))
     wt.rmdir()
     ops.write("git", "worktree", "add", "--quiet", "-b", branch, str(wt), "origin/main")
+    pushed = False
     try:
         expected = ""
         if not ops.dry_run:
@@ -247,33 +292,44 @@ def prepare(ops: Ops, spec: str) -> int:
         ops.write("git", "add", "pyproject.toml", str(INIT), "uv.lock", str(CHANGELOG), cwd=wt)
         ops.write("git", "commit", "--quiet", "-m", f"Release {tag}", cwd=wt)
         ops.write("git", "push", "--quiet", "-u", "origin", f"{branch}:{branch}", cwd=wt)
+        pushed = True
         ops.write("gh", "pr", "create", "--repo", REPO, "--base", "main", "--head", branch,
                   "--title", f"Release {tag}", "--body",
                   f"Bumps the version to {version} and dates its CHANGELOG section.\n\n"
                   f"{body}\n\nAfter merge: `scripts/release.py cut` (docs/release.md).",
                   cwd=wt)
     finally:
-        if not ops.dry_run and wt.exists():
-            subprocess.run(["git", "worktree", "remove", "--force", str(wt)], cwd=ROOT)
+        if not ops.dry_run:
+            if wt.exists():
+                subprocess.run(["git", "worktree", "remove", "--force", str(wt)], cwd=ROOT)
+            if not pushed:  # nothing left anywhere: a re-run starts clean
+                subprocess.run(["git", "branch", "-q", "-D", branch], cwd=ROOT)
+            elif sys.exc_info()[0] is not None:
+                print(f"  {branch} is on origin: open its PR by hand, or delete it "
+                      f"(`git push origin --delete {branch}`) and re-run", file=sys.stderr)
     say("merge the PR once `ci` is green, then: git checkout main && git pull --ff-only "
         "&& scripts/release.py cut")
     return 0
 
 
 def cut(ops: Ops) -> int:
-    head = at_origin_main(ops)
+    main_head = at_origin_main(ops)
     version = pyproject_version((ROOT / "pyproject.toml").read_text())
     parse(version)
     in_code = init_version((ROOT / INIT).read_text())
     if in_code != version:
         raise Refused(f"pyproject.toml says {version}, {INIT} says {in_code}")
     tag = f"v{version}"
-    changelog = (ROOT / CHANGELOG).read_text()
-    body = section(changelog, version)
-    if not body or not re.search(rf"^## \[{re.escape(version)}\] - \d{{4}}-\d{{2}}-\d{{2}}$",
-                                 changelog, re.M):
-        raise Refused(f"{CHANGELOG} has no dated `## [{version}] - <date>` section: run "
-                      "`scripts/release.py prepare` and merge its PR first")
+    # the release is the merged release PR, not whatever main gained after it
+    head = release_commit(ops, version)
+    body = changelog_ready(ops.read("git", "show", f"{head}:{CHANGELOG}"), version)
+    if section((ROOT / CHANGELOG).read_text(), version) != body:
+        raise Refused(f"main's `## [{version}]` section differs from the release commit's "
+                      f"{head[:9]}: a later merge wrote into it. Move those lines to "
+                      f"`{UNRELEASED}` in a PR, then re-run")
+    if head != main_head:
+        say(f"main is at {main_head[:9]}; the release commit is {head[:9]}: tagging that one "
+            "(what merged after it waits for the next release)")
     on_origin = remote_tag_commit(ops, tag)
     if on_origin and on_origin != head:
         raise Refused(f"{tag} is already on origin at {on_origin[:9]}, not {head[:9]}")
@@ -281,7 +337,7 @@ def cut(ops: Ops) -> int:
     runs = json.loads(ops.read(
         "gh", "run", "list", "--repo", REPO, "--workflow", WORKFLOW, "--branch", "main",
         "--event", "push", "--commit", head, "--limit", "1",
-        "--json", "status,conclusion,url"))
+        "--json", "databaseId,status,conclusion,url"))
     why = ci_verdict(runs, head)
     if why:
         raise Refused(why)
