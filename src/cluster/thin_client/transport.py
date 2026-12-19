@@ -102,7 +102,8 @@ class Gh(Protocol):
 
 
 class GhCli:
-    """`gh` as a child process. The client only ever reads PRs: `pr view`"""
+    """`gh` as a child process. The client only ever reads PRs (`pr view`) and repository
+    collaborator permissions (`api`)"""
 
     def __init__(self, exe: str = "gh", timeout: float = 60.0):
         self.exe, self.timeout = exe, timeout
