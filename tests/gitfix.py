@@ -7,6 +7,8 @@ import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 
+import pytest
+
 from cluster import clones, db
 
 ID = ["-c", "user.name=test", "-c", "user.email=test", "-c", "commit.gpgsign=false",
@@ -21,6 +23,12 @@ def clean_git_env(base: Mapping[str, str] | None = None) -> dict[str, str]:
     src = os.environ if base is None else base
     return {k: v for k, v in src.items()
             if k not in _GIT_CONFIG_DROP and not k.startswith(_GIT_CONFIG_DROP_PREFIXES)}
+
+
+def scrub_git_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Drop from this process's env every variable `clean_git_env()` leaves out, for the test"""
+    for var in sorted(set(os.environ) - set(clean_git_env())):
+        monkeypatch.delenv(var, raising=False)
 
 
 def git(*args: str, cwd: Path | str | None = None,

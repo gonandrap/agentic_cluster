@@ -26,6 +26,10 @@ Tracked `hooks`, `permissions` and other keys are allowed and returned as `track
 Role definitions: by default the order's bundle (`orders.bundle`, else the packaged default) is
 loaded and `harness.install_agents` writes `.claude/agents/cluster-<role>.md` into the clone,
 listed in the clone's `info/exclude` so no commit carries them. `install_roles` replaces that.
+
+Other vendors' roots: before the first checkout, the clone of an order whose vendor hides them
+(agy: `.claude/skills`, `.cursor/skills`) becomes a sparse checkout without them (`sparse`), so
+they are never on its disk and stay as they are in git.
 """
 
 import json
@@ -38,7 +42,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import gitcmd, harness, layout, prepush, vendors
+from . import gitcmd, harness, layout, prepush, sparse, vendors
 from .errors import VerbError
 from .orders import base_sha_of, order_row
 
@@ -248,6 +252,8 @@ def setup_clone(conn: sqlite3.Connection, order_id: str, source: str, *,
     clone = layout.clone_dir(cluster_id, home)
     _clone(source, clone)
     _configure(clone, home)
+    # before the first checkout: the roots the order's vendor does not load are never on disk
+    sparse.apply(clone, harness.hidden_roots(order["vendor"]))
     gitcmd.run("fetch", "-q", "--prune", "origin", cwd=clone)
     _check_remote_default(clone, default_branch)
     base_sha = base_sha_of(order)

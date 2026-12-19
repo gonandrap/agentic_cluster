@@ -14,6 +14,7 @@ from fakes.fake_agy import FakeAgy
 from fakes.fake_claude import FakeClaude
 from fakes.fake_codex import FakeCodex
 from fakes.fake_gh import FakeGh
+from gitfix import scrub_git_config
 from homeguard import REAL_CLUSTER_HOME, REAL_HOME, REAL_HOME_WRITES
 
 from cluster import db
@@ -92,6 +93,10 @@ def no_real_claude_or_gh(tmp_path_factory, monkeypatch):
     # lead (`thin_client.leadcost`): the ids it would find are the running session's
     for var in ("CLAUDE_CODE_SESSION_ID", "CLAUDE_PID", "CLAUDECODE"):
         monkeypatch.delenv(var, raising=False)
+    # a suite run as an order's local test command inherits `queuestate.test_env()`'s git
+    # config overrides (`origin`'s push URL pointing nowhere): the tests' own local remotes
+    # must still take pushes, so every injected count, key, value and parameter goes
+    scrub_git_config(monkeypatch)
 
 
 @pytest.fixture(autouse=True)
@@ -108,6 +113,17 @@ def no_machine_install_dirs(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def fresh_version_cache():
+    """Every test: no `--version` result kept from another test (`vendors.read_version`
+    keys on the binary, and the fakes are one file whose version is configured per test)"""
+    from cluster import vendors
+
+    vendors.clear_version_cache()
+    yield
+    vendors.clear_version_cache()
+
+
+@pytest.fixture(autouse=True)
 def cluster_home(tmp_path, monkeypatch) -> Path:
     """Every test gets its own `$CLUSTER_HOME`; nothing touches `~/.cluster`. Every other
     `CLUSTER_*` variable is removed: a suite run inside a cluster session (its settings put
@@ -117,6 +133,9 @@ def cluster_home(tmp_path, monkeypatch) -> Path:
         monkeypatch.delenv(var)
     home = tmp_path / "cluster-home"
     monkeypatch.setenv("CLUSTER_HOME", str(home))
+    # a repository source no test reaches the network through (`pushtree`: an agy push
+    # fetches the tree it would start from); a missing local path fails at once
+    monkeypatch.setenv("CLUSTER_REPO_SOURCE", str(tmp_path / "no-such-source" / "{repo}"))
     # the process table `units.claude_in_units` reads: empty, unless a test fakes one (the
     # host's own `claude` processes never decide a test)
     from cluster import units

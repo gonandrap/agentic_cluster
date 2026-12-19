@@ -6,7 +6,6 @@ import json
 import os
 import re
 import shutil
-import subprocess
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -27,7 +26,8 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max")
 MODEL_NAME = re.compile(
     r"(?:(?:gpt-|codex-)[a-z0-9][a-z0-9.-]{0,62}|o[0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?)")
 DEFAULT_MODEL = ""
-VERSION_TIMEOUT_S = 10.0
+#: A cold `codex --version` can take seconds; a timeout is transient (`version_status`)
+VERSION_TIMEOUT_S = 30.0
 
 #: The role prompt is the bundle's agent text plus this
 ROLE_NOTE = """
@@ -131,13 +131,13 @@ class Codex(Vendor):
         return shutil.which(self.cli, path=env.get("PATH")) is not None
 
     def version(self, env: Mapping[str, str]) -> str | None:
-        try:
-            p = subprocess.run([self.cli, "--version"], capture_output=True, text=True,
-                               env=dict(env), timeout=VERSION_TIMEOUT_S)
-        except (OSError, subprocess.TimeoutExpired):
-            return None
-        m = codex.VERSION_TEXT.search(p.stdout)
-        return m.group(1) if p.returncode == 0 and m else None
+        return self.version_status(env)[0]
+
+    def version_status(self, env: Mapping[str, str]) -> tuple[str | None, str | None, bool]:
+        from . import read_version
+
+        return read_version(self.name, self.cli, env, run_env=env,
+                            timeout=VERSION_TIMEOUT_S, pattern=codex.VERSION_TEXT, group=1)
 
     def compose(self, bundle: harness.Bundle, role: str,
                 ctx: harness.SessionContext) -> harness.Composed:

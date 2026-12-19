@@ -17,6 +17,7 @@ from . import (
     leadview,
     machines,
     prices,
+    refusals,
     stalls,
     telemetry,
     whyheld,
@@ -160,6 +161,11 @@ def _cluster(conn: sqlite3.Connection, o: sqlite3.Row,
     paused = whyheld.pause(conn, o)
     if paused is not None:
         out["pause"] = paused
+    # additive: only on an order whose lead start was refused for good (`refusals`): failed
+    # (`start_refused`) or paused with a final reason; `cluster resume` refuses it
+    refused = refusals.view(conn, o)
+    if refused is not None:
+        out["refused"] = refused
     if o["state"] == "held" and held_why and oid in held_why:
         out["held_why"] = held_why[oid]
     # additive: only on an order held at `finishing` by edges to other orders
@@ -172,8 +178,10 @@ def _cluster(conn: sqlite3.Connection, o: sqlite3.Row,
         if stall is not None:
             out["stalled"] = {k: stall[k] for k in ("since", "minutes", "waiting_on",
                                                     "detail")}
-    # additive (CLI `--order` only, never UI snapshot): active or last red/timed-out local test run
+    # additive (CLI `--order` only, never UI snapshot): whether the order runs its `test_cmd`
+    # here (`local_tests`), and the active or last red/timed-out local test run
     if include_local_tests:
+        out["local_tests"] = bool(qs.get(conn, qs.key(oid, "local_tests")))
         run = qs.local_test_run(conn, oid, db.now() if now is None else now, cluster_home=root)
         if run is not None:
             out["local_test_run"] = run

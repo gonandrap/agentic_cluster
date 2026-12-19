@@ -12,6 +12,10 @@ run. A known name without an adapter is refused like an unknown one
 `for_teardown`, which never raises: a row whose vendor this install cannot run still ends.
 """
 
+import os
+import re
+import shutil
+import subprocess
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -29,6 +33,57 @@ DEFAULT = "claude"
 KNOWN = ("claude", "codex", "agy")
 #: The guard inputs (`harness.GUARD_FLAGS`): one source for every vendor's session identity
 guard_inputs = harness.guard_inputs
+
+
+#: `version_status`'s results, kept per process: `(vendor, realpath(cli), st_mtime_ns,
+#: st_size)` -> the version read. An unchanged binary is not run again on every tick or spawn;
+#: an upgrade (another file, size or time) is a new key. Only a version read is kept: a timeout
+#: (transient) or a failure is asked again next time
+_VERSION_CACHE: dict[tuple[str, str, int, int], str] = {}
+
+
+def clear_version_cache() -> None:
+    """Forget every kept `--version` result (tests: a fake's version changes, its file not)"""
+    _VERSION_CACHE.clear()
+
+
+def _binary_key(vendor: str, cli: str,
+                env: Mapping[str, str]) -> tuple[str, str, int, int] | None:
+    """The cache key of the `cli` `env`'s PATH resolves to; None when there is none"""
+    found = shutil.which(cli, path=env.get("PATH", os.defpath))
+    if found is None:
+        return None
+    try:
+        real = os.path.realpath(found)
+        st = os.stat(real)
+    except OSError:
+        return None
+    return vendor, real, st.st_mtime_ns, st.st_size
+
+
+def read_version(vendor: str, cli: str, env: Mapping[str, str], *, run_env: Mapping[str, str],
+                 timeout: float, pattern: re.Pattern[str],
+                 group: int = 0) -> tuple[str | None, str | None, bool]:
+    """`cli --version` as `(version, diagnostic, transient)`: the version (`pattern`'s
+    `group` in stdout, exit 0) and no diagnostic; or None and why, `transient` when it timed
+    out (`timeout` seconds: a slow cold start, retried; never kept)"""
+    key = _binary_key(vendor, cli, env)
+    if key is not None and key in _VERSION_CACHE:
+        return _VERSION_CACHE[key], None, False
+    try:
+        p = subprocess.run([cli, "--version"], capture_output=True, text=True,
+                           env=dict(run_env), timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, f"{cli} --version timed out after {timeout:g}s", True
+    except OSError as e:
+        return None, f"{cli} --version could not run: {e}", False
+    m = pattern.search(p.stdout)
+    if p.returncode != 0 or not m:
+        return None, f"{cli} --version printed no version", False
+    version = m.group(group)
+    if key is not None:
+        _VERSION_CACHE[key] = version
+    return version, None, False
 
 
 class UnknownVendor(VerbError):
@@ -134,6 +189,12 @@ class Vendor(ABC):
     @abstractmethod
     def version(self, env: Mapping[str, str]) -> str | None:
         """The CLI's version line (`cluster doctor`); None when it cannot be read"""
+
+    def version_status(self, env: Mapping[str, str]) -> tuple[str | None, str | None, bool]:
+        """`(version, diagnostic, transient)`: `version` and why it is None; `transient` when
+        it may read on a retry (`--version` timed out), not a missing or broken CLI"""
+        version = self.version(env)
+        return version, (None if version else f"{self.cli} --version printed no version"), False
 
     @abstractmethod
     def compose(self, bundle: harness.Bundle, role: str,
