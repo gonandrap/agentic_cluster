@@ -1393,3 +1393,141 @@ def test_codex_is_not_in_literal_line_relaxation(w):
                                str(w.wt))
     r = guards.check_command("echo '$ZDOTDIR' > .codex/config.toml", codex_ctx).refusal
     assert r is not None and r.rule == "vendor_config", r
+
+
+# -- Finding 1 (#185): xargs option table differential (GNU vs BSD/macOS)
+
+
+@pytest.mark.parametrize(("command", "rule"), [
+    # Optional-attached-value short options (-e, -i, -l) whose value contains/ends with an
+    # arg-taking option letter (I, J, R, S, n, P, L, d, E, s, a) must never swallow the command
+    ("xargs -eI git push origin HEAD:main", "push_unreadable"),
+    ("xargs -0eI git push origin HEAD:main", "push_unreadable"),
+    ("xargs -eFOE rm -rf /etc/x", "write_outside"),
+    ("xargs -en rm -rf /etc/x", "write_outside"),
+    ("xargs -0eP gh pr merge 3", "gh_pr_merge"),
+    ("xargs -iI git push origin HEAD:main", "push_unreadable"),
+    ("xargs -0iI rm -rf /etc/x", "write_outside"),
+    ("xargs -lI rm -rf /etc/x", "write_outside"),
+    ("xargs -0lI claude", "claude_child"),
+    # Optional-value short options without or with ordinary attached values
+    ("xargs -l rm -rf /etc/x", "write_outside"),
+    ("xargs -0l rm -rf /etc/x", "write_outside"),
+    ("xargs -l1 rm -rf /etc/x", "write_outside"),
+    ("xargs -i{} rm -rf /etc/x", "write_outside"),
+    ("xargs -0i{} rm -rf /etc/x", "write_outside"),
+    ("xargs -0i gh pr merge 3", "gh_pr_merge"),
+    ("xargs -eEOF rm -rf /etc/x", "write_outside"),
+    ("xargs -0e rm -rf /etc/x", "write_outside"),
+    # GNU long required-arg option --process-slot-var (separate word, =value, and abbreviation)
+    ("xargs --process-slot-var true git push origin HEAD:main", "push_unreadable"),
+    ("xargs --process-slot-var true rm -rf /etc/x", "write_outside"),
+    ("xargs --p true rm -rf /etc/x", "write_outside"),
+    ("xargs --process-slot-var=SLOT rm -rf /etc/x", "write_outside"),
+    # GNU long optional-arg options (--eof, --replace, --max-lines) with and without =value
+    ("xargs --eof rm -rf /etc/x", "write_outside"),
+    ("xargs --eof=EOF rm -rf /etc/x", "write_outside"),
+    ("xargs --replace rm -rf /etc/x", "write_outside"),
+    ("xargs --replace={} rm -rf /etc/x", "write_outside"),
+    ("xargs --max-lines rm -rf /etc/x", "write_outside"),
+    ("xargs --max-lines=1 rm -rf /etc/x", "write_outside"),
+    ("xargs --max-lines 1 rm -rf /etc/x", "write_outside"),
+    # Other GNU/BSD long options
+    ("xargs --null --open-tty --no-run-if-empty rm -rf /etc/x", "write_outside"),
+    ("xargs --max-args 1 rm -rf /etc/x", "write_outside"),
+    ("xargs --max-args=1 rm -rf /etc/x", "write_outside"),
+    ("xargs --delimiter , rm -rf /etc/x", "write_outside"),
+    # Placeholder extraction when -i / --replace carries arg-taking letters
+    (f"echo 3 | xargs -iE{{}} gh pr create --base cluster/{CID} --title E{{}}", "gh_unreadable"),
+    (f"echo 3 | xargs -0iI gh pr create --base cluster/{CID} --title I", "gh_unreadable"),
+    (f"echo 3 | xargs --replace=E{{}} gh pr create --base cluster/{CID} --title E{{}}",
+     "gh_unreadable"),
+    (f"echo 3 | xargs --replace gh pr create --base cluster/{CID} --title {{}}", "gh_unreadable"),
+])
+def test_xargs_option_differential_does_not_bypass_guard(w, command, rule):
+    assert w.bash(command) == rule, command
+
+
+@pytest.mark.parametrize("command", [
+    # Unknown short option alone or in a cluster
+    "xargs -Z echo hi",
+    "xargs -0Z echo hi",
+    "xargs -Z true rm -rf /etc/x",
+    "xargs -0Z true git push origin HEAD:main",
+    # Unknown or ambiguous long options
+    "xargs --unknown echo hi",
+    "xargs --unknown true rm -rf /etc/x",
+    "xargs --max rm -rf /etc/x",
+    "xargs --e echo hi",
+    "xargs --n echo hi",
+    "xargs --v echo hi",
+    # Unexpected =value on a no-arg long option
+    "xargs --null=1 echo hi",
+    "xargs --open-tty=1 echo hi",
+    # Opaque option, opaque placeholder, missing placeholder, or brace-expanded option/arg
+    'xargs "-$OPT" true rm -rf /etc/x',
+    "xargs -{0,I} true git push origin HEAD:main",
+    "xargs -n {1,git} push origin HEAD:main",
+    "xargs --max-args {1,git} push origin HEAD:main",
+    'xargs -I "$P" echo foo',
+    'xargs -J "$P" echo foo',
+    "xargs -I",
+])
+def test_xargs_unknown_ambiguous_or_opaque_options_fail_closed(w, command):
+    assert w.bash(command) == "program_unreadable", command
+
+
+@pytest.mark.parametrize("command", [
+    "xargs",
+    "xargs -0",
+    "xargs -0 echo hi",
+    "xargs -0r grep -l main",
+    "xargs -0 -r -n 1 -P 4 grep -l main",
+    "xargs -I {} echo {}",
+    "xargs -I{} cp {} /tmp/",
+    "xargs -0I {} echo {}",
+    "xargs -J % cp % /tmp/",
+    "xargs -n 1 echo hi",
+    "xargs -P 4 echo hi",
+    "xargs -L 1 echo hi",
+    "xargs -r echo hi",
+    "xargs -o -p -t -x echo hi",
+    "xargs -s 4096 -E EOF echo hi",
+    "xargs -d '\\n' echo hi",
+    "xargs -a list.txt echo hi",
+    "xargs -l echo hi",
+    "xargs -0l echo hi",
+    "xargs -l1 echo hi",
+    "xargs -i{} echo {}",
+    "xargs -0i{} echo {}",
+    "xargs -iZ echo Z",
+    "xargs -eEOF echo hi",
+    "xargs -0e echo hi",
+    "xargs -eI echo hi",
+    "xargs --null --no-run-if-empty --open-tty echo hi",
+    "xargs --max-args=1 --max-procs 4 --max-chars=1024 echo hi",
+    "xargs --eof=EOF --max-lines=1 echo hi",
+    "xargs --replace={} echo {}",
+    "xargs --process-slot-var SLOT echo hi",
+    "xargs --process-slot-var=SLOT echo hi",
+    "xargs -0 -- rm -rf src/tmp.txt",
+    "xargs -l rm -rf src/tmp.txt",
+])
+def test_everyday_xargs_invocations_stay_allowed(w, command):
+    assert w.bash(command) is None, command
+
+
+def test_xargs_placeholders_respects_optional_attached_values():
+    def ph(cmd: str) -> list[str]:
+        words = hook_shell.parse(cmd).commands[0].words[1:]
+        return guards._xargs_placeholders(words)
+
+    assert ph("xargs -iE{} echo E{}") == ["E{}"]
+    assert ph("xargs -0iI echo I") == ["I"]
+    assert ph("xargs -i echo {}") == ["{}"]
+    assert ph("xargs -0i echo {}") == ["{}"]
+    assert ph("xargs -e{i} echo {i}") == []
+    assert ph("xargs -I {} echo {}") == ["{}"]
+    assert ph("xargs -0I{} echo {}") == ["{}"]
+    assert ph("xargs --replace echo {}") == ["{}"]
+    assert ph("xargs --replace=% echo %") == ["%"]
