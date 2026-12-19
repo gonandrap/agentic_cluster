@@ -192,6 +192,7 @@ class Holder:
         self.turn: dict[str, Any] = {}
         self.turn_no = 0
         self.stopping = False
+        self._owner_gone = False
         self.loading = False  # inside session/load: its updates are the replay
         # every tool call id seen, with the turn it was first seen in; and the permission
         # requests answered: (turn, id, tool name)
@@ -410,6 +411,8 @@ class Holder:
         i = self.acp.request(method, params)
         deadline = time.monotonic() + SETUP_TIMEOUT_S
         while i not in self.waiting:
+            if self.stopping or (self.d / "stop").exists():
+                raise Failure("start_failed", f"{method}: holder stopping")
             if time.monotonic() >= deadline:
                 raise Failure("start_failed", f"{method}: no answer from agy")
             self.step(0.2)
@@ -505,6 +508,8 @@ class Holder:
         # ended before a second agy starts on the same gemini dir
         if not agy.reap_agy(self.d):
             raise Failure("agy_still_running", "the agy of an earlier holder did not end")
+        if self.stopping or (self.d / "stop").exists():
+            raise Failure("start_failed", "setup: holder stopping")
         self.acp = Acp([agy.CLI, "acp", "--gemini-dir", str(g), agy.NO_DEFAULTS], str(tree),
                        env, open(self.d / "agy.stderr", "ab"))
         # recorded (one atomic write) before agy gets any request: the next holder or a stop
@@ -515,7 +520,9 @@ class Holder:
             if started is not None:
                 break
             time.sleep(0.1)
-        self.save(pid=os.getpid(), version=ver, commit=commit, agy_pgid=self.acp.p.pid,
+        self.save(pid=os.getpid(),
+                  pid_started=self.state.get("pid_started") or agy.start_time(os.getpid()),
+                  version=ver, commit=commit, agy_pgid=self.acp.p.pid,
                   agy_started=started, status="starting")
         if started is None:
             # the holder's own child: killed and waited for (a group of the holder's own
@@ -1226,10 +1233,19 @@ class Holder:
         acp = self.acp
         if acp is None:
             return
+        if self._owner_gone:
+            acp.close_stdin()
+            with contextlib.suppress(OSError):
+                os.killpg(acp.p.pid, signal.SIGKILL)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                acp.p.wait(2.0)
+            return
         if self.pending and self.sid and acp.p.poll() is None:
             try:
                 acp.send({"method": "session/cancel", "params": {"sessionId": self.sid}})
-                self._sync_phase(phase="cancelling", progress=True)
+                if self.d.is_dir():
+                    with contextlib.suppress(OSError):
+                        self._sync_phase(phase="cancelling", progress=True)
                 deadline = time.monotonic() + CANCEL_WAIT_S
                 while self.pending and time.monotonic() < deadline and acp.p.poll() is None:
                     self.step(0.1)
@@ -1248,10 +1264,11 @@ class Holder:
             os.killpg(acp.p.pid, signal.SIGKILL)  # whatever of agy's group is left
         except OSError:
             pass
-        try:
-            self.cut_turn()
-        except Exception as e:  # noqa: BLE001 - its usage is lost; the stop still finishes
-            print(f"agy-holder: the cut turn's usage was not written: {e}", file=sys.stderr)
+        if self.d.is_dir():
+            try:
+                self.cut_turn()
+            except Exception as e:  # noqa: BLE001 - its usage is lost; the stop still finishes
+                print(f"agy-holder: the cut turn's usage was not written: {e}", file=sys.stderr)
 
     def cut_turn(self) -> None:
         """A turn that ended without its last answer (a failure, a pause, a stop agy did not
@@ -1432,8 +1449,26 @@ def main(_verb: str, argv: list[str]) -> int:
                 return 0  # another holder holds the session
             time.sleep(0.05)
     holder = Holder(d)
+    holder.save(pid=os.getpid(), pid_started=agy.start_time(os.getpid()))
     signal.signal(signal.SIGTERM, lambda *_: setattr(holder, "stopping", True))
     from .. import procs, schema
+    from . import holder as holder_mod
+
+    def _on_owner_gone() -> None:
+        holder._owner_gone = True
+        holder.stopping = True
+
+    def _force_kill() -> None:
+        with contextlib.suppress(OSError):
+            holder.kill_agy()
+        if holder.acp is None and d.is_dir():
+            state = agy._read(d / "state.json")
+            pgid = state.get("agy_pgid")
+            if isinstance(pgid, int) and not isinstance(pgid, bool) and pgid > 1:
+                with contextlib.suppress(OSError):
+                    os.killpg(pgid, signal.SIGKILL)
+
+    stop_watchdog = holder_mod.start_test_watchdog(d, _on_owner_gone, _force_kill)
 
     cluster_home = _cluster_home(d, holder.spec)
     try:
@@ -1443,18 +1478,23 @@ def main(_verb: str, argv: list[str]) -> int:
                 holder.run()
             except Failure as e:
                 print(f"agy-holder: {e}", file=sys.stderr)
-                holder.ended(e.code, e.detail)
+                if d.is_dir():
+                    holder.ended(e.code, e.detail)
             except Exception as e:  # noqa: BLE001 - recorded, then the holder ends
-                holder.ended("start_failed", f"{type(e).__name__}: {e}")
+                if d.is_dir():
+                    holder.ended("start_failed", f"{type(e).__name__}: {e}")
                 raise
             finally:
                 try:
                     holder.stop()
                 finally:
-                    holder.save(status="stopped", phase="idle", active_tool=None,
-                                active_tool_since=None, silent_recoveries=0)
-                    (d / "stop").unlink(missing_ok=True)
+                    if d.is_dir():
+                        with contextlib.suppress(OSError):
+                            holder.save(status="stopped", phase="idle", active_tool=None,
+                                        active_tool_since=None, silent_recoveries=0)
+                        (d / "stop").unlink(missing_ok=True)
     finally:
+        stop_watchdog()
         with contextlib.suppress(OSError):
             os.close(fd)
     return 0
