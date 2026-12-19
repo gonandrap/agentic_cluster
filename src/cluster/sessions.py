@@ -78,6 +78,7 @@ from . import (
     events,
     harness,
     ids,
+    integrity,
     layout,
     machines,
     orderwait,
@@ -476,15 +477,65 @@ def _task(conn: sqlite3.Connection, task_id: str) -> sqlite3.Row:
 
 
 def _where(conn: sqlite3.Connection, order: sqlite3.Row, role: str, task_id: str | None,
-           home: Path | None) -> tuple[Path, str]:
-    """The session's cwd and CLUSTER_BRANCH"""
+           home: Path | None, *, session_id: str | None = None) -> tuple[Path, str]:
+    """The session's expected cwd and CLUSTER_BRANCH, derived from layout and verified."""
     cid = order["cluster_id"]
+    if role not in harness.ROLES:
+        integrity.record_refusal(conn, "session_role_invalid", order_id=order["order_id"],
+                                 session_id=session_id, role=role)
+        raise integrity.StoreIntegrityError("session_role_invalid",
+                                            f"unknown role {role!r} on session {session_id}",
+                                            order_id=order["order_id"], session_id=session_id,
+                                            role=role)
     if role in CLONE_ROLES:
+        if role == "lead" and task_id is not None:
+            integrity.record_refusal(conn, "session_role_mismatch", order_id=order["order_id"],
+                                     session_id=session_id, role=role, task_id=task_id)
+            raise integrity.StoreIntegrityError(
+                "session_role_mismatch",
+                f"lead session {session_id} must not carry task_id {task_id!r}",
+                order_id=order["order_id"], session_id=session_id, role=role, task_id=task_id)
         return layout.clone_dir(cid, home), layout.cluster_branch(cid, order["default_branch"])
-    assert task_id is not None
+    if task_id is None:
+        integrity.record_refusal(conn, "session_task_missing", order_id=order["order_id"],
+                                 session_id=session_id, role=role)
+        raise integrity.StoreIntegrityError("session_task_missing",
+                                            f"{role} session {session_id} has no task_id",
+                                            order_id=order["order_id"], session_id=session_id,
+                                            role=role)
     task = _task(conn, task_id)
-    branch = task["branch"] or layout.task_branch(cid, task_id, order["default_branch"])
+    if task["order_id"] != order["order_id"]:
+        integrity.record_refusal(conn, "task_order_mismatch", order_id=order["order_id"],
+                                 session_id=session_id, task_id=task_id,
+                                 task_order_id=task["order_id"])
+        raise integrity.StoreIntegrityError(
+            "task_order_mismatch",
+            f"task {task_id} belongs to order {task['order_id']!r}, not {order['order_id']!r}",
+            order_id=order["order_id"], session_id=session_id, task_id=task_id)
+    integrity.verify_task(conn, task, home=home, session_id=session_id)
+    branch = integrity.validate_task_branch(
+        task["branch"], cid, task_id, order["default_branch"],
+        conn=conn, order_id=order["order_id"], session_id=session_id)
     return layout.task_worktree(cid, task_id, home), branch
+
+
+def _verify_session(conn: sqlite3.Connection, row: sqlite3.Row, order: sqlite3.Row,
+                    home: Path | None) -> tuple[Path, str]:
+    """Verify the session's HMAC seal, cross-check its cwd against layout, and validate its
+    task seal and branch (for non-clone roles). Returns `(expected_cwd, branch)`."""
+    sid = str(row["session_id"])
+    if row["order_id"] != order["order_id"]:
+        integrity.record_refusal(conn, "session_order_mismatch", order_id=order["order_id"],
+                                 session_id=sid, session_order_id=row["order_id"])
+        raise integrity.StoreIntegrityError(
+            "session_order_mismatch",
+            f"session {sid} belongs to order {row['order_id']!r}, not {order['order_id']!r}",
+            order_id=order["order_id"], session_id=sid)
+    integrity.verify_session(conn, row, home=home)
+    expected_cwd, branch = _where(conn, order, row["role"], row["task_id"], home, session_id=sid)
+    expected_cwd = integrity.validate_session_cwd(
+        row["cwd"], expected_cwd, conn=conn, order_id=order["order_id"], session_id=sid)
+    return expected_cwd, branch
 
 
 def default_prompt(conn: sqlite3.Connection, order: sqlite3.Row, task_id: str | None) -> str:
@@ -497,9 +548,9 @@ def default_prompt(conn: sqlite3.Connection, order: sqlite3.Row, task_id: str | 
 
 def _compose(conn: sqlite3.Connection, row: sqlite3.Row, order: sqlite3.Row,
              cluster_bin: str, home: Path | None) -> harness.Composed:
+    _, branch = _verify_session(conn, row, order, home)
     bundle = _bundle(row["bundle"], home)
     role = row["role"]
-    _, branch = _where(conn, order, role, row["task_id"], home)
     allow_subcluster = harness.resolve_allow_subcluster(
         bundle.roles[role], role_subcluster(order, role))
     worker_allow_subcluster = (
@@ -525,10 +576,12 @@ def recompose(conn: sqlite3.Connection, session_id: str, *, cluster_bin: str = "
     path is the same, so the saved options still carry it (resume guard 2); a live-resume
     holder (`agy`) is stopped first so the resume starts one on the new `launch.json`"""
     row = session_row(conn, session_id)
+    order = order_row(conn, row["order_id"])
+    _verify_session(conn, row, order, home)
     v = vendors.for_teardown(row)
     if v is not None and v.live_resume and row["short_id"]:
         stop(conn, session_id, env=env, home=home)
-    _compose(conn, row, order_row(conn, row["order_id"]), cluster_bin, home).write()
+    _compose(conn, row, order, cluster_bin, home).write()
 
 
 def _guard(conn: sqlite3.Connection, row: sqlite3.Row, order: sqlite3.Row,
@@ -638,18 +691,20 @@ def _find_or_insert(conn: sqlite3.Connection, order: sqlite3.Row, role: str,
             path = prompt_path(cid, sid, home)
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
+            seal = integrity.session_seal(sid, order["order_id"], role, task_id, str(cwd),
+                                          home=home)
             try:
                 conn.execute(
                     "INSERT INTO sessions (session_id, name, order_id, task_id, role,"
                     " parent_session_id, cwd, settings_path, state, bundle, model, effort,"
-                    " vendor, created_at)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'spawning', ?, ?, ?, ?, ?)",
+                    " vendor, created_at, seal)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'spawning', ?, ?, ?, ?, ?, ?)",
                     (sid, name, order["order_id"], task_id, role, parent, str(cwd),
                      str(settings_path(cid, sid, home)), bundle.ref,
                      model or role_value(order, "role_models", role) or order["model"]
                      or vendors.of(order).role_model(spec["model"]),
                      effort or role_value(order, "role_efforts", role) or order["effort"]
-                     or spec["effort"], order["vendor"], ts))
+                     or spec["effort"], order["vendor"], ts, seal))
             except sqlite3.IntegrityError:
                 continue
             row = session_row(conn, sid)
@@ -675,6 +730,7 @@ def _start(conn: sqlite3.Connection, row: sqlite3.Row, order: sqlite3.Row, *,
     """Run the CLI for a claimed, unrecorded row, unless the roster already has a session by
     its name (a start that happened but was not recorded): adopt that one"""
     sid = row["session_id"]
+    expected_cwd, _ = _verify_session(conn, row, order, home)
     v = _adapter_or_lose(conn, row, home)
     base = _base_env(env)
     if not v.available(base):
@@ -694,7 +750,7 @@ def _start(conn: sqlite3.Connection, row: sqlite3.Row, order: sqlite3.Row, *,
     short: str | None = None
     try:
         short = v.start(row["name"], composed, _prompt_arg(row, order["cluster_id"], home),
-                        cwd=row["cwd"], env=base)
+                        cwd=str(expected_cwd), env=base)
         entry = _wait_appear(v, short, base, APPEAR_WAIT_S)
         if entry is None:
             raise StartFailed(f"session {short} never appeared in the roster")
@@ -762,6 +818,7 @@ def resume(conn: sqlite3.Connection, session_id: str, message: str, *,
     if not cid:
         raise ResumeRefused("never started: nothing to resume", session_id=session_id)
     order = order_row(conn, row["order_id"])
+    expected_cwd, _ = _verify_session(conn, row, order, home)
     v = _adapter_or_lose(conn, row, home)
     _guard(conn, row, order, config, home)
     base = _base_env(env)
@@ -804,7 +861,7 @@ def resume(conn: sqlite3.Connection, session_id: str, message: str, *,
         inbox = Path(sdir) / "inbox" if isinstance(sdir, str) and sdir else None
         before_inbox = set(inbox.iterdir()) if inbox and inbox.is_dir() else set()
     try:
-        got, said = v.resume(cid, message, cwd=row["cwd"], env=base,
+        got, said = v.resume(cid, message, cwd=str(expected_cwd), env=base,
                              name=row["name"] if full is not None else None, full=full)
     except StartFailed:
         if inbox and inbox.is_dir():  # a holder start that failed never took the posted prompt
@@ -822,10 +879,11 @@ def _resume_full(conn: sqlite3.Connection, row: sqlite3.Row, order: sqlite3.Row,
     """Guard 1: the roster no longer has the session, so a bare resume would run without our
     settings file; resume with the full flag set and check the id the roster then shows"""
     sid, cid = row["session_id"], row["claude_session_id"]
+    expected_cwd, _ = _verify_session(conn, row, order, home)
     v = vendors.of(row)
     composed = _compose(conn, row, order, cluster_bin, home)
     composed.write()
-    got, said = v.resume(cid, message, cwd=row["cwd"], env=base, name=row["name"],
+    got, said = v.resume(cid, message, cwd=str(expected_cwd), env=base, name=row["name"],
                          full=composed)
     entry = _wait_appear(v, got, base, APPEAR_WAIT_S) if got else None
     if entry is None or entry.session_id != cid:

@@ -38,6 +38,7 @@ from . import (
     gitcmd,
     harness,
     ids,
+    integrity,
     layout,
     machines,
     orders,
@@ -1109,14 +1110,17 @@ def run_judge(
         )
 
         ts_spawn = clock()
+        judge_seal = integrity.session_seal(
+            session_id, exp_id, "reviewer", None, str(tree), home=ch)
         with db.write(conn):
             conn.execute(
                 "INSERT INTO sessions (session_id, name, order_id, task_id, role,"
                 " parent_session_id, cwd, settings_path, transcript_path, state, bundle, model,"
-                " effort, vendor, created_at)"
-                " VALUES (?, ?, ?, NULL, 'reviewer', NULL, ?, ?, ?, 'spawning', ?, ?, ?, ?, ?)",
+                " effort, vendor, created_at, seal)"
+                " VALUES (?, ?, ?, NULL, 'reviewer', NULL, ?, ?, ?, 'spawning', ?, ?, ?, ?, ?,"
+                " ?)",
                 (session_id, sess_name, exp_id, str(tree), str(settings_file), initial_transcript,
-                 bundle.ref, judge_model, judge_effort, vendor_name, ts_spawn),
+                 bundle.ref, judge_model, judge_effort, vendor_name, ts_spawn, judge_seal),
             )
             session_inserted = True
             events.append(

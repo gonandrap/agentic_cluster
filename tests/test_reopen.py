@@ -10,7 +10,7 @@ import pytest
 from gitfix import git
 from supfix import make
 
-from cluster import db, layout, machines, reopen, sessions
+from cluster import db, integrity, layout, machines, reopen, sessions
 
 
 @pytest.fixture
@@ -659,3 +659,96 @@ def test_the_reopen_idle_threshold_is_configurable(conn, cli, fake_claude, fake_
     w.tick(advance=90)
     assert [e["task_id"] for e in w.events("stalled")
             if e.get("reason") == reopen.IDLE_REASON] == [t1]
+
+
+def test_reopen_refuses_symbolic_ref_hijack_and_leaves_other_branch_intact(w):
+    """Issue #173 Section D: a git symbolic ref `refs/heads/<t1>-r1 -> refs/heads/<t2>` must
+    be refused loudly by `reopen.refresh` / `reopen.deliver` without moving `<t2>`."""
+    lead, t1, t2, _worker1 = _two_merged(w)
+    o = w.order()
+    cid = o["cluster_id"]
+    clone = layout.clone_dir(cid)
+    t2_branch = f"work/{cid}/{t2}"
+    t2_before = git("rev-parse", f"refs/heads/{t2_branch}", cwd=clone).stdout.strip()
+    # Add an extra commit on t2's local branch so any overwrite by `checkout -B` is observable
+    wt2 = layout.task_worktree(cid, t2)
+    (wt2 / "extra.txt").write_text("keep\n")
+    git("add", "-A", cwd=wt2)
+    git("commit", "-q", "-m", "t2 extra", cwd=wt2)
+    t2_tip = git("rev-parse", f"refs/heads/{t2_branch}", cwd=clone).stdout.strip()
+    assert t2_tip != t2_before
+
+    code, out = w.as_(lead, "task", "reopen", t1, "--text", "Change a.txt")
+    assert code == 0, out
+    w.end_turn(lead)
+    reopen_b = w.task(t1)["branch"]
+    assert reopen_b == f"work/{cid}/{t1}-r1"
+
+    # Attacker turns refs/heads/<reopen_b> into a symbolic ref pointing to t2's branch
+    git("symbolic-ref", f"refs/heads/{reopen_b}", f"refs/heads/{t2_branch}", cwd=clone)
+
+    with pytest.raises(integrity.StoreIntegrityError) as exc:
+        reopen.deliver(w.conn, t1, now=w.now + 10)
+    assert exc.value.rule == "reopen_ref_hijack"
+    assert git("rev-parse", f"refs/heads/{t2_branch}", cwd=clone).stdout.strip() == t2_tip
+    assert any(e.get("rule") == "reopen_ref_hijack" for e in w.events("guard_refused"))
+
+
+def test_reopen_refuses_filesystem_symlink_hijack_and_leaves_other_branch_intact(w):
+    """Issue #173 Section D: a filesystem symlink at `.git/refs/heads/<t1>-r1` pointing to
+    another task's ref file must be refused loudly without moving the target branch."""
+    lead, t1, t2, _worker1 = _two_merged(w)
+    o = w.order()
+    cid = o["cluster_id"]
+    clone = layout.clone_dir(cid)
+    t2_branch = f"work/{cid}/{t2}"
+    wt2 = layout.task_worktree(cid, t2)
+    (wt2 / "extra.txt").write_text("keep\n")
+    git("add", "-A", cwd=wt2)
+    git("commit", "-q", "-m", "t2 extra", cwd=wt2)
+    t2_tip = git("rev-parse", f"refs/heads/{t2_branch}", cwd=clone).stdout.strip()
+
+    code, out = w.as_(lead, "task", "reopen", t1, "--text", "Change a.txt")
+    assert code == 0, out
+    w.end_turn(lead)
+    reopen_b = w.task(t1)["branch"]
+
+    # Attacker places a filesystem symlink at .git/refs/heads/<reopen_b> -> t2's ref file
+    target_ref = clone / ".git" / "refs" / "heads" / t2_branch
+    assert target_ref.is_file()
+    hijack_ref = clone / ".git" / "refs" / "heads" / reopen_b
+    hijack_ref.parent.mkdir(parents=True, exist_ok=True)
+    hijack_ref.unlink(missing_ok=True)
+    hijack_ref.symlink_to(target_ref)
+
+    with pytest.raises(integrity.StoreIntegrityError) as exc:
+        reopen.deliver(w.conn, t1, now=w.now + 10)
+    assert exc.value.rule == "reopen_ref_hijack"
+    assert git("rev-parse", f"refs/heads/{t2_branch}", cwd=clone).stdout.strip() == t2_tip
+    assert any(e.get("rule") == "reopen_ref_hijack" for e in w.events("guard_refused"))
+
+
+@pytest.mark.parametrize("target_kind", ["other_task", "integration", "main"])
+def test_reopen_refuses_tampered_task_branch_in_store(w, target_kind):
+    """Issue #173 Section D: editing `tasks.branch` via raw SQL before `reopen.deliver` /
+    `reopen.refresh` is refused loudly."""
+    lead, t1, t2, _worker1 = _two_merged(w)
+    o = w.order()
+    cid = o["cluster_id"]
+
+    code, out = w.as_(lead, "task", "reopen", t1, "--text", "Change a.txt")
+    assert code == 0, out
+    w.end_turn(lead)
+
+    bad_branch = {
+        "other_task": f"work/{cid}/{t2}",
+        "integration": f"cluster/{cid}",
+        "main": o["default_branch"],
+    }[target_kind]
+    with db.write(w.conn):
+        w.conn.execute("UPDATE tasks SET branch = ? WHERE task_id = ?", (bad_branch, t1))
+
+    with pytest.raises(integrity.StoreIntegrityError) as exc:
+        reopen.deliver(w.conn, t1, now=w.now + 10)
+    assert exc.value.rule == "task_seal_invalid"
+    assert any(e.get("rule") == "task_seal_invalid" for e in w.events("guard_refused"))

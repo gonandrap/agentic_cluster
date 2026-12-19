@@ -522,6 +522,82 @@ def test_unknown_route_is_404(running):
     assert request(port, path="/../cluster.db")[0] == 404
 
 
+BUILD = {"version": "0.2.0", "commit": "0123456789abcdef0123456789abcdef01234567",
+         "label": "agentic_cluster 0.2.0 (0123456)"}
+
+
+@pytest.fixture
+def built(cluster_home, monkeypatch) -> Iterator[int]:
+    """A server whose install is `BUILD`; read once, when the server is made"""
+    monkeypatch.setattr(server.build, "info", lambda: BUILD)
+    srv = server.make_server("127.0.0.1", 0, cluster_home)
+    monkeypatch.setattr(server.build, "info", lambda: {"label": "read again"})
+    server.serve_in_thread(srv)
+    try:
+        yield srv.server_address[1]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_status_names_the_build_the_server_runs(conn, built):
+    build_rich(conn)
+    conn.close()
+    code, _, body = request(built)
+    out = json.loads(body)
+    assert code == 200 and out["ok"] and out["build"] == BUILD
+
+
+def test_status_names_the_build_with_no_store_and_on_errors(cluster_home, built):
+    code, _, body = request(built)
+    assert code == 200 and json.loads(body)["build"] == BUILD  # no store yet
+    conn = db.connect()
+    with db.write(conn):
+        conn.execute("UPDATE meta SET value = '99' WHERE key = 'schema_version'")
+    conn.close()
+    code, _, body = request(built)
+    out = json.loads(body)
+    assert code == 500 and out["error"] == "schema_too_new" and out["build"] == BUILD
+
+
+@pytest.mark.parametrize(("body", "shown"), [
+    ({"ok": True, "store": "missing", "projects": {}, "build": BUILD}, BUILD["label"]),
+    ({"ok": False, "error": "busy", "build": BUILD}, BUILD["label"]),  # errors too
+    ({"ok": True, "store": "missing", "projects": {}}, ""),  # an older server: nothing
+    ({"ok": True, "store": "missing", "projects": {}, "build": {"label": "<b>x</b>"}},
+     "<b>x</b>"),  # text, never markup
+])
+def test_page_shows_the_build_label_as_text(body, shown):
+    html = server.page_html().decode()
+    assert '<span id="build"' in html
+    node = shutil.which("node")
+    if node is None:
+        return
+    m = re.search(r"<script>\s*(.*?)\s*</script>", html, re.S)
+    assert m is not None
+    harness = r"""
+function makeNode(tag) {
+  return {tag: tag, textContent: "", childNodes: [], attrs: {},
+          setAttribute(k, v) { this.attrs[k] = String(v); }, appendChild(c) { return c; },
+          addEventListener() {}, querySelector() { return null; },
+          querySelectorAll() { return []; }};
+}
+const byId = {root: makeNode("div"), asof: makeNode("span"), reconcile: makeNode("span"),
+              conn: makeNode("span"), build: makeNode("span")};
+global.document = {getElementById(id) { return byId[id] || null; },
+                   createElement: makeNode, createTextNode(t) { return makeNode("#text"); }};
+const body = JSON.parse(process.argv[2]);
+global.fetch = () => Promise.resolve({status: 200, json: () => Promise.resolve(body)});
+global.setTimeout = () => 0;
+require("vm").runInThisContext(process.argv[1]);
+setImmediate(() => setImmediate(() => process.stdout.write(byId.build.textContent)));
+"""
+    proc = subprocess.run([node, "-e", harness, m.group(1), json.dumps(body)],
+                          capture_output=True, text=True, check=False, timeout=15)
+    assert proc.returncode == 0, f"stderr={proc.stderr}"
+    assert proc.stdout == shown
+
+
 # -- the verb
 
 def test_ui_verb_bad_args(capsys):
