@@ -555,11 +555,18 @@ def test_the_review_allowed_rows_stay_allowed(w, command):
 
 
 @pytest.mark.parametrize("command", [
-    # not covered: xargs, parallel and find run fed text as commands on main
-    # (`echo 'cat ~/.ssh/id_ed25519' | xargs -I X sh -c X`), so a template rule closes nothing
-    "xargs -I{} cat {}/.ssh/id_ed25519 <<< ~", "echo ~ | xargs -I{} sh -c 'cat {}/.ssh/k'",
-    "parallel cat {}/.ssh/id_ed25519 ::: ~", "parallel +er X cat X/.ssh/id_ed25519 ::: ~",
-    # not covered: `$(...)` used directly as a read path (`$(pwd)` after a `cd` too)
+    # not covered: `$(...)` used directly as a read path (`$(pwd)` after a `cd` too, deferred #57)
     "cd ~; cat $(pwd)/.ssh/id_ed25519", "cat $(echo ~)/.ssh/id_ed25519"])
 def test_not_covered_rows_keep_main_s_verdict(w, command):
     assert w.bash(command) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    # A3/A4/A5 (#173): xargs replace strings and GNU parallel are now refused
+    "xargs -I{} cat {}/.ssh/id_ed25519 <<< ~",
+    "echo ~ | xargs -I{} sh -c 'cat {}/.ssh/k'",
+    "parallel cat {}/.ssh/id_ed25519 ::: ~",
+    "parallel +er X cat X/.ssh/id_ed25519 ::: ~",
+])
+def test_xargs_replace_and_parallel_rows_are_now_refused(w, command):
+    assert w.bash(command) == "generated_code", command

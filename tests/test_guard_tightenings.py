@@ -1023,7 +1023,7 @@ def test_a_brace_neither_made_exactly_nor_proven_literal_is_refused(w, command):
 
 
 @pytest.mark.parametrize("command", [
-    "find . -name x -exec rm {} \\;", "xargs -I{} cp {} /tmp/", "awk '{print $1}' f",
+    "find . -name x -exec rm {} \\;", "awk '{print $1}' f",
     "jq '{a: .b}' f", 'python3 -c "d = {1, 2}"', "git log --format='%h {x}'",
     "sed 's/{/x/' f", "echo {1..3}", "echo {", "echo {a,b", "gh api repos/{owner}/{repo}",
     "echo $(echo {a,b})", "echo ${x}", 'echo "${x,,}"', "echo {a}", "echo {}"])

@@ -1511,8 +1511,9 @@ _ATTACH_ALWAYS = frozenset({
     "jdb", "jcmd", "jstack", "jmap", "jinfo", "jhsdb", "pyrasite", "memray", "reptyr", "gcore",
     "py-spy", "austin", "dtrace", "bpftrace", "perf", "sample", "spindump", "gdbtui", "ggdb",
     "scanmem", "gstack", "pstack", "eu-stack", "criu", "rbspy", "asprof", "pystack",
-    # Instruments' CLI: `xctrace record --attach` (`--launch` refused too: an over-refusal)
-    "xctrace"})
+    # Instruments' CLI: `xctrace record --attach` (`--launch` refused too: an over-refusal);
+    # macOS memory inspection tools (`leaks`, `vmmap`, `heap`) attach to a target process
+    "xctrace", "leaks", "vmmap", "heap"})
 #: Python debugger modules in code the guard cannot parse (`import debugpy`), as `pdb` is
 _ATTACH_CODE_MODULES = ("debugpy", "pydevd", "bdb")
 #: Names in code the guard cannot parse that attach by themselves: Python 3.14's
@@ -1522,9 +1523,25 @@ _ATTACH_CALLS = ("remote_exec", "_debugProcess", "ptrace")
 #: `gdb-multiarch`, `rust-lldb`, `lldb-18`, `pdb3`, `pdb3.12`, `ipdb3`, `pudb3`
 _ATTACH_FAMILY = (r"(?:[A-Za-z0-9_.+]+-)*(?:gdb|lldb)(?:-[A-Za-z0-9_.+]+)*"
                   r"|(?:i?pdb|pudb)[0-9.]*")
-#: Names of the list too generic to find in code (`random.sample`, `console.log(perf)`): the
-#: program rule still refuses them
-_ATTACH_GENERIC = frozenset({"sample", "perf", "rr", "gef"})
+#: Names of the list too generic to find in code (`random.sample`, `console.log(perf)`,
+#: `heap = []`, `leaks = []`): the program rule and quoted-string scan still refuse them
+_ATTACH_GENERIC = frozenset({"sample", "perf", "rr", "gef", "heap", "leaks"})
+
+
+#: Inline Python code invoking the `cluster` CLI/entrypoint (`runpy.run_module("cluster", ...)`,
+#: `import/from cluster.cli`, `cluster.__main__`, `from cluster import cli|__main__`); non-CLI
+#: library imports (`import cluster.hook`, `from cluster import guards`) stay allowed
+_CLUSTER_CLI_CODE = re.compile(
+    r"""(?<![\w])_?run_module(?:_as_main)?\s*\([^)]*?[rbuf]{0,2}['"]cluster(?:\.[^'"]*)?['"]"""
+    r"""|(?<![\w.])cluster\s*\.\s*(?:cli|__main__)(?![\w])"""
+    r"""|\bfrom\s+cluster\s+import\s+(?:\([^)]*\b(?:cli|__main__)\b"""
+    r"""|[^;\n()]*\b(?:cli|__main__)\b)""",
+    re.I | re.S,
+)
+#: `osascript` actions that quit or terminate applications/processes (AppleScript `quit`,
+#: JXA `.quit()`, AppKit `terminate()` / `forceTerminate()`)
+_OSASCRIPT = re.compile(r"\bosascript\b", re.I)
+_OSASCRIPT_SIGNAL = re.compile(r"\b(?:quit|forceTerminate|terminate)\b", re.I)
 
 
 def _attach_program(name: str) -> bool:
@@ -1545,11 +1562,12 @@ _MENTIONS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("credentials", re.compile(r"mcp-oauth-tokens\.json|\.credentials\.json", re.I)),
     ("credentials", re.compile(r"find-(generic|internet)-password|dump-keychain", re.I)),
     ("jarvis", re.compile(r"\bjarvis\b", re.I)),
-    # a signal sender in code the guard cannot read (`os.kill`, `subprocess.run(["pkill"])`)
-    # the whole word, whatever follows: a call shape is too easy to respell
-    # (`subprocess.run(["kill", ...])`, `kill -- -1`)
-    ("signal_sender", re.compile(r"(?<![\w-])(?:pkill|killall5?|xkill|skill|snice|kill(?:pg)?)"
-                                 r"(?![\w-])", re.I)),
+    ("cluster_not_simple", _CLUSTER_CLI_CODE),
+    # a signal sender in code the guard cannot read (`os.kill`, `subprocess.run(["pkill"])`,
+    # `subprocess.run(["npx", "kill-port", "3000"])`): the whole word, whatever follows
+    ("signal_sender", re.compile(
+        r"(?<![\w-])(?:pkill|killall5?|xkill|skill|snice|kill(?:pg)?|"
+        r"kill-port|killport|fkill(?:-cli)?|tree-kill)(?![\w-])", re.I)),
     # an attach tool in code the guard cannot read (`subprocess.run(["lldb", ...])`): every
     # name of `_ATTACH_ALWAYS` but the generic ones, a debugger family, not after a `.` (an
     # attribute: `random.sample`); and the calls that attach by themselves, also as attributes
@@ -1579,9 +1597,12 @@ _GH = re.compile(r"\bgh\b", re.I)
 _GH_WRITE = re.compile(r"\bmerge\b|\bapi\b")
 _API_WRITE = re.compile(r"/merges?\b|/protection\b|/git/refs\b|graphql")
 #: With a program the guard cannot read, these words on the line refuse it
-_ACTION_WORDS = re.compile(r"\b(push|merge|send-pack|receive-pack|update-ref|symbolic-ref|"
-                           r"jarvis|claude|agy|codex|filter-branch|p?kill|killall5?|gdb|lldb)\b",
-                           re.I)
+_ACTION_WORDS = re.compile(
+    r"\b(push|merge|send-pack|receive-pack|update-ref|symbolic-ref|"
+    r"jarvis|claude|agy|codex|filter-branch|p?kill|killall5?|kill-port|killport|"
+    r"fkill(?:-cli)?|tree-kill|parallel|gdb|lldb)\b",
+    re.I,
+)
 #: With a write target or directory the guard cannot read, these names on the line refuse it
 _GUARDED_NAMES = re.compile(r"\.git\b|\.claude|\bclaude\b|\.gemini|\bagy\b|\.agents?\b|"
                             r"\.codex\b|\bcodex\b|"
@@ -1631,6 +1652,8 @@ def mention_rule(text: str, ctx: Context) -> str | None:
             return "vendor_config"
     if fctx.cluster_home in low:
         return "cluster_home"
+    if _OSASCRIPT.search(text) and _OSASCRIPT_SIGNAL.search(text):
+        return "signal_sender"
     if _GIT.search(text) and _PUSH.search(text):
         return "push_unreadable"
     if _GH.search(text) and _GH_WRITE.search(text):
@@ -1697,12 +1720,18 @@ _WRAPPERS: dict[str, tuple[str, ...]] = {
     "stdbuf": ("-i", "-o", "-e"), "chronic": ("",), "unbuffer": ("",), "caffeinate": ("",),
     "timeout": ("-s", "-k", "--signal", "--kill-after"),
     "xargs": ("-I", "-J", "-R", "-S", "-n", "-P", "-L", "-d", "-E", "-s", "-a", "--arg-file",
-              "--delimiter", "--max-args", "--max-procs", "--max-chars"),
+              "--delimiter", "--max-args", "--max-procs", "--max-chars", "--process-slot-var"),
 }
 _SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "mksh", "fish", "ash", "busybox",
                      "source", "."})
-_INTERPRETERS = re.compile(r"(python|pypy)[0-9.]*|node(js)?|bun|deno|perl[0-9.]*|ruby|php|lua"
-                           r"[0-9.]*|osascript|Rscript|tclsh|awk|gawk|mawk", re.I)
+#: Additional shells refused as `xargs` targets (outside `_SHELLS`)
+_XARGS_EXTRA_SHELLS = frozenset({"csh", "tcsh", "ksh93", "pdksh", "posh", "yash", "elvish",
+                                 "nu", "nushell", "pwsh"})
+_INTERPRETERS = re.compile(
+    r"(python|pypy)[0-9.]*|node(js)?|bun|deno|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|"
+    r"lua(?:jit|[0-9.]*)|osascript|Rscript|tclsh|awk|gawk|mawk|nawk",
+    re.I,
+)
 _CODE_FLAGS = ("-c", "-e", "-E", "--eval", "-p", "--print", "-r", "--exec")
 _CHANGES_DIR = frozenset({"cd", "pushd", "popd"})
 _WRITERS_ALL = frozenset({"tee", "mv", "rm", "rmdir", "unlink", "shred", "truncate", "touch",
@@ -1900,12 +1929,14 @@ _ATTACHERS = frozenset({"strace", "ltrace", "dtruss"})
 #: subcommand of their read set (`_READ_SUBCOMMANDS`); a bus message can stop a unit
 #: (`dbus-send ... StopUnit`), a multiplexer can type into or run commands in another
 #: session's pane (`tmux send-keys`, `tmux new 'cmd'`, `screen -X stuff`)
-_SIGNAL_ALWAYS = frozenset({"dbus-send", "gdbus"})
+_SIGNAL_ALWAYS = frozenset({"dbus-send", "gdbus", "kill-port", "killport", "fkill", "fkill-cli",
+                            "tree-kill"})
 _GUARDED_PROGRAMS = frozenset({"git", "gh", "claude", "agy", "codex", "jarvis", "cluster",
                                "send-pack", "receive-pack", "upload-pack", "security", "kill",
                                "pkill", "killall", "killall5", "xkill", "skill", "snice", "fuser",
                                "launchctl", "systemctl", "loginctl", "busctl", "tmux",
-                               "screen", *_SIGNAL_ALWAYS, *_ATTACH_ALWAYS, *_ATTACHERS})
+                               "screen", "parallel", *_SIGNAL_ALWAYS, *_ATTACH_ALWAYS,
+                               *_ATTACHERS})
 #: Programs that signal processes chosen by a pattern or a name: what they reach cannot be
 #: judged, so they are refused whatever their arguments
 _PATTERN_KILLERS = frozenset({"pkill", "killall", "killall5", "xkill", "skill", "snice"})
@@ -2723,6 +2754,40 @@ def _split_env_s(s: str) -> list[Word] | None:
     return words
 
 
+def _xargs_has_replace(opts: list[Word]) -> bool:
+    """Whether `xargs` options include any replace-string option (`-I`, `-J`, `-i`,
+    `--replace`, `--replace=...`, unambiguous prefix abbreviations, attached forms like
+    `-I{}` or combined short flags like `-0I{}`, `-0i`) or an unreadable option word"""
+    short_takes = {o[1] for o in _WRAPPERS["xargs"] if len(o) == 2 and o.startswith("-")}
+    long_takes = tuple(o for o in _WRAPPERS["xargs"] if o.startswith("--"))
+    i = 0
+    while i < len(opts):
+        t = opts[i].text
+        if t == "--":
+            break
+        if opts[i].opaque:
+            return True
+        if t.startswith("--"):
+            if _abbrev_of(t, ("--replace",)) == "--replace":
+                return True
+            i += 2 if ("=" not in t and (t in long_takes or _abbrev_of(t, long_takes))) else 1
+            continue
+        if t.startswith("-") and len(t) > 1:
+            took_next = False
+            for k, ch in enumerate(t[1:], 1):
+                if ch in ("I", "J", "i"):
+                    return True
+                if ch in short_takes:
+                    took_next = k + 1 == len(t)
+                    break
+                if ch in ("e", "l"):
+                    break  # GNU optional-arg short flags consume the rest of the word
+            i += 2 if took_next else 1
+            continue
+        i += 1
+    return False
+
+
 def _xargs_placeholders(opts: list[Word]) -> list[str]:
     """Replacement placeholder strings active on `xargs` (`-I`, `-J`, `-i`, `--replace`,
     including bundled short flags such as `-0I`)"""
@@ -2782,7 +2847,7 @@ def _module_rule(module: str) -> Refusal | None:
 
 #: Programs that fetch and run a tool named by a package spec, where a URL or VCS spec is
 #: refused on top of the name check every program's later words get
-_LAUNCHERS = frozenset({"uv", "uvx", "pipx", "npx", "bunx", "bun", "pnpm", "npm", "yarn"})
+_LAUNCHERS = frozenset({"uv", "uvx", "pipx", "npx", "bunx", "bun", "pnpm", "pnpx", "npm", "yarn"})
 
 
 def _spec_name(text: str, launcher: bool) -> str | None:
@@ -3559,6 +3624,7 @@ class _Checker:
         self.saw_dollar_quote: bool = False  # `$'...'` / `$"..."` seen in parsed words
         self.uncertain_cwds: tuple[str, ...] = ()  # prior cwds still reachable after uncertain cd
         self.from_generated: bool = False  # inside `env -S`, `xargs`, `sh <<EOF` or `produced`
+        self.in_xargs: bool = False  # target command of `xargs` (also behind nested wrappers)
         self.untrusted_wrapper: bool = False  # behind an unknown outer program (`later_words`)
         self.guessing = 0  # inside `opaque_program`'s guess that an unreadable word is git/gh
 
@@ -4189,8 +4255,15 @@ class _Checker:
             # a word a brace expansion made, taken for a program (`env {git,push}`)
             return Refusal("program_unreadable", f"a brace expansion as a program ({head.raw})"
                            ), cwd
-        if head.opaque or (head.glob and _glob_program(head.text, ctx)):
-            return self.opaque_program(words, cmd, cwd, depth, tail_opaque), cwd
+        if (head.opaque or (head.glob and _glob_program(head.text, ctx))
+                or (self.in_xargs and head.glob)):
+            refusal = self.opaque_program(words, cmd, cwd, depth, tail_opaque)
+            if refusal:
+                return refusal, cwd
+            if self.in_xargs:
+                return Refusal("program_unreadable",
+                               f"xargs with unreadable command ({head.raw})"), cwd
+            return None, cwd
         prog = _base(head)
         args = words[1:]
         if prog in _ZSH_ONLY or (prog == "print" and any(
@@ -4356,7 +4429,11 @@ class _Checker:
             sub_cwd = self._wrapper_cwd(prog, args[:j], cwd)
             if prog == "timeout" and j < len(args):
                 j += 1  # the duration
+            has_replace = prog == "xargs" and _xargs_has_replace(args[:j])
             if j >= len(args):
+                if has_replace:
+                    return Refusal("generated_code",
+                                   "xargs with a replace string or unreadable option"), cwd
                 return None, cwd
             sub_args = args[j:]
             if prog == "xargs":
@@ -4365,10 +4442,15 @@ class _Checker:
                                 for w in sub_args]
             sub_cmd = Command(sub_args) if prog == "xargs" else cmd
             prev_gen = self.from_generated
+            prev_xargs = self.in_xargs
             self.from_generated = prev_gen or prog == "xargs"
+            self.in_xargs = prev_xargs or prog == "xargs"
             try:
                 refusal, new_cwd = self.program(sub_args, sub_cmd, sub_cwd, depth, True,
                                                 tail_opaque or prog == "xargs")
+                if refusal is None and has_replace:
+                    refusal = Refusal("generated_code",
+                                      "xargs with a replace string or unreadable option")
                 if prog in ("builtin", "time", "noglob", "nocorrect", "-") and "/" not in head.text:
                     return refusal, new_cwd
                 if prog == "command" and "/" not in head.text and new_cwd != cwd:
@@ -4378,6 +4460,7 @@ class _Checker:
                 return refusal, cwd
             finally:
                 self.from_generated = prev_gen
+                self.in_xargs = prev_xargs
         if prog == "alias":
             if any("=" in w.text or w.opaque for w in args):
                 return Refusal("alias"), cwd
@@ -4390,7 +4473,14 @@ class _Checker:
         if prog == "eval":
             refusal = self.text(" ".join(w.text for w in args), cwd, depth,
                                 " ".join(w.raw for w in args), exec_shell=True)
+            if refusal is None and self.in_xargs:
+                refusal = Refusal("generated_code", "xargs running eval")
             return refusal, OPAQUE
+        if prog == "parallel":
+            inner = self.later_words(args, cmd, cwd, depth, prog)
+            return inner or Refusal(
+                "generated_code",
+                "GNU parallel executes fed lines as shell commands"), cwd
         if prog == "find":
             for j, w in enumerate(args):
                 if w.text in ("-exec", "-execdir", "-ok", "-okdir"):
@@ -4408,11 +4498,19 @@ class _Checker:
             if prog in ("source", "."):
                 self.has_stdin_redir = True
             refusal = self.shell_program(prog, args, cmd, cwd, depth, tail_opaque)
+            if refusal is None and self.in_xargs:
+                refusal = Refusal("generated_code", f"xargs running shell ({prog})")
             return refusal, (OPAQUE if prog in ("source", ".") else cwd)
+        if self.in_xargs and prog in _XARGS_EXTRA_SHELLS:
+            inner = self.later_words(args, cmd, cwd, depth, prog)
+            return inner or Refusal("generated_code", f"xargs running shell ({prog})"), cwd
         if _INTERPRETERS.fullmatch(prog):
-            return self.interpreter(
+            refusal = self.interpreter(
                 prog, args, cmd,
-                lambda rest, module: self.reentry(rest, cmd, cwd, depth, module)), cwd
+                lambda rest, module: self.reentry(rest, cmd, cwd, depth, module))
+            if refusal is None and self.in_xargs:
+                refusal = Refusal("generated_code", f"xargs running interpreter ({prog})")
+            return refusal, cwd
 
         if prog == "jarvis":
             return Refusal("jarvis"), cwd
@@ -4421,7 +4519,7 @@ class _Checker:
         if prog in _PATTERN_KILLERS:
             return Refusal("signal_sender", f"{prog} signals processes by pattern or name"), cwd
         if prog in _SIGNAL_ALWAYS:
-            return Refusal("signal_sender", f"{prog} sends bus messages (a unit's stop)"), cwd
+            return Refusal("signal_sender", f"{prog} sends signals or stops services"), cwd
         if _attach_program(prog):
             return Refusal("process_attach", prog), cwd
         if prog == "kill":
@@ -5150,23 +5248,41 @@ class _Checker:
             if first is not None and (args[first].opaque or args[first].text == "inspect" or (
                     first > 0 and any(w.text == "inspect" for w in args[first:]))):
                 return Refusal("process_attach", f"{prog} inspect")
+        is_python = re.fullmatch(r"(python|pypy)[0-9.]*", _fold(prog)) is not None
+        is_osascript = _fold(prog) == "osascript"
         code = [args[k + 1].text for k, w in enumerate(args[:-1])
                 if w.text in _CODE_FLAGS or (w.text.startswith("-") and not
                                              w.text.startswith("--") and w.text[-1:] in "ce"
                                              and len(w.text) <= 4)]
-        texts = code + cmd.heredocs + [r.target.text for r in cmd.redirects if r.op == "<<<"]
-        if prog in ("awk", "gawk", "mawk"):
+        for w in args:
+            t = w.text
+            if t.startswith(("--eval=", "--exec=")):
+                code.append(t.split("=", 1)[1])
+            elif is_python:
+                m = re.match(r"^-[bBdEhiIOPqsSuvVx?]*c(.+)", t, re.S)
+                if m:
+                    code.append(m.group(1))
+            elif is_osascript and t.startswith("-e") and len(t) > 2:
+                code.append(t[2:])
+        here_strings = [r.target.text for r in cmd.redirects if r.op == "<<<"]
+        texts = code + cmd.heredocs + here_strings
+        if prog in ("awk", "gawk", "mawk", "nawk"):
             texts += [w.text for w in args if not w.text.startswith("-")][:1]
         for text in texts:
             rule = mention_rule(text, ctx)
             if rule:
                 return Refusal(rule, f"{prog} code")
-        plain = [w for w in args if not w.text.startswith("-")]
-        if not code and not cmd.heredocs and (not plain or plain[0].text in (
-                "-", "/dev/stdin") or plain[0].opaque):
+            if is_osascript and _OSASCRIPT_SIGNAL.search(text):
+                return Refusal("signal_sender", "osascript quit/terminate")
+        plain = (args[_skip_opts(args, 0, ("-e", "-l", "-s")):] if is_osascript
+                 else [w for w in args if not w.text.startswith("-")])
+        if not code and not cmd.heredocs and not here_strings and (
+                not plain or plain[0].text in ("-", "/dev/stdin") or plain[0].opaque):
             rule = mention_rule(self.top_src, ctx)
             if rule:
                 return Refusal(rule, f"{prog} reading its code from stdin")
+            if is_osascript and _OSASCRIPT_SIGNAL.search(self.top_src):
+                return Refusal("signal_sender", "osascript reading quit/terminate from stdin")
         return None
 
     # git
