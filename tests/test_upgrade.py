@@ -799,3 +799,20 @@ def test_versions_compare_by_commit_then_version():
     assert procs.stale({"commit": None, "version": "1"}, "1", NEW)
     assert procs.stale({"commit": None, "version": "1"}, "2", None)
     assert not procs.stale({"commit": None, "version": "2"}, "2", None)
+
+
+TAG_OBJECT = "e" * 40
+
+
+@pytest.mark.parametrize(("out", "sha"), [
+    (f"{NEW}\trefs/heads/main\n", NEW),
+    (f"{NEW}\trefs/tags/v0.2.0\n", NEW),  # a lightweight tag names the commit
+    # an annotated tag's own line names the tag object; its peeled line names the commit
+    (f"{TAG_OBJECT}\trefs/tags/v0.2.0\n{NEW}\trefs/tags/v0.2.0^{{}}\n", NEW),
+    (f"{OLD}\trefs/heads/v0.2.0\n{TAG_OBJECT}\trefs/tags/v0.2.0\n"
+     f"{NEW}\trefs/tags/v0.2.0^{{}}\n", OLD),  # a branch first, as before
+    ("", None),
+    ("garbage\n", None),
+])
+def test_ls_remote_commit_peels_an_annotated_tag(out, sha):
+    assert upgrade.ls_remote_commit(out) == sha
