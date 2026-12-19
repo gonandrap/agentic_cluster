@@ -1,8 +1,9 @@
 # cluster hook protocol 1
 """`cluster ui`: the local, read-only status page (design 5)
 
-Two routes, GET only: `/api/status` (the snapshot JSON, `snapshot.snapshot`) and `/` (one
-self-contained HTML page that renders nothing but that JSON). Binds a loopback address; any
+Two routes, GET only: `/api/status` (the snapshot JSON, `snapshot.snapshot`, plus `build`: the
+version and commit this server runs, `build.info`, on errors too) and `/` (one self-contained
+HTML page that renders nothing but that JSON). Binds a loopback address; any
 request whose `Host` is not `<bound host>:<port>`, `127.0.0.1:<port>` or `localhost:<port>`
 gets 421 (DNS rebinding). No cookies, no request bodies read, no writes: the store is opened
 read-only per request.
@@ -21,7 +22,7 @@ from importlib import resources
 from pathlib import Path
 from typing import Any, NoReturn
 
-from .. import CONTRACT, home, procs, registry, schema, units
+from .. import CONTRACT, build, home, procs, registry, schema, units
 from . import snapshot, store
 
 DEFAULT_PORT = 8790
@@ -65,6 +66,7 @@ class Handler(BaseHTTPRequestHandler):
     db_path: Path
     cluster_home: Path
     hosts: frozenset[str]
+    build: dict[str, str | None]
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - stdlib name
         pass
@@ -118,7 +120,7 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0].split("#", 1)[0]
         if path == STATUS_PATH:
             code, obj = read_status(self.db_path, self.cluster_home)
-            self._json(code, obj)
+            self._json(code, {**obj, "build": self.build})
         elif path in PAGE_PATHS:
             self._send(200, page_html(), "text/html; charset=utf-8")
         else:
@@ -152,7 +154,9 @@ def make_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
     """A server bound to `host:port` (port 0: any free port), not yet serving"""
     root = cluster_home or home.cluster_home()
     handler = type("BoundHandler", (Handler,), {
-        "db_path": home.db_path(root), "cluster_home": root, "hosts": frozenset()})
+        "db_path": home.db_path(root), "cluster_home": root, "hosts": frozenset(),
+        # read once: what this process runs, not what a later install put on disk
+        "build": build.info()})
     server = ThreadingHTTPServer((host, port), handler)
     server.daemon_threads = True
     handler.hosts = allowed_hosts(host, server.server_address[1])

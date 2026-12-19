@@ -1,6 +1,6 @@
 [project]
 name = "agentic-cluster"
-version = "0.1.0"
+version = "0.2.0"
 description = "A cluster of Claude Code background sessions working one order behind a versioned contract"
 readme = "README.md"
 requires-python = ">=3.12"
