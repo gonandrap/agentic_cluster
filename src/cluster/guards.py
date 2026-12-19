@@ -64,9 +64,10 @@ Refused, for every tool call of every cluster session (subagents included):
   NFC-normalised (`.Claude`, `GIT`); never in the checks that allow (the session's own tree,
   its write area), so folding only ever refuses more.
 - Git as a writer: the pathspecs of `git mv`, `checkout`, `restore` and `rm` (not `--cached`)
-  are write targets; `git apply` / `am` and `patch` on a line naming a guarded path are
-  refused; `git update-index`, `read-tree`, `checkout-index`, `hash-object -w`, `--git-dir`
-  and `--work-tree` are refused outright.
+  and the output-path options (`--output`, `format-patch -o`/`--output-directory`,
+  `archive -o`) are write targets; `git apply` / `am` and `patch` on a line naming a guarded
+  path are refused; `git update-index`, `read-tree`, `checkout-index`, `hash-object -w`,
+  `--git-dir` and `--work-tree` are refused outright.
 - Aliases: sessions define none (`alias x=...`, `shopt -s expand_aliases`).
 - Generated code: a shell, `source` or `.` reading a pipe, or `eval` / `bash -c` / a program
   word fed by a substitution, runs only what literal printers produce (`echo`, `printf`, `cat`
@@ -1690,14 +1691,36 @@ _WRAPPERS: dict[str, tuple[str, ...]] = {
              "--chdir", "--host", "--prompt", "--role", "--type", "--other-user",
              "--command-timeout", "--close-from"),
     "doas": ("-u", "-C"),
-    "command": ("",), "builtin": ("",), "exec": ("-a",), "nohup": ("",), "time": ("-f", "-o"),
+    "command": ("",), "builtin": ("",), "exec": ("-a",), "nohup": ("",),
+    "time": ("-f", "-o", "--format", "--output"),
     "noglob": ("",), "nocorrect": ("",), "-": ("",),
-    "nice": ("-n", "--adjustment"), "ionice": ("-c", "-n", "-p", "-t"), "setsid": ("",),
-    "stdbuf": ("-i", "-o", "-e"), "chronic": ("",), "unbuffer": ("",), "caffeinate": ("",),
+    "nice": ("-n", "--adjustment"),
+    "ionice": ("-c", "-n", "-p", "-P", "-t", "-u", "--class", "--classdata", "--pid", "--pgid",
+               "--uid"),
+    "setsid": ("",),
+    "stdbuf": ("-i", "-o", "-e", "--input", "--output", "--error"),
+    "chronic": ("",), "unbuffer": ("",), "caffeinate": ("",),
     "timeout": ("-s", "-k", "--signal", "--kill-after"),
     "xargs": ("-I", "-J", "-R", "-S", "-n", "-P", "-L", "-d", "-E", "-s", "-a", "--arg-file",
-              "--delimiter", "--max-args", "--max-procs", "--max-chars"),
+              "--delimiter", "--max-args", "--max-procs", "--max-chars", "--process-slot-var"),
 }
+#: `xargs` option tables across GNU findutils, FreeBSD/macOS, OpenBSD, NetBSD, BusyBox and POSIX:
+#: short flags without an argument, short options requiring an argument, GNU/BusyBox short
+#: options taking an optional attached value in the same word (`-e`, `-i`, `-l`; never the next
+#: word), and long options split by `getopt_long` argument mode.
+_XARGS_SHORT_NO_ARG = frozenset("0oprtx")
+_XARGS_SHORT_REQ_ARG = frozenset("adEIJLnPRSs")
+_XARGS_SHORT_OPT_ARG = frozenset("eil")
+_XARGS_LONG_NO_ARG = frozenset({
+    "--null", "--open-tty", "--interactive", "--no-run-if-empty", "--verbose", "--exit",
+    "--show-limits", "--help", "--version",
+})
+_XARGS_LONG_REQ_ARG = frozenset({
+    "--arg-file", "--delimiter", "--max-args", "--max-procs", "--max-chars",
+    "--process-slot-var",
+})
+_XARGS_LONG_OPT_ARG = frozenset({"--eof", "--replace", "--max-lines"})
+_XARGS_LONG_ALL = _XARGS_LONG_NO_ARG | _XARGS_LONG_REQ_ARG | _XARGS_LONG_OPT_ARG
 _SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "mksh", "fish", "ash", "busybox",
                      "source", "."})
 _INTERPRETERS = re.compile(r"(python|pypy)[0-9.]*|node(js)?|bun|deno|perl[0-9.]*|ruby|php|lua"
@@ -2143,6 +2166,18 @@ _GIT_EXEC_OPTS: dict[str, tuple[str, ...]] = {
     "archive": ("--exec",), "send-email": ("--to-cmd", "--cc-cmd", "--header-cmd",
                                            "--smtp-server"),
 }
+#: Boolean short flags that may precede `-o` in a bundled short-option word
+_GIT_FORMAT_PATCH_SHORT_FLAGS = frozenset("nNskpq")
+_GIT_ARCHIVE_SHORT_FLAGS = frozenset("lv0123456789")
+#: Long options of `git format-patch` that take no argument (cannot consume the next word)
+_GIT_FP_NO_ARG_LONG = frozenset({
+    "--stdout", "--no-stdout", "--numbered", "--no-numbered", "--signoff", "--no-signoff",
+    "--cover-letter", "--no-cover-letter", "--numbered-files", "--no-numbered-files",
+    "--keep-subject", "--no-keep-subject", "--binary", "--no-binary", "--zero-commit",
+    "--no-zero-commit", "--ignore-if-in-upstream", "--no-ignore-if-in-upstream",
+    "--no-stat", "--stat", "--quiet", "--no-quiet", "--progress", "--no-progress",
+    "--force-in-body-from", "--no-force-in-body-from", "--root",
+})
 MAX_DEPTH = 8
 _RESERVED = frozenset({"{", "}", "!", "if", "then", "else", "elif", "fi", "do", "done", "while",
                        "until", "function", "coproc", "[[", "]]", "for", "select", "case", "in",
@@ -2710,32 +2745,116 @@ def _split_env_s(s: str) -> list[Word] | None:
     return words
 
 
+#: A single double-quoted word with no `@` expansion (`"$@"`, `"${a[@]}"`): always exactly
+#: one argv word in POSIX sh, bash and zsh (never elides to 0 words or splits into 2+)
+_SINGLE_QUOTED_ARG = re.compile(r'"(?:[^"\\@]|\\.)*"')
+
+
+def _xargs_arg_err(opt: str, words: list[Word], next_i: int, *,
+                   require_literal: bool = False) -> str | None:
+    """Error message if the separate-word argument `words[next_i]` to `xargs` option `opt` is
+    missing, or can expand to 0 or multiple argv words (or, for `-I`/`-J`, is opaque)."""
+    if next_i >= len(words):
+        return f"missing argument for xargs {opt}"
+    arg = words[next_i]
+    if brace_expansion(arg.raw):
+        return f"brace expansion as argument to xargs {opt} ({arg.raw[:40]})"
+    if arg.glob:
+        return f"glob as argument to xargs {opt} ({arg.raw[:40]})"
+    if arg.opaque:
+        if require_literal:
+            return f"opaque placeholder for xargs {opt}"
+        if not _SINGLE_QUOTED_ARG.fullmatch(arg.raw):
+            return f"opaque argument for xargs {opt} ({arg.raw[:40]})"
+    elif any(c in arg.expanding for c in "$`") and not _SINGLE_QUOTED_ARG.fullmatch(arg.raw):
+        return f"unquoted expansion as argument to xargs {opt} ({arg.raw[:40]})"
+    return None
+
+
+def _scan_xargs_opts(words: list[Word]) -> tuple[int, list[str], str | None]:
+    """Scan `xargs` options from `words[0]`, returning `(cmd_index, placeholders, error)`.
+    Handles GNU, BSD/macOS and BusyBox short and long options, including optional-attached-value
+    options (`-e`, `-i`, `-l`, `--eof`, `--replace`, `--max-lines`) that never consume the next
+    word. Fails closed on any opaque/glob/brace/unquoted-expanding option or option argument,
+    unknown option letter or name, ambiguous long-option abbreviation, unexpected `=` on a
+    no-arg long option, missing required argument, or opaque replacement placeholder."""
+    placeholders: list[str] = []
+    i = 0
+    while i < len(words):
+        w = words[i]
+        t = w.text
+        if t == "--":
+            return i + 1, placeholders, None
+        if not t.startswith("-") or t == "-":
+            return i, placeholders, None
+        if w.opaque:
+            return i, placeholders, f"opaque xargs option ({w.raw[:40]})"
+        if brace_expansion(w.raw):
+            return i, placeholders, f"brace expansion in xargs option ({w.raw[:40]})"
+        if w.glob:
+            return i, placeholders, f"glob in xargs option ({w.raw[:40]})"
+        if any(c in w.expanding for c in "$`") and not _SINGLE_QUOTED_ARG.fullmatch(w.raw):
+            return i, placeholders, f"unquoted expansion in xargs option ({w.raw[:40]})"
+        if t.startswith("--"):
+            name, has_eq, val = t.partition("=")
+            if len(name) < 3:
+                return i, placeholders, f"unreadable xargs option ({t[:40]})"
+            matches = [o for o in _XARGS_LONG_ALL if o.startswith(name)]
+            if name in matches:
+                opt = name
+            elif len(matches) == 1:
+                opt = matches[0]
+            else:
+                return i, placeholders, f"unknown or ambiguous xargs option ({name[:40]})"
+            if opt in _XARGS_LONG_NO_ARG:
+                if has_eq:
+                    return i, placeholders, f"unexpected argument on xargs {opt}"
+                i += 1
+            elif opt in _XARGS_LONG_REQ_ARG:
+                if has_eq:
+                    i += 1
+                else:
+                    err = _xargs_arg_err(opt, words, i + 1)
+                    if err is not None:
+                        return i, placeholders, err
+                    i += 2
+            else:  # _XARGS_LONG_OPT_ARG: --eof, --replace, --max-lines
+                if opt == "--replace":
+                    placeholders.append((val or "{}") if has_eq else "{}")
+                i += 1
+            continue
+        consumed_next = False
+        for k, ch in enumerate(t[1:], 1):
+            if ch in _XARGS_SHORT_NO_ARG:
+                continue
+            if ch in _XARGS_SHORT_REQ_ARG:
+                if k + 1 < len(t):
+                    val = t[k + 1:]
+                    if ch in ("I", "J") and val:
+                        placeholders.append(val)
+                else:
+                    consumed_next = True
+                    err = _xargs_arg_err(f"-{ch}", words, i + 1,
+                                         require_literal=ch in ("I", "J"))
+                    if err is not None:
+                        return i, placeholders, err
+                    if ch in ("I", "J") and words[i + 1].text:
+                        placeholders.append(words[i + 1].text)
+                break
+            if ch in _XARGS_SHORT_OPT_ARG:
+                val = t[k + 1:]
+                if ch == "i":
+                    placeholders.append(val or "{}")
+                break
+            return i, placeholders, f"unknown xargs option (-{ch} in {t[:40]})"
+        i += 2 if consumed_next else 1
+    return i, placeholders, None
+
+
 def _xargs_placeholders(opts: list[Word]) -> list[str]:
     """Replacement placeholder strings active on `xargs` (`-I`, `-J`, `-i`, `--replace`,
-    including bundled short flags such as `-0I`)"""
-    short_takes = {o[1] for o in _WRAPPERS["xargs"] if len(o) == 2 and o.startswith("-")}
-    out: list[str] = []
-    i = 0
-    while i < len(opts):
-        t = opts[i].text
-        short = _short_arg_opt(t, short_takes)
-        if short is not None:
-            ch, val = short
-            if ch in ("I", "J"):
-                tok = val if val is not None else (opts[i + 1].text if i + 1 < len(opts) else "")
-                if tok:
-                    out.append(tok)
-            i += 2 if val is None else 1
-            continue
-        if t == "-i":
-            out.append("{}")
-        elif t.startswith("-") and not t.startswith("--") and "i" in t[1:]:
-            after = t[t.index("i") + 1:]
-            out.append(after or "{}")
-        elif _abbrev_of(t, ("--replace",)) == "--replace":
-            out.append((t.split("=", 1)[1] or "{}") if "=" in t else "{}")
-        i += 1
-    return out
+    including bundled short flags such as `-0I` and `-0i`)"""
+    return _scan_xargs_opts(opts)[1]
 
 
 def _text_arg(prog: str, args: list[Word], j: int) -> bool:
@@ -3400,6 +3519,129 @@ def _option_values(args: list[Word], names: tuple[str, ...]) -> list[Word]:
             elif not n.startswith("--") and t.startswith(n) and len(t) > len(n):
                 out.append(Word(t[len(n):], w.raw))
     return out
+
+
+def _brace_words(w: Word, home: str) -> tuple[list[Word], bool]:
+    """`w` expanded as brace words (with `~` read after braces), or `[w]` when plain or
+    unexpandable (`w.text` already holds `OPAQUE`)"""
+    if not brace_expansion(w.raw):
+        return [w], False
+    paths = _brace_paths(Word(w.raw, w.raw, w.glob), home)
+    if paths is None:
+        return [w], False
+    return [Word(p, w.raw, w.glob or any(c in p for c in "*?[")) for p in paths], True
+
+
+def _opt_target(val: str, raw: str, glob: bool, from_brace: bool, home: str) -> Word:
+    if from_brace:
+        expanded = _tilde(val, home)
+        val = OPAQUE if expanded is None else expanded
+    return Word(val, raw, glob)
+
+
+def _is_fp_no_arg(t: str) -> bool:
+    """`t` cannot consume the next word as a `git format-patch` option value"""
+    if not t.startswith("-") or "=" in t or t in _GIT_FP_NO_ARG_LONG:
+        return True
+    if not t.startswith("--") and len(t) >= 2:
+        rest = t[1:]
+        return rest.isdigit() or set(rest) <= _GIT_FORMAT_PATCH_SHORT_FLAGS
+    return False
+
+
+def _git_output_targets(sub: str, args: list[Word], home: str) -> list[Word]:
+    """Write-target paths named by git output options:
+    - `--output=<path>` and `--output <path>` on any git subcommand
+    - `format-patch`: `-o <dir>`, `-o<dir>` (also bundled after boolean flags),
+      `--output-directory=<dir>` / `--output-directory <dir>` (and unambiguous `--o*`
+      abbreviations), plus `.` when neither an output directory nor an un-negated
+      `--stdout` (or `-h`/`--help`) is unambiguously in effect
+    - `archive`: `-o <file>`, `-o<file>` (also bundled after boolean flags),
+      `--output=<file>` / `--output <file>` (and unambiguous `--o*` abbreviations)
+    Brace-expanded words are flattened into the argv sequence first so `{--output,path}` and
+    `{-o,dir}` pair option and target as the shell does. Option scanning never breaks on `--`
+    so a value-taking option (`--prefix --`, `--to --`) cannot hide a later `-o`/`--output`;
+    exemptions from `format-patch`'s default `.` target require no prior `--` and no
+    preceding option that may consume the word as its value."""
+    flat: list[tuple[Word, bool]] = []
+    for w in args:
+        variants, from_brace = _brace_words(w, home)
+        for v in variants:
+            flat.append((v, from_brace))
+
+    targets: list[Word] = []
+    has_fp_dir = False
+    fp_stdout = False
+    fp_help = False
+    seen_dd = False
+    prev_may_take_val = False
+    for k, (v, from_brace) in enumerate(flat):
+        t = v.text
+        nxt = flat[k + 1][0] if k + 1 < len(flat) else None
+        trusted_opt = not seen_dd and not prev_may_take_val and not from_brace
+        name, sep, val = t.partition("=")
+        if sub == "format-patch":
+            if t == "--":
+                seen_dd = True
+            elif trusted_opt and t in ("-h", "--help"):
+                fp_help = True
+            elif trusted_opt and t == "--stdout":
+                fp_stdout = True
+            elif OPAQUE in t:
+                fp_stdout = False
+                has_fp_dir = False
+            elif name.startswith("--no-st") and _abbrev_of(name, ("--no-stdout",)):
+                fp_stdout = False
+            elif name.startswith("--no-o") and _abbrev_of(name, ("--no-output-directory",)):
+                has_fp_dir = False
+        if t == "--output" or (
+                sub == "archive" and not sep and _abbrev_of(name, ("--output",))):
+            if nxt is not None:
+                targets.append(nxt)
+        elif t.startswith("--output=") or (
+                sub == "archive" and sep and _abbrev_of(name, ("--output",))):
+            targets.append(_opt_target(val, v.raw, v.glob, from_brace, home))
+        elif sub == "format-patch" and _abbrev_of(name, ("--output-directory",)):
+            if sep:
+                if not val:
+                    has_fp_dir = False
+                elif trusted_opt:
+                    has_fp_dir = True
+                targets.append(_opt_target(val, v.raw, v.glob, from_brace, home))
+            elif nxt is not None:
+                if not nxt.text:
+                    has_fp_dir = False
+                elif trusted_opt:
+                    has_fp_dir = True
+                targets.append(nxt)
+            else:
+                has_fp_dir = False
+        elif (sub in ("format-patch", "archive") and t.startswith("-")
+              and not t.startswith("--") and "o" in t[1:]):
+            letters = t[1:]
+            idx = letters.index("o")
+            allowed = (_GIT_FORMAT_PATCH_SHORT_FLAGS if sub == "format-patch"
+                       else _GIT_ARCHIVE_SHORT_FLAGS)
+            if set(letters[:idx]) <= allowed:
+                rest = letters[idx + 1:]
+                if rest:
+                    if sub == "format-patch" and trusted_opt:
+                        has_fp_dir = True
+                    targets.append(Word(rest, v.raw, v.glob))
+                elif nxt is not None:
+                    if sub == "format-patch":
+                        if not nxt.text:
+                            has_fp_dir = False
+                        elif trusted_opt:
+                            has_fp_dir = True
+                    targets.append(nxt)
+                elif sub == "format-patch":
+                    has_fp_dir = False
+        if sub == "format-patch":
+            prev_may_take_val = not _is_fp_no_arg(t)
+    if sub == "format-patch" and not has_fp_dir and not fp_stdout and not fp_help:
+        targets.append(Word(".", "."))
+    return targets
 
 
 class _Checker:
@@ -4216,7 +4458,13 @@ class _Checker:
         if prog in _WRAPPERS:
             if prog == "command" and any(w.text in ("-v", "-V") for w in args[:1]):
                 return None, cwd
-            j = _skip_opts(args, 0, _WRAPPERS[prog])
+            if prog == "xargs":
+                j, placeholders, opt_err = _scan_xargs_opts(args)
+                if opt_err is not None:
+                    return Refusal("program_unreadable", opt_err), cwd
+            else:
+                j = _skip_opts(args, 0, _WRAPPERS[prog])
+                placeholders = []
             sub_cwd = self._wrapper_cwd(prog, args[:j], cwd)
             if prog == "timeout" and j < len(args):
                 j += 1  # the duration
@@ -4224,7 +4472,7 @@ class _Checker:
                 return None, cwd
             sub_args = args[j:]
             if prog == "xargs":
-                for tok in _xargs_placeholders(args[:j]):
+                for tok in placeholders:
                     sub_args = [Word(w.text.replace(tok, OPAQUE), w.raw) if tok in w.text else w
                                 for w in sub_args]
             sub_cmd = Command(sub_args) if prog == "xargs" else cmd
@@ -5143,13 +5391,21 @@ class _Checker:
         return None
 
     def git_writes(self, sub: str, args: list[Word], here: str) -> Refusal | None:
-        """Files git writes for the session: the pathspecs of mv, checkout, restore and rm are
-        write targets; a patch applied (apply, am) is refused when the line names a guarded
-        path; the index and object plumbing that writes files from blobs is refused"""
+        """Files git writes for the session: output-path options (`--output`,
+        `format-patch -o`/`--output-directory`, `archive -o`) and the pathspecs of mv,
+        checkout, restore and rm are write targets; a patch applied (apply, am) is refused
+        when the line names a guarded path; the index and object plumbing that writes files
+        from blobs is refused"""
         texts = [w.text for w in args]
         if sub in ("update-index", "read-tree", "checkout-index") or (
                 sub == "hash-object" and "-w" in texts):
             return Refusal("git_index_write", f"git {sub}")
+        for w in _git_output_targets(sub, args, self.ctx.home):
+            refusal = self.write_target(w, here)
+            if refusal:
+                return refusal
+            if OPAQUE in _resolve(w.text, here):
+                return Refusal("path_unreadable", w.raw)
         if sub in ("apply", "am") and "--check" not in texts and "--stat" not in texts:
             if _GUARDED_PATHS.search(self.top_src):
                 return Refusal("path_unreadable", f"git {sub} on a line naming a guarded path")
