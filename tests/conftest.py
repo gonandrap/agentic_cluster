@@ -1,8 +1,8 @@
+import atexit
 import json
 import os
 import sqlite3
 import tempfile
-import time
 import zlib
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -15,14 +15,34 @@ from fakes.fake_claude import FakeClaude
 from fakes.fake_codex import FakeCodex
 from fakes.fake_gh import FakeGh
 from gitfix import scrub_git_config
+from holder_cleanup import sweep_basetemp, teardown_holders
 from homeguard import REAL_CLUSTER_HOME, REAL_HOME, REAL_HOME_WRITES
 
 from cluster import db
 from cluster.cli import main
+from cluster.vendors import holder
 
 FAKES = Path(__file__).parent / "fakes"
 BLOCKED = ("claude", "gh", "agy", "codex")
 SERIAL_RUN = "uv run pytest -n 0 -m serial"
+
+_SESSION_CONFIG: pytest.Config | None = None
+_KNOWN_BASETEMP: Path | None = None
+_ATEXIT_REGISTERED = False
+
+
+def _initialized_basetemp(config: pytest.Config | None) -> Path | None:
+    """Return pytest's basetemp only if already initialized, without creating a new temp dir."""
+    if config is not None:
+        factory = getattr(config, "_tmp_path_factory", None)
+        basetemp = getattr(factory, "_basetemp", None)
+        if isinstance(basetemp, Path):
+            return basetemp
+    return _KNOWN_BASETEMP
+
+
+def _atexit_sweep() -> None:
+    sweep_basetemp(_initialized_basetemp(_SESSION_CONFIG))
 
 
 def _shard(config: pytest.Config, items: list[pytest.Item]) -> None:
@@ -46,6 +66,13 @@ def pytest_configure(config: pytest.Config) -> None:
     "outside" places it names would all be writable there, as they are not on macOS
     (`/private/var/folders`). Then pytest's temp root moves to the user's cache directory
     (`PYTEST_DEBUG_TEMPROOT`, which xdist's workers inherit through `--basetemp`)"""
+    global _SESSION_CONFIG, _ATEXIT_REGISTERED
+    _SESSION_CONFIG = config
+    os.environ[holder.TEST_OWNER_ENV] = holder.format_test_owner()
+    if not _ATEXIT_REGISTERED:
+        atexit.register(_atexit_sweep)
+        _ATEXIT_REGISTERED = True
+
     from cluster import guards
 
     if config.option.basetemp or os.environ.get("PYTEST_DEBUG_TEMPROOT"):
@@ -57,6 +84,10 @@ def pytest_configure(config: pytest.Config) -> None:
     root = Path(cache) / "agentic-cluster-pytest"
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.environ["PYTEST_DEBUG_TEMPROOT"] = str(root)
+
+
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    sweep_basetemp(_initialized_basetemp(session.config))
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
@@ -76,6 +107,8 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 def no_real_claude_or_gh(tmp_path_factory, monkeypatch):
     """Every test: `claude` and `gh` on PATH are stubs that fail loudly, until a test asks for
     a fake; the Claude and gh config directories point at empty scratch directories"""
+    global _KNOWN_BASETEMP
+    _KNOWN_BASETEMP = tmp_path_factory.getbasetemp()
     root = tmp_path_factory.mktemp("guard")
     bin_dir = root / "bin"
     bin_dir.mkdir()
@@ -246,13 +279,7 @@ def fake_agy(tmp_path, monkeypatch, cluster_home) -> Iterator[FakeAgy]:
     sub_cache = agy_selftest.cache_file(cluster_home, agy.VERIFIED_VERSION, subcluster=True)
     sub_cache.write_text(json.dumps({"version": agy.VERIFIED_VERSION, "passed": True}))
     yield fake
-    for d in agy.agy_root(cluster_home).glob("k-*/s-*"):
-        (d / "stop").write_text("")
-    fake.kill_all()
-    deadline = time.monotonic() + 20
-    while any(agy.alive(d) for d in agy.agy_root(cluster_home).glob("k-*/s-*")):
-        assert time.monotonic() < deadline, "an agy holder outlived its test"
-        time.sleep(0.05)
+    teardown_holders(agy.agy_root(cluster_home), "agy", fake, grace=20.0, kill_fake_first=True)
 
 
 @pytest.fixture
@@ -260,7 +287,7 @@ def fake_codex(tmp_path, monkeypatch, cluster_home) -> Iterator[FakeCodex]:
     """The fake `codex` first on PATH, with its own state; the user's Codex login and model
     catalog in `~/.codex`, and its version passed the self-test. At the end every fake and
     every codex holder of the test is gone"""
-    from cluster.vendors import codex, codex_selftest, codex_vendor, holder
+    from cluster.vendors import codex, codex_selftest, codex_vendor
 
     state = tmp_path / "fake-codex"
     monkeypatch.setenv("PATH", f"{FAKES}{os.pathsep}{os.environ['PATH']}")
@@ -277,10 +304,5 @@ def fake_codex(tmp_path, monkeypatch, cluster_home) -> Iterator[FakeCodex]:
     cache.parent.mkdir(parents=True, exist_ok=True)
     cache.write_text(json.dumps({"version": codex_vendor.VERIFIED_VERSION, "passed": True}))
     yield fake
-    for d in codex.codex_root(cluster_home).glob("k-*/s-*"):
-        (d / "stop").write_text("")
-    deadline = time.monotonic() + 30
-    while any(holder.alive(d) for d in codex.codex_root(cluster_home).glob("k-*/s-*")):
-        assert time.monotonic() < deadline, "a codex holder outlived its test"
-        time.sleep(0.05)
-    fake.kill_all()
+    teardown_holders(codex.codex_root(cluster_home), "codex", fake, grace=30.0,
+                     kill_fake_first=False)
