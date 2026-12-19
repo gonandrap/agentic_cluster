@@ -11,6 +11,8 @@ renames that section; nothing else is written at release time.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-19
+
 The first tagged release: everything built since the v0 design.
 
 ### Added
