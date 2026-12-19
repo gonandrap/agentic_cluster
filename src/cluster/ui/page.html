@@ -99,6 +99,7 @@ code.cmd { display: inline-block; user-select: all; background: var(--panel);
     <span id="asof" class="muted">loading&hellip;</span>
     <span id="reconcile" class="muted"></span>
     <span id="conn" class="muted"></span>
+    <span id="build" class="muted mono" title="the cluster code this UI runs"></span>
   </header>
   <div id="root"><p class="empty">Loading status&hellip;</p></div>
 </main>
@@ -867,10 +868,17 @@ code.cmd { display: inline-block; user-select: all; background: var(--panel);
     if (text) add(c, el("span", {cls: "badge bad", text: text}));
   }
 
+  // the installed version and commit, e.g. "agentic_cluster 0.2.0 (abc1234)"
+  function showBuild(build) {
+    var b = document.getElementById("build");
+    if (b) b.textContent = build && typeof build.label === "string" ? build.label : "";
+  }
+
   function poll() {
     fetch(SOURCE, {cache: "no-store", credentials: "omit"}).then(function (r) {
       return r.json().then(function (body) { return {status: r.status, body: body}; });
     }).then(function (res) {
+      showBuild(res.body.build);
       if (!res.body.ok) { showError("store: " + res.body.error); return; }
       showError(null);
       renderHeader(res.body);
