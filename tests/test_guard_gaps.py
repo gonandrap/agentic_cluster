@@ -52,7 +52,7 @@ XARGS_REFUSED = [
     ("env xargs -I{} cat {}", "generated_code"),
     ("uv run xargs -I{} cat {}", "generated_code"),
     # unreadable option word on xargs (could expand to -I)
-    ("xargs -$OPT cat {}", "generated_code"),
+    ("xargs -$OPT cat {}", "program_unreadable"),
     # shell targets (direct, full path, behind wrappers)
     ("echo hi | xargs sh -c", "generated_code"),
     ("echo hi | xargs /bin/sh -c", "generated_code"),
@@ -111,7 +111,7 @@ XARGS_ALLOWED = [
     "xargs -d i grep foo",
     "xargs -di grep foo",
     "xargs -eEOF_i grep foo",
-    "xargs -P $PROCS grep foo",
+    'xargs -P "$PROCS" grep foo',
     "xargs --no-run-if-empty grep foo",
     "export $(grep -v '^#' .env | xargs)",
     "find . -name '*.py' | xargs env FOO=1 grep foo",

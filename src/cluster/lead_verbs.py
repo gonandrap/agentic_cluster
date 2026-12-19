@@ -22,9 +22,11 @@ from . import (
     CONTRACT,
     client_commands,
     events,
+    gitcmd,
     graph,
     ids,
     integrity,
+    layout,
     machines,
     mailbox,
     questions,
@@ -199,6 +201,15 @@ def complete(conn: sqlite3.Connection, caller: Caller, summary: str, now: float,
                         detail="client feedback reached you this round (message ids "
                         f"{', '.join(map(str, feedback))}): complete again with "
                         "--feedback-handled '<one line per feedback: what was done>'")
+    if order["main_pr"] is None and _zero_commits_ahead_locally(order):
+        branch = layout.cluster_branch(order["cluster_id"], order["default_branch"])
+        raise VerbError(
+            "invalid_state", order_id=caller.order_id, branch=branch,
+            default_branch=order["default_branch"],
+            detail=f"integration branch {branch} has no commits ahead of "
+                   f"{order['default_branch']}: nothing to open a PR for. Ask the client "
+                   "to cancel the order if no change is needed, or add tasks with "
+                   "`cluster task new` if work is needed.")
     row = machines.move_order(conn, caller.order_id, "running", "finishing", reason="complete",
                               fields={"feedback_ids": feedback, "feedback_handled": handled}
                               if feedback else None, now=now)
@@ -211,6 +222,40 @@ def complete(conn: sqlite3.Connection, caller: Caller, summary: str, now: float,
                        f" {_on(waiting)}. {waiting['detail']}. Nothing to do: the cluster"
                        " opens it once that merges")
     return out
+
+
+def _zero_commits_ahead_locally(order: sqlite3.Row) -> bool:
+    """Cheap local-only check: True when the cluster clone and both remote-tracking refs
+    (`refs/remotes/origin/<default>` and `refs/remotes/origin/cluster/<id>`) exist on disk and
+    show zero commits on the integration branch ahead of the default branch. Never fetches or
+    calls the network; returns False whenever the clone or either ref is absent or unreadable."""
+    cluster_id, default_branch = order["cluster_id"], order["default_branch"]
+    if not cluster_id or not default_branch:
+        return False
+    try:
+        clone = layout.clone_dir(cluster_id)
+        branch = layout.cluster_branch(cluster_id, default_branch)
+    except VerbError:
+        return False
+    if not (clone / ".git").exists():
+        return False
+    default_ref = f"refs/remotes/origin/{default_branch}"
+    cluster_ref = f"refs/remotes/origin/{branch}"
+    try:
+        d = gitcmd.run("rev-parse", "-q", "--verify", f"{default_ref}^{{commit}}",
+                       cwd=clone, check=False, timeout=5.0)
+        c = gitcmd.run("rev-parse", "-q", "--verify", f"{cluster_ref}^{{commit}}",
+                       cwd=clone, check=False, timeout=5.0)
+        if d.returncode != 0 or c.returncode != 0:
+            return False
+        default_sha, cluster_sha = d.stdout.strip(), c.stdout.strip()
+        if not default_sha or not cluster_sha:
+            return False
+        p = gitcmd.run("merge-base", "--is-ancestor", cluster_sha, default_sha,
+                       cwd=clone, check=False, timeout=5.0)
+    except (gitcmd.GitError, OSError):
+        return False
+    return p.returncode == 0
 
 
 def _on(waiting: dict[str, Any]) -> str:

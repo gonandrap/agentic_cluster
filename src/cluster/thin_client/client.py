@@ -31,11 +31,12 @@ raises `ContractMismatch`, which stops the loop with a notice and a mark in the 
 import hashlib
 import json
 import random
+import re
 import sys
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, TextIO, TypeGuard
 from urllib.parse import urlparse
 
 from .. import CONTRACT
@@ -469,6 +470,7 @@ class Client:
         now = self.clock()
         orders = self.state.read()["orders"]
         polls = self._poll_schedules(orders)
+        perms: dict[tuple[str, str], bool] = {}
         for oid, order in orders.items():
             if oid not in polls:
                 continue
@@ -498,55 +500,95 @@ class Client:
             if not isinstance(pr, dict):
                 self.log(f"gh pr view {order['pr']} for {oid} failed: {err.strip()[:200]}")
                 continue
-            self._react_to_pr(oid, order, repo, pr)
+            self._react_to_pr(oid, order, repo, pr, perms)
         self.tick_file.update(polls=polls)  # orders no longer polled dropped
 
-    def _trusted(self, repo: str | None, item: dict[str, Any]) -> bool:
+    def _member_has_write(self, repo: str | None, author: str,
+                          perms: dict[tuple[str, str], bool] | None = None) -> bool:
+        """Whether an org MEMBER has write (or admin/maintain) permission on `repo`. Fails
+        closed on invalid repo/login, non-zero `gh api` exit, invalid JSON or missing/lower
+        permission. Cached in `perms` per `(repo, author.casefold())` within a poll."""
+        if not _valid_repo(repo) or not _valid_login(author):
+            return False
+        key = (repo, author.casefold())
+        if perms is not None and key in perms:
+            return perms[key]
+        code, out, _ = self.gh.run("api", f"repos/{repo}/collaborators/{author}/permission")
+        trusted = False
+        if code == 0:
+            try:
+                payload = json.loads(out)
+            except ValueError:
+                payload = None
+            if isinstance(payload, dict):
+                perm = payload.get("permission")
+                trusted = isinstance(perm, str) and perm in WRITE_PERMISSIONS
+        if perms is not None:
+            perms[key] = trusted
+        return trusted
+
+    def _trusted(self, repo: str | None, item: dict[str, Any],
+                 perms: dict[tuple[str, str], bool] | None = None) -> bool:
         """Whether a review's or comment's author may send the cluster back to work: its
         login equals `review_login` (default: the repo's owner), compared without case as
-        GitHub does, or GitHub reports its `authorAssociation` as OWNER, MEMBER or
-        COLLABORATOR. A missing association trusts nobody but that login, so an app's
-        review (association NONE) is not trusted; a `[bot]` login is also refused outright.
-        No extra allowlist: an outside reviewer is made a collaborator on GitHub."""
+        GitHub does, or GitHub reports its `authorAssociation` as OWNER or COLLABORATOR,
+        or as MEMBER with verified write (or admin/maintain) permission on `repo`. A missing
+        association trusts nobody but that login, so an app's review (association NONE) is
+        not trusted; a `[bot]` login is also refused outright. No extra allowlist: an
+        outside reviewer is made a collaborator on GitHub."""
         author = str((item.get("author") or {}).get("login") or "")
         if not author or author.endswith("[bot]"):
             return False
-        login = self.cfg.review_login or (repo.split("/")[0] if repo else None)
+        login = self.cfg.review_login or (repo.split("/")[0] if _valid_repo(repo) else None)
         if login and author.casefold() == login.casefold():
             return True
-        return str(item.get("authorAssociation") or "").upper() in TRUSTED_ASSOCIATIONS
+        assoc = str(item.get("authorAssociation") or "").upper()
+        if assoc in TRUSTED_ASSOCIATIONS:
+            return True
+        if assoc == "MEMBER":
+            return self._member_has_write(repo, author, perms)
+        return False
 
-    def _relayable(self, repo: str | None, pr: dict[str, Any]) -> list[tuple[str, str, str]]:
+    def _relayable(self, repo: str | None, pr: dict[str, Any],
+                   perms: dict[tuple[str, str], bool] | None = None
+                   ) -> list[tuple[str, str, str]]:
         """(key, author, text) of feedback that sends the cluster back to work, from a
         trusted author only (`_trusted`): a CHANGES_REQUESTED review, or a COMMENTED review
         or PR comment that starts with `review_marker`. Approvals and plain comments are
         ignored."""
+        if perms is None:
+            perms = {}
         marker = self.cfg.review_marker
         out = []
         for kind, items in (("r", pr.get("reviews") or []), ("c", pr.get("comments") or [])):
             for item in items:
-                if not self._trusted(repo, item):
-                    continue
-                author = str((item.get("author") or {}).get("login") or "")
                 body = str(item.get("body") or "").strip()
-                key = f"{kind}:{_item_key(item)}"
                 if kind == "r" and item.get("state") == "CHANGES_REQUESTED":
-                    out.append((key, author, body or "(changes requested)"))
+                    text = body or "(changes requested)"
                 elif (kind == "c" or item.get("state") == "COMMENTED") and body.startswith(marker):
                     text = body[len(marker):].strip()
-                    if text:
-                        out.append((key, author, text))
+                    if not text:
+                        continue
+                else:
+                    continue
+                if not self._trusted(repo, item, perms):
+                    continue
+                author = str((item.get("author") or {}).get("login") or "")
+                out.append((f"{kind}:{_item_key(item)}", author, text))
         return out
 
-    def _untrusted_changes(self, repo: str | None,
-                           pr: dict[str, Any]) -> list[tuple[str, str]]:
+    def _untrusted_changes(self, repo: str | None, pr: dict[str, Any],
+                           perms: dict[tuple[str, str], bool] | None = None
+                           ) -> list[tuple[str, str]]:
         """(key, login) of each CHANGES_REQUESTED review by an author `_trusted` refuses,
         `[bot]` logins aside: it is not relayed, only noted to the user, without its text"""
+        if perms is None:
+            perms = {}
         out = []
         for item in pr.get("reviews") or []:
             author = str((item.get("author") or {}).get("login") or "")
             if (item.get("state") != "CHANGES_REQUESTED" or author.endswith("[bot]")
-                    or self._trusted(repo, item)):
+                    or self._trusted(repo, item, perms)):
                 continue
             out.append((f"r:{_item_key(item)}", _safe_login(author)))
         return out
@@ -588,7 +630,8 @@ class Client:
                     and login and login.casefold() == repo.split("/")[0].casefold())
 
     def _react_to_pr(self, oid: str, order: dict[str, Any], repo: str | None,
-                     pr: dict[str, Any]) -> None:
+                     pr: dict[str, Any],
+                     perms: dict[tuple[str, str], bool] | None = None) -> None:
         if self._foreign(repo, pr):
             with self.state.transaction() as data:
                 enqueue_notice(data, f"pr-foreign:{oid}:{order['pr']}", "review",
@@ -606,10 +649,13 @@ class Client:
                 with self.state.transaction() as data:
                     data["orders"][oid]["state"] = REPORTED[kind]
             return
-        ignored = self._untrusted_changes(repo, pr)
+        if perms is None:
+            perms = {}
+        ignored = self._untrusted_changes(repo, pr, perms)
         if ignored:
             self._note_ignored(oid, ignored)
-        fresh = [r for r in self._relayable(repo, pr) if r[0] not in order["reviews_relayed"]]
+        fresh = [r for r in self._relayable(repo, pr, perms)
+                 if r[0] not in order["reviews_relayed"]]
         if not fresh:
             return
         text = "\n\n".join(f"{author}: {body}" for _, author, body in fresh)
@@ -786,10 +832,33 @@ class Client:
         return None
 
 
-#: GitHub `authorAssociation` values whose reviews and marked comments are relayed
-TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+#: GitHub `authorAssociation` values unconditionally trusted without checking repo permission
+TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "COLLABORATOR"})
+#: GitHub collaborator `permission` values granting write access (covers write, maintain, admin)
+WRITE_PERMISSIONS = frozenset({"admin", "write"})
+#: Safe GitHub user/org login: ASCII alphanumerics, hyphens, underscores (EMU); max 39 chars;
+#: no leading/trailing hyphen or underscore, no slashes, dots, query chars or whitespace
+_GITHUB_LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9_-]{0,37}[A-Za-z0-9])?")
+#: Safe GitHub repository name segment: ASCII alphanumerics, '.', '_', '-' (not '.' or '..')
+_GITHUB_REPO_NAME = re.compile(r"[A-Za-z0-9._-]{1,100}")
 #: Per order, ignored reviews noticed one by one; past them, one notice counts the rest
 IGNORED_NOTICES = 3
+
+
+def _valid_login(login: str) -> bool:
+    return bool(_GITHUB_LOGIN.fullmatch(login))
+
+
+def _valid_repo(repo: str | None) -> TypeGuard[str]:
+    if not repo:
+        return False
+    parts = repo.split("/")
+    if len(parts) != 2:
+        return False
+    owner, name = parts
+    return (bool(_GITHUB_LOGIN.fullmatch(owner))
+            and bool(_GITHUB_REPO_NAME.fullmatch(name))
+            and name not in (".", ".."))
 
 
 def _safe_login(login: str) -> str:

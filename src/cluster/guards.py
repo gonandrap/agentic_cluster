@@ -1714,14 +1714,36 @@ _WRAPPERS: dict[str, tuple[str, ...]] = {
              "--chdir", "--host", "--prompt", "--role", "--type", "--other-user",
              "--command-timeout", "--close-from"),
     "doas": ("-u", "-C"),
-    "command": ("",), "builtin": ("",), "exec": ("-a",), "nohup": ("",), "time": ("-f", "-o"),
+    "command": ("",), "builtin": ("",), "exec": ("-a",), "nohup": ("",),
+    "time": ("-f", "-o", "--format", "--output"),
     "noglob": ("",), "nocorrect": ("",), "-": ("",),
-    "nice": ("-n", "--adjustment"), "ionice": ("-c", "-n", "-p", "-t"), "setsid": ("",),
-    "stdbuf": ("-i", "-o", "-e"), "chronic": ("",), "unbuffer": ("",), "caffeinate": ("",),
+    "nice": ("-n", "--adjustment"),
+    "ionice": ("-c", "-n", "-p", "-P", "-t", "-u", "--class", "--classdata", "--pid", "--pgid",
+               "--uid"),
+    "setsid": ("",),
+    "stdbuf": ("-i", "-o", "-e", "--input", "--output", "--error"),
+    "chronic": ("",), "unbuffer": ("",), "caffeinate": ("",),
     "timeout": ("-s", "-k", "--signal", "--kill-after"),
     "xargs": ("-I", "-J", "-R", "-S", "-n", "-P", "-L", "-d", "-E", "-s", "-a", "--arg-file",
               "--delimiter", "--max-args", "--max-procs", "--max-chars", "--process-slot-var"),
 }
+#: `xargs` option tables across GNU findutils, FreeBSD/macOS, OpenBSD, NetBSD, BusyBox and POSIX:
+#: short flags without an argument, short options requiring an argument, GNU/BusyBox short
+#: options taking an optional attached value in the same word (`-e`, `-i`, `-l`; never the next
+#: word), and long options split by `getopt_long` argument mode.
+_XARGS_SHORT_NO_ARG = frozenset("0oprtx")
+_XARGS_SHORT_REQ_ARG = frozenset("adEIJLnPRSs")
+_XARGS_SHORT_OPT_ARG = frozenset("eil")
+_XARGS_LONG_NO_ARG = frozenset({
+    "--null", "--open-tty", "--interactive", "--no-run-if-empty", "--verbose", "--exit",
+    "--show-limits", "--help", "--version",
+})
+_XARGS_LONG_REQ_ARG = frozenset({
+    "--arg-file", "--delimiter", "--max-args", "--max-procs", "--max-chars",
+    "--process-slot-var",
+})
+_XARGS_LONG_OPT_ARG = frozenset({"--eof", "--replace", "--max-lines"})
+_XARGS_LONG_ALL = _XARGS_LONG_NO_ARG | _XARGS_LONG_REQ_ARG | _XARGS_LONG_OPT_ARG
 _SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "mksh", "fish", "ash", "busybox",
                      "source", "."})
 #: Additional shells refused as `xargs` targets (outside `_SHELLS`)
@@ -2754,35 +2776,139 @@ def _split_env_s(s: str) -> list[Word] | None:
     return words
 
 
+#: A single double-quoted word with no `@` expansion (`"$@"`, `"${a[@]}"`): always exactly
+#: one argv word in POSIX sh, bash and zsh (never elides to 0 words or splits into 2+)
+_SINGLE_QUOTED_ARG = re.compile(r'"(?:[^"\\@]|\\.)*"')
+
+
+def _xargs_arg_err(opt: str, words: list[Word], next_i: int, *,
+                   require_literal: bool = False) -> str | None:
+    """Error message if the separate-word argument `words[next_i]` to `xargs` option `opt` is
+    missing, or can expand to 0 or multiple argv words (or, for `-I`/`-J`, is opaque)."""
+    if next_i >= len(words):
+        return f"missing argument for xargs {opt}"
+    arg = words[next_i]
+    if brace_expansion(arg.raw):
+        return f"brace expansion as argument to xargs {opt} ({arg.raw[:40]})"
+    if arg.glob:
+        return f"glob as argument to xargs {opt} ({arg.raw[:40]})"
+    if arg.opaque:
+        if require_literal:
+            return f"opaque placeholder for xargs {opt}"
+        if not _SINGLE_QUOTED_ARG.fullmatch(arg.raw):
+            return f"opaque argument for xargs {opt} ({arg.raw[:40]})"
+    elif any(c in arg.expanding for c in "$`") and not _SINGLE_QUOTED_ARG.fullmatch(arg.raw):
+        return f"unquoted expansion as argument to xargs {opt} ({arg.raw[:40]})"
+    return None
+
+
+def _scan_xargs_opts(words: list[Word]) -> tuple[int, list[str], str | None]:
+    """Scan `xargs` options from `words[0]`, returning `(cmd_index, placeholders, error)`.
+    Handles GNU, BSD/macOS and BusyBox short and long options, including optional-attached-value
+    options (`-e`, `-i`, `-l`, `--eof`, `--replace`, `--max-lines`) that never consume the next
+    word. Fails closed on any opaque/glob/brace/unquoted-expanding option or option argument,
+    unknown option letter or name, ambiguous long-option abbreviation, unexpected `=` on a
+    no-arg long option, missing required argument, or opaque replacement placeholder."""
+    placeholders: list[str] = []
+    i = 0
+    while i < len(words):
+        w = words[i]
+        t = w.text
+        if t == "--":
+            return i + 1, placeholders, None
+        if not t.startswith("-") or t == "-":
+            return i, placeholders, None
+        if w.opaque:
+            return i, placeholders, f"opaque xargs option ({w.raw[:40]})"
+        if brace_expansion(w.raw):
+            return i, placeholders, f"brace expansion in xargs option ({w.raw[:40]})"
+        if w.glob:
+            return i, placeholders, f"glob in xargs option ({w.raw[:40]})"
+        if any(c in w.expanding for c in "$`") and not _SINGLE_QUOTED_ARG.fullmatch(w.raw):
+            return i, placeholders, f"unquoted expansion in xargs option ({w.raw[:40]})"
+        if t.startswith("--"):
+            name, has_eq, val = t.partition("=")
+            if len(name) < 3:
+                return i, placeholders, f"unreadable xargs option ({t[:40]})"
+            matches = [o for o in _XARGS_LONG_ALL if o.startswith(name)]
+            if name in matches:
+                opt = name
+            elif len(matches) == 1:
+                opt = matches[0]
+            else:
+                return i, placeholders, f"unknown or ambiguous xargs option ({name[:40]})"
+            if opt in _XARGS_LONG_NO_ARG:
+                if has_eq:
+                    return i, placeholders, f"unexpected argument on xargs {opt}"
+                i += 1
+            elif opt in _XARGS_LONG_REQ_ARG:
+                if has_eq:
+                    i += 1
+                else:
+                    err = _xargs_arg_err(opt, words, i + 1)
+                    if err is not None:
+                        return i, placeholders, err
+                    i += 2
+            else:  # _XARGS_LONG_OPT_ARG: --eof, --replace, --max-lines
+                if opt == "--replace":
+                    placeholders.append((val or "{}") if has_eq else "{}")
+                i += 1
+            continue
+        consumed_next = False
+        for k, ch in enumerate(t[1:], 1):
+            if ch in _XARGS_SHORT_NO_ARG:
+                continue
+            if ch in _XARGS_SHORT_REQ_ARG:
+                if k + 1 < len(t):
+                    val = t[k + 1:]
+                    if ch in ("I", "J") and val:
+                        placeholders.append(val)
+                else:
+                    consumed_next = True
+                    err = _xargs_arg_err(f"-{ch}", words, i + 1,
+                                         require_literal=ch in ("I", "J"))
+                    if err is not None:
+                        return i, placeholders, err
+                    if ch in ("I", "J") and words[i + 1].text:
+                        placeholders.append(words[i + 1].text)
+                break
+            if ch in _XARGS_SHORT_OPT_ARG:
+                val = t[k + 1:]
+                if ch == "i":
+                    placeholders.append(val or "{}")
+                break
+            return i, placeholders, f"unknown xargs option (-{ch} in {t[:40]})"
+        i += 2 if consumed_next else 1
+    return i, placeholders, None
+
+
 def _xargs_has_replace(opts: list[Word]) -> bool:
-    """Whether `xargs` options include any replace-string option (`-I`, `-J`, `-i`,
-    `--replace`, `--replace=...`, unambiguous prefix abbreviations, attached forms like
-    `-I{}` or combined short flags like `-0I{}`, `-0i`) or an unreadable option word"""
-    short_takes = {o[1] for o in _WRAPPERS["xargs"] if len(o) == 2 and o.startswith("-")}
-    long_takes = tuple(o for o in _WRAPPERS["xargs"] if o.startswith("--"))
+    """Whether validated `xargs` options (`args[:j]` from `_scan_xargs_opts`) include any
+    replace-string option (`-I`, `-J`, `-i`, `--replace`, including empty `-I ''`)"""
     i = 0
     while i < len(opts):
         t = opts[i].text
         if t == "--":
             break
-        if opts[i].opaque:
-            return True
         if t.startswith("--"):
-            if _abbrev_of(t, ("--replace",)) == "--replace":
+            name, has_eq, _ = t.partition("=")
+            matches = [o for o in _XARGS_LONG_ALL if o.startswith(name)]
+            opt = name if name in matches else (matches[0] if len(matches) == 1 else "")
+            if opt == "--replace":
                 return True
-            i += 2 if ("=" not in t and (t in long_takes or _abbrev_of(t, long_takes))) else 1
+            i += 2 if (opt in _XARGS_LONG_REQ_ARG and not has_eq) else 1
             continue
         if t.startswith("-") and len(t) > 1:
-            took_next = False
+            consumed_next = False
             for k, ch in enumerate(t[1:], 1):
                 if ch in ("I", "J", "i"):
                     return True
-                if ch in short_takes:
-                    took_next = k + 1 == len(t)
+                if ch in _XARGS_SHORT_REQ_ARG:
+                    consumed_next = k + 1 == len(t)
                     break
-                if ch in ("e", "l"):
-                    break  # GNU optional-arg short flags consume the rest of the word
-            i += 2 if took_next else 1
+                if ch in _XARGS_SHORT_OPT_ARG:
+                    break
+            i += 2 if consumed_next else 1
             continue
         i += 1
     return False
@@ -2790,30 +2916,8 @@ def _xargs_has_replace(opts: list[Word]) -> bool:
 
 def _xargs_placeholders(opts: list[Word]) -> list[str]:
     """Replacement placeholder strings active on `xargs` (`-I`, `-J`, `-i`, `--replace`,
-    including bundled short flags such as `-0I`)"""
-    short_takes = {o[1] for o in _WRAPPERS["xargs"] if len(o) == 2 and o.startswith("-")}
-    out: list[str] = []
-    i = 0
-    while i < len(opts):
-        t = opts[i].text
-        short = _short_arg_opt(t, short_takes)
-        if short is not None:
-            ch, val = short
-            if ch in ("I", "J"):
-                tok = val if val is not None else (opts[i + 1].text if i + 1 < len(opts) else "")
-                if tok:
-                    out.append(tok)
-            i += 2 if val is None else 1
-            continue
-        if t == "-i":
-            out.append("{}")
-        elif t.startswith("-") and not t.startswith("--") and "i" in t[1:]:
-            after = t[t.index("i") + 1:]
-            out.append(after or "{}")
-        elif _abbrev_of(t, ("--replace",)) == "--replace":
-            out.append((t.split("=", 1)[1] or "{}") if "=" in t else "{}")
-        i += 1
-    return out
+    including bundled short flags such as `-0I` and `-0i`)"""
+    return _scan_xargs_opts(opts)[1]
 
 
 def _text_arg(prog: str, args: list[Word], j: int) -> bool:
@@ -4425,7 +4529,13 @@ class _Checker:
         if prog in _WRAPPERS:
             if prog == "command" and any(w.text in ("-v", "-V") for w in args[:1]):
                 return None, cwd
-            j = _skip_opts(args, 0, _WRAPPERS[prog])
+            if prog == "xargs":
+                j, placeholders, opt_err = _scan_xargs_opts(args)
+                if opt_err is not None:
+                    return Refusal("program_unreadable", opt_err), cwd
+            else:
+                j = _skip_opts(args, 0, _WRAPPERS[prog])
+                placeholders = []
             sub_cwd = self._wrapper_cwd(prog, args[:j], cwd)
             if prog == "timeout" and j < len(args):
                 j += 1  # the duration
@@ -4437,7 +4547,7 @@ class _Checker:
                 return None, cwd
             sub_args = args[j:]
             if prog == "xargs":
-                for tok in _xargs_placeholders(args[:j]):
+                for tok in placeholders:
                     sub_args = [Word(w.text.replace(tok, OPAQUE), w.raw) if tok in w.text else w
                                 for w in sub_args]
             sub_cmd = Command(sub_args) if prog == "xargs" else cmd

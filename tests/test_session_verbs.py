@@ -353,6 +353,78 @@ def test_complete_refused_while_client_feedback_is_on_its_way(as_, conn):
     assert as_(w.LEAD, "complete", "--summary", "y")[0] == 0
 
 
+def test_complete_local_guard_refuses_zero_commits_ahead_and_allows_when_ahead(
+        as_, conn, tmp_path, monkeypatch):
+    from gitfix import make_remote
+
+    from cluster import clones, gitcmd
+
+    bare = make_remote(tmp_path / "remote.git", "main")
+    with db.write(conn):
+        conn.execute("UPDATE orders SET state = 'starting', default_branch = 'main'"
+                     " WHERE order_id = ?", (w.ORDER,))
+    made = clones.setup_clone(conn, w.ORDER, str(bare), config=tmp_path / "claude.json",
+                              install_roles=lambda _t: None)
+    with db.write(conn):
+        machines.move_order(conn, w.ORDER, "starting", "running")
+        machines.move_task(conn, w.T1, "running", "cancelled")
+        machines.move_task(conn, w.T2, "running", "cancelled")
+
+    # Guard must never run `git fetch` (local refs only).
+    real_git_run = gitcmd.run
+    seen_subcmds: list[str] = []
+
+    def spy_git_run(*args, **kw):
+        if args:
+            seen_subcmds.append(args[0])
+        return real_git_run(*args, **kw)
+
+    monkeypatch.setattr(gitcmd, "run", spy_git_run)
+
+    # 1. cluster/<id> == origin/main: refused locally with clear guidance
+    code, out = as_(w.LEAD, "complete", "--summary", "nothing changed")
+    assert (code, out["error"]) == (1, "invalid_state")
+    assert "no commits ahead" in out["detail"]
+    assert "cancel" in out["detail"] and "cluster task new" in out["detail"]
+    assert w.state(conn, "orders", "order_id", w.ORDER) == "running"
+    assert "fetch" not in seen_subcmds
+
+    # 2. origin/main advanced ahead of cluster/<id>: still refused locally
+    work = tmp_path / "work"
+    _git("clone", "-q", "-b", "main", str(bare), str(work))
+    (work / "upstream.txt").write_text("main moved\n")
+    _git("add", "-A", cwd=work)
+    _git("commit", "-q", "-m", "advance main", cwd=work)
+    _git("push", "-q", "origin", "HEAD:refs/heads/main", cwd=work)
+    real_git_run("fetch", "-q", "origin", cwd=made.path)
+    seen_subcmds.clear()
+    code, out = as_(w.LEAD, "complete", "--summary", "still nothing")
+    assert (code, out["error"]) == (1, "invalid_state")
+    assert "no commits ahead" in out["detail"]
+    assert "fetch" not in seen_subcmds
+
+    # 3. An existing main_pr bypasses the local guard (e.g. feedback round)
+    with db.write(conn):
+        conn.execute("UPDATE orders SET main_pr = 42 WHERE order_id = ?", (w.ORDER,))
+    code, out = as_(w.LEAD, "complete", "--summary", "feedback round")
+    assert (code, out["state"]) == (0, "finishing")
+    with db.write(conn):
+        machines.move_order(conn, w.ORDER, "finishing", "running", reason="feedback")
+        conn.execute("UPDATE orders SET main_pr = NULL WHERE order_id = ?", (w.ORDER,))
+
+    # 4. Commits on cluster/<id> ahead of origin/main: complete succeeds
+    _git("checkout", "-q", "-b", made.branch, f"origin/{made.branch}", cwd=work)
+    (work / "feature.txt").write_text("real work\n")
+    _git("add", "-A", cwd=work)
+    _git("commit", "-q", "-m", "feature commit", cwd=work)
+    _git("push", "-q", "origin", f"HEAD:refs/heads/{made.branch}", cwd=work)
+    real_git_run("fetch", "-q", "origin", cwd=made.path)
+    seen_subcmds.clear()
+    code, out = as_(w.LEAD, "complete", "--summary", "shipped feature")
+    assert (code, out["state"]) == (0, "finishing")
+    assert "fetch" not in seen_subcmds
+
+
 # -- delivered and review ---------------------------------------------------------------------
 
 

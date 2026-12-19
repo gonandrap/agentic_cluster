@@ -9,11 +9,12 @@ from pathlib import Path
 
 import pytest
 from gitfix import commit_to, git, make_remote
-from supfix import DEFAULT, make
+from supfix import DEFAULT, cluster_bin_for_test, hermetic_path, make
 from test_agy_holder import CID, SID
 from test_agy_supervisor import AgyWorld
 
 from cluster import guards, harness, layout, sparse
+from cluster.adapter import Runtime
 from cluster.vendors import agy
 
 SKILL = ".claude/skills/x/SKILL.md"
@@ -21,8 +22,10 @@ CURSOR = ".cursor/skills/y/SKILL.md"
 
 
 @pytest.fixture
-def w(conn, cli, fake_claude, fake_agy, fake_gh, tmp_path):
-    base = make(conn, cli, fake_claude, fake_gh, tmp_path)
+def w(conn, cli, fake_claude, fake_agy, fake_gh, tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", hermetic_path())
+    base = make(conn, cli, fake_claude, fake_gh, tmp_path,
+                rt=Runtime(cluster_bin=cluster_bin_for_test(tmp_path)))
     world = AgyWorld(**{k: getattr(base, k) for k in base.__dataclass_fields__})
     world.fake = fake_agy
     commit_to(world.bare, DEFAULT, SKILL, "skill\n")
