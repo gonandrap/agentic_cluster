@@ -29,6 +29,7 @@ import math
 import os
 import re
 import shlex
+import shutil
 import stat
 import sys
 import tempfile
@@ -694,11 +695,13 @@ def fetch_catalog(users: Path, version: str, env: Mapping[str, str], *,
         rpc_env = {**harness.scrub_env(env), "CODEX_HOME": str(scratch),
                    "ZDOTDIR": str(zdotdir(scratch))}
         ch = cluster_home if cluster_home is not None else layout.home_dir()
-        rpc_env["PATH"] = os.pathsep.join(harness.safe_path(
+        filtered = os.pathsep.join(harness.safe_path(
             rpc_env.get("PATH", os.defpath), None, ch, harness.tmp_roots(env)))
-        cli_exe = harness.resolve_cli(CLI, env.get("PATH", os.defpath), rpc_env["PATH"])
+        rpc_env["PATH"] = filtered
+        if not filtered or shutil.which(CLI, path=filtered) is None:
+            raise RuntimeError(f"{CLI} is not on safe PATH")
         with open(scratch / "codex.stderr", "ab") as stderr:
-            rpc = Rpc([cli_exe, "app-server"], str(scratch), rpc_env, stderr)
+            rpc = Rpc([CLI, "app-server"], str(scratch), rpc_env, stderr)
         try:
             init = _rpc_call(rpc, "initialize",
                              {"clientInfo": {"name": "cluster-catalog", "version": "1"},

@@ -15,6 +15,7 @@ Unknown fields are kept in `raw` and otherwise ignored.
 import json
 import os
 import re
+import shutil
 import subprocess
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -110,10 +111,11 @@ def list_all(env: Mapping[str, str] | None = None, timeout: float = LIST_TIMEOUT
     ch = raw.get("CLUSTER_HOME") or str(home.cluster_home())
     filtered = os.pathsep.join(harness.safe_path(
         run_env.get("PATH", os.defpath), None, ch, harness.tmp_roots(raw)))
-    exe = harness.resolve_cli("claude", raw.get("PATH", os.defpath), filtered)
     run_env["PATH"] = filtered
+    if not filtered or shutil.which("claude", path=filtered) is None:
+        raise RosterError("claude is not on PATH")
     try:
-        p = subprocess.run([exe, "agents", "--json", "--all"], capture_output=True,
+        p = subprocess.run(["claude", "agents", "--json", "--all"], capture_output=True,
                            text=True, timeout=timeout, env=run_env)
     except FileNotFoundError as e:
         raise RosterError("claude is not on PATH") from e

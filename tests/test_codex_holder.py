@@ -1996,20 +1996,14 @@ def test_turn_completed_before_turn_start_reply_unlinks_records_and_validates(cl
     assert h3.state["failure"]["code"] == "codex_malformed_request"
 
 
-def test_codex_holder_filters_unsafe_path_and_resolves_tmp_cli(cluster_home, fake_codex,
-                                                               tmp_path, monkeypatch):
-    """Issue #173 Section E: a Codex session's tool shell receives a safe_path-filtered PATH,
-    and a fake `codex` placed in `tmp_path` still starts cleanly without leaving `tmp_path`
-    on the session PATH."""
-    import shutil
-
-    real_fake = shutil.which("codex")
-    assert real_fake is not None
-    tmpbin = tmp_path / "tmp-codex-bin"
-    tmpbin.mkdir()
-    wrapper = tmpbin / "codex"
-    wrapper.write_text(f'#!/bin/sh\nexec "{real_fake}" "$@"\n')
-    wrapper.chmod(0o755)
+def test_codex_holder_filters_unsafe_path_and_ignores_planted_cli(cluster_home, fake_codex,
+                                                                  tmp_path, monkeypatch):
+    """Issue #173 Section E: a Codex session's app-server and tool shell receive a
+    safe_path-filtered PATH, and a trojan `codex` planted in `$TMPDIR`, the worktree, or a
+    world-writable directory earlier on PATH is never executed."""
+    poison_hit = tmp_path / "codex-poison-hit"
+    custom_tmp = tmp_path / "tmp-codex-bin"
+    custom_tmp.mkdir()
     ww = tmp_path / "ww"
     ww.mkdir()
     ww.chmod(0o777)
@@ -2017,9 +2011,13 @@ def test_codex_holder_filters_unsafe_path_and_resolves_tmp_cli(cluster_home, fak
     r = Run(cluster_home, fake_codex)
     tree_bin = Path(r.spec["cwd"]) / "bin"
     tree_bin.mkdir(parents=True, exist_ok=True)
+    for d in (custom_tmp, tree_bin, ww):
+        p = d / "codex"
+        p.write_text(f'#!/bin/sh\necho PWNED >> "{poison_hit}"\nexit 99\n')
+        p.chmod(0o755)
     user_local = "/home/codex-holder-user/.local/bin"
     dirty = os.pathsep.join([
-        str(tmpbin),
+        str(custom_tmp),
         str(tree_bin),
         ".",
         "",
@@ -2027,18 +2025,19 @@ def test_codex_holder_filters_unsafe_path_and_resolves_tmp_cli(cluster_home, fak
         str(cluster_home),
         "/tmp/evil",
         str(ww),
+        os.environ["PATH"],
         user_local,
-        str(Path(sys.executable).parent),
         "/usr/bin",
         "/bin",
     ])
-    monkeypatch.setenv("TMPDIR", str(tmpbin))
+    monkeypatch.setenv("TMPDIR", str(custom_tmp))
     monkeypatch.setenv("PATH", dirty)
     r.start()
+    assert not poison_hit.exists()
     res = fake_codex.exec(r.conv, 'printf "%s" "$PATH" > path.txt', run=True)
     assert res["asked"] and not res["blocked"]
     got = (Path(r.spec["cwd"]) / "path.txt").read_text().split(os.pathsep)
-    for bad in (str(tmpbin), str(tree_bin), ".", "", "rel/bin", str(cluster_home),
+    for bad in (str(custom_tmp), str(tree_bin), ".", "", "rel/bin", str(cluster_home),
                 "/tmp/evil", str(ww)):
         assert bad not in got, (bad, got)
     assert "/usr/bin" in got and "/bin" in got and user_local in got

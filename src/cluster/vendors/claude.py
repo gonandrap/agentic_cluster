@@ -119,9 +119,8 @@ class Claude(Vendor):
             layout.home_dir())
         guard = _guard_for(composed, env, cwd)
         run_env = session_env(env, ch, guard)
-        cli = harness.resolve_cli(self.cli, env.get("PATH", os.defpath), run_env["PATH"])
         p = sessions._claude(sessions.spawn_argv(name, composed, prompt), cwd, run_env,
-                             cli=cli, cluster_home=ch, guard=guard)
+                             cluster_home=ch, guard=guard)
         if p.returncode != 0:
             raise self.classify((p.stderr + "\n" + p.stdout).strip(), p.returncode)
         short = sessions.short_id_of(p.stdout)
@@ -146,8 +145,7 @@ class Claude(Vendor):
                 layout.home_dir())
             guard = _guard_for(full, env, cwd)
         run_env = session_env(env, ch, guard)
-        cli = harness.resolve_cli(self.cli, env.get("PATH", os.defpath), run_env["PATH"])
-        p = sessions._claude(argv, cwd, run_env, cli=cli, cluster_home=ch, guard=guard)
+        p = sessions._claude(argv, cwd, run_env, cluster_home=ch, guard=guard)
         if p.returncode != 0:
             raise self.classify((p.stderr + "\n" + p.stdout).strip(), p.returncode)
         return sessions.short_id_of(p.stdout), p.stderr

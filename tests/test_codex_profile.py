@@ -938,26 +938,23 @@ def test_codex_app_server_env_filters_unsafe_path_entries(cluster_home, tmp_path
     assert env["PATH"].split(os.pathsep) == kept
 
 
-def test_codex_fetch_catalog_filters_unsafe_path_and_resolves_tmp_cli(cluster_home, fake_codex,
-                                                                      tmp_path):
-    """`fetch_catalog` filters `rpc_env["PATH"]` via `safe_path` and still runs a `codex`
-    binary placed in `tmp_path` without leaking `tmp_path` onto `rpc_env["PATH"]`."""
-    import shutil
-    import sys
-
-    real_fake = shutil.which("codex")
-    assert real_fake is not None
-    tmpbin = tmp_path / "tmp-fetch-bin"
-    tmpbin.mkdir()
-    seen_path = tmp_path / "fetch-path.txt"
-    wrapper = tmpbin / "codex"
-    wrapper.write_text(
-        f'#!/bin/sh\nprintf "%s\\n" "$PATH" > "{seen_path}"\nexec "{real_fake}" "$@"\n'
-    )
-    wrapper.chmod(0o755)
+def test_codex_fetch_catalog_ignores_planted_binary_in_dropped_path_dirs(
+        cluster_home, fake_codex, tmp_path):
+    """`fetch_catalog` filters `rpc_env["PATH"]` via `safe_path` before resolving `codex`, so
+    a trojan `codex` planted in `$TMPDIR`, `cluster_home`, or a world-writable dir earlier on
+    PATH is never executed."""
+    poison_hit = tmp_path / "fetch-poison-hit"
+    custom_tmp = tmp_path / "tmp-fetch-bin"
+    custom_tmp.mkdir()
     ww = tmp_path / "ww"
     ww.mkdir()
     ww.chmod(0o777)
+    ch_bin = cluster_home / "bin"
+    ch_bin.mkdir(parents=True)
+    for d in (custom_tmp, ww, ch_bin):
+        p = d / "codex"
+        p.write_text(f'#!/bin/sh\necho PWNED >> "{poison_hit}"\nexit 99\n')
+        p.chmod(0o755)
 
     s = spec(cluster_home)
     user = Path(s["user_home"]) / ".codex"
@@ -965,22 +962,17 @@ def test_codex_fetch_catalog_filters_unsafe_path_and_resolves_tmp_cli(cluster_ho
     (user / codex.LOGIN_FILE).write_text('{"account": "one"}')
     fake_codex.config(version="0.174.0", model_list=[{"slug": "gpt-cat", "tool_mode": "code"}])
     dirty = os.pathsep.join([
-        str(tmpbin),
+        str(custom_tmp),
+        str(ch_bin),
+        str(ww),
         ".",
         "rel/bin",
-        str(cluster_home),
         "/tmp/evil",
-        str(ww),
-        str(Path(sys.executable).parent),
-        "/usr/bin",
-        "/bin",
+        os.environ["PATH"],
     ])
     models = codex.fetch_catalog(
-        user, "0.174.0", {**os.environ, "PATH": dirty, "TMPDIR": str(tmpbin)},
+        user, "0.174.0", {**os.environ, "PATH": dirty, "TMPDIR": str(custom_tmp)},
         cluster_home=cluster_home,
     )
     assert [m["slug"] for m in models] == ["gpt-cat"]
-    got = seen_path.read_text().strip().split(os.pathsep)
-    for bad in (str(tmpbin), ".", "rel/bin", str(cluster_home), "/tmp/evil", str(ww)):
-        assert bad not in got, (bad, got)
-    assert "/usr/bin" in got and "/bin" in got
+    assert not poison_hit.exists()

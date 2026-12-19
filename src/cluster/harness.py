@@ -333,23 +333,6 @@ def safe_path(path: str, guard: Any, cluster_home: str | Path,
     return out
 
 
-def resolve_cli(cli: str, raw_path: str | None, filtered_path: str) -> str:
-    """The executable `cli` to pass to `subprocess`: `cli` itself when `filtered_path`
-    resolves to the same file as `raw_path` (or when `cli` is absent from `raw_path`), else
-    the absolute path resolved from `raw_path` before `safe_path` filtered it (so a test's
-    fake CLI in a temp directory still runs without leaving that directory on the session's
-    PATH). When `raw_path` is None (an explicit env mapping omitting `PATH`), searches
-    `os.defpath` rather than the parent process's `os.environ["PATH"]`."""
-    search = os.defpath if raw_path is None else raw_path
-    before = shutil.which(cli, path=search)
-    if before is None:
-        return cli
-    after = shutil.which(cli, path=filtered_path)
-    if after is not None and os.path.realpath(after) == os.path.realpath(before):
-        return cli
-    return before
-
-
 def parse_agent(text: str) -> tuple[dict[str, str], str]:
     """An agent file's `---` frontmatter (`key: value` lines) and its body"""
     lines = text.splitlines()

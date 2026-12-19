@@ -867,27 +867,3 @@ def test_process_env_filters_unsafe_path_entries(tmp_path):
     ])
     env = out.process_env({"PATH": dirty, "HOME": HOME})
     assert env["PATH"] == os.pathsep.join(["/usr/bin", f"{HOME}/.local/bin", "/bin"])
-
-
-def test_resolve_cli_preserves_binary_in_filtered_dir(tmp_path, monkeypatch):
-    tmpbin = tmp_path / "tmpbin"
-    tmpbin.mkdir()
-    fake_cli = tmpbin / "mycli"
-    fake_cli.write_text("#!/bin/sh\nexit 0\n")
-    fake_cli.chmod(0o755)
-    other = tmp_path / "other"
-    other.mkdir()
-    other_cli = other / "mycli"
-    other_cli.write_text("#!/bin/sh\nexit 0\n")
-    other_cli.chmod(0o755)
-    # Same binary on filtered PATH: returns bare name
-    assert harness.resolve_cli("mycli", f"{tmpbin}:/usr/bin", f"{tmpbin}:/usr/bin") == "mycli"
-    # Dropped from filtered PATH: returns explicit path
-    assert harness.resolve_cli("mycli", f"{tmpbin}:/usr/bin", "/usr/bin") == str(fake_cli)
-    # Different binary on filtered PATH (shadowed): returns the original explicit path
-    assert harness.resolve_cli("mycli", f"{tmpbin}:{other}", str(other)) == str(fake_cli)
-    # Missing everywhere: returns bare name
-    assert harness.resolve_cli("no-such-cli-xyz", "/usr/bin", "/usr/bin") == "no-such-cli-xyz"
-    # raw_path=None (explicit env omitting PATH): searches os.defpath, never parent os.environ
-    monkeypatch.setenv("PATH", str(tmpbin))
-    assert harness.resolve_cli("mycli", None, "") == "mycli"

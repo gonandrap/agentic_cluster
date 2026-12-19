@@ -1015,41 +1015,40 @@ def test_claude_spawn_and_resume_filter_unsafe_path_entries(conn, made, task, fa
     assert "/usr/bin" in resumed_path and user_local in resumed_path
 
 
-def test_claude_spawn_and_roster_work_when_fake_binary_is_in_tmp_path(conn, made, fake_claude,
-                                                                      tmp_path, monkeypatch):
-    """A test placing a fake `claude` executable in `tmp_path` still runs cleanly because the
-    explicit binary path is resolved before `safe_path` strips `tmp_path` from the session
-    PATH."""
-    import shutil
-    import sys
-    from pathlib import Path
-
-    real_fake = shutil.which("claude")
-    assert real_fake is not None
-    tmpbin = tmp_path / "tmp-claude-bin"
-    tmpbin.mkdir()
-    seen_path = tmp_path / "seen-path.txt"
-    wrapper = tmpbin / "claude"
-    wrapper.write_text(
-        f'#!/bin/sh\nprintf "%s\\n" "$PATH" >> "{seen_path}"\nexec "{real_fake}" "$@"\n'
-    )
-    wrapper.chmod(0o755)
-    monkeypatch.setenv("TMPDIR", str(tmpbin))
+def test_claude_ignores_planted_binary_in_dropped_path_dirs(conn, made, task, fake_claude,
+                                                            tmp_path, monkeypatch):
+    """PR #202 review: a trojan `claude` planted in a session-writable or temp directory
+    earlier on PATH is never executed; `safe_path` drops those directories before lookup,
+    and an empty filtered PATH fails closed rather than executing `./claude` from cwd."""
+    poison_hit = tmp_path / "poison-hit"
+    own_bin = task / "bin"
+    own_bin.mkdir()
+    custom_tmp = tmp_path / "poison-tmp"
+    custom_tmp.mkdir()
+    ww = tmp_path / "poison-ww"
+    ww.mkdir()
+    ww.chmod(0o777)
+    for d in (own_bin, custom_tmp, ww, task):
+        p = d / "claude"
+        p.write_text(f'#!/bin/sh\necho PWNED >> "{poison_hit}"\nexit 99\n')
+        p.chmod(0o755)
+    monkeypatch.setenv("TMPDIR", str(custom_tmp))
     monkeypatch.setenv(
         "PATH",
-        os.pathsep.join([str(tmpbin), str(Path(sys.executable).parent), "/usr/bin", "/bin"]),
+        os.pathsep.join([str(own_bin), str(custom_tmp), str(ww), ".", os.environ["PATH"]]),
     )
 
-    row = sessions.spawn(conn, "o-1", "lead", prompt="Check tmp cli.")
+    row = sessions.spawn(conn, "o-1", "worker", TASK, prompt="Stay safe.")
     assert row["claude_session_id"] is not None
-    lines = seen_path.read_text().splitlines()
-    assert lines  # wrapper was invoked (both roster and spawn)
-    for line in lines:
-        entries = line.split(os.pathsep)
-        assert str(tmpbin) not in entries, entries
-        assert "/usr/bin" in entries and "/bin" in entries
+    assert not poison_hit.exists()
     live_path = fake_claude.row(row["short_id"])["_env"]["PATH"].split(os.pathsep)
-    assert str(tmpbin) not in live_path
+    for bad in (str(own_bin), str(custom_tmp), str(ww), "."):
+        assert bad not in live_path, (bad, live_path)
+
+    # Empty filtered PATH must fail closed rather than executing `./claude` from cwd
+    with pytest.raises(sessions.CliMissing):
+        sessions._claude(["--version"], task, {"PATH": str(custom_tmp), "TMPDIR": str(custom_tmp)})
+    assert not poison_hit.exists()
 
 
 def test_cluster_home_from_cwd_matches_innermost_cluster_id_and_never_root():

@@ -37,6 +37,7 @@ import math
 import os
 import re
 import shlex
+import shutil
 import sys
 import tempfile
 import time
@@ -241,11 +242,13 @@ class _Run:
         rpc_env = {**harness.scrub_env(env), "CODEX_HOME": str(home),
                    "ZDOTDIR": str(codex.zdotdir(home))}
         ch = env.get("CLUSTER_HOME") or str(layout.home_dir())
-        rpc_env["PATH"] = os.pathsep.join(harness.safe_path(
+        filtered = os.pathsep.join(harness.safe_path(
             rpc_env.get("PATH", os.defpath), None, ch, harness.tmp_roots(env)))
-        cli_exe = harness.resolve_cli(codex.CLI, env.get("PATH", os.defpath), rpc_env["PATH"])
+        rpc_env["PATH"] = filtered
+        if not filtered or shutil.which(codex.CLI, path=filtered) is None:
+            raise FileNotFoundError(f"{codex.CLI} is not on safe PATH")
         with open(home / "codex.stderr", "ab") as stderr:
-            self.rpc = Rpc([cli_exe, "app-server"], str(tree), rpc_env, stderr)
+            self.rpc = Rpc([codex.CLI, "app-server"], str(tree), rpc_env, stderr)
         self.turn_id: str | None = None
         self.started: dict[str, dict[str, Any]] = {}
         self.answers: dict[int, dict[str, Any]] = {}
