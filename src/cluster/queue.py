@@ -1750,6 +1750,37 @@ def _body_file(ctx: Ctx, body: str) -> str:
     return str(path)
 
 
+def _no_commits_ahead(ctx: Ctx) -> bool:
+    """True when both remote refs exist and the integration branch has zero commits ahead of
+    the default branch (it is equal to or an ancestor of `origin/<default>`)"""
+    main_sha = qs.rev(ctx, qs.default_ref(ctx))
+    cluster_sha = qs.rev(ctx, qs.cluster_ref(ctx))
+    if not main_sha or not cluster_sha:
+        return False
+    return qs.contains(ctx, cluster_sha, main_sha)
+
+
+def _is_no_commits_error(exc: ghcmd.GhError) -> bool:
+    """True when `gh pr create` failed because GitHub reports no commits between base and head"""
+    if exc.interrupted:
+        return False
+    return "no commits between" in f"{exc.stderr}\n{exc.stdout}\n{exc}".lower()
+
+
+def _cancel_no_change(ctx: Ctx) -> None:
+    """End a `finishing` order whose integration branch has no commits ahead of the default
+    branch: terminal (`cancelled`, reason `no_change`), no PR opened"""
+    with db.write(ctx.conn):
+        machines.move_order(ctx.conn, ctx.order_id, "finishing", "cancelled",
+                            reason="no_change", now=ctx.now)
+        qs.put(ctx.conn, qs.key(ctx.order_id, "main_pr_intent"), None)
+        qs.put(ctx.conn, qs.key(ctx.order_id, "resync_at"), None)
+        qs.tell(ctx.conn, ctx.order_id,
+                f"order {ctx.order_id} ended as cancelled (no_change): {ctx.branch} has no "
+                f"commits ahead of {ctx.default_branch}, so no PR was opened.", ctx.now)
+    ctx.did(f"no commits ahead of {ctx.default_branch}: cancelled (no_change)")
+
+
 def _main_pr(ctx: Ctx) -> int | None:
     """The PR from the integration branch to the default branch: recorded, adopted or created"""
     order = ctx.order()
@@ -1757,6 +1788,9 @@ def _main_pr(ctx: Ctx) -> int | None:
         return int(order["main_pr"])
     found = ghcmd.list_prs(ctx.repo, head=ctx.branch, base=ctx.default_branch)
     if not found:
+        if _no_commits_ahead(ctx):
+            _cancel_no_change(ctx)
+            return None
         title, body = _main_pr_text(ctx)
         qs.store(ctx.conn, qs.key(ctx.order_id, "main_pr_intent"),
                  {"action": "create", "at": ctx.now})
@@ -1765,7 +1799,13 @@ def _main_pr(ctx: Ctx) -> int | None:
                        f"--title={title}", f"--body-file={_body_file(ctx, body)}"]
         if experiment_id_of(order) is not None:
             create_args.append("--draft")
-        ghcmd.run(create_args, repo=ctx.repo)
+        try:
+            ghcmd.run(create_args, repo=ctx.repo)
+        except ghcmd.GhError as exc:
+            if _is_no_commits_error(exc):
+                _cancel_no_change(ctx)
+                return None
+            raise
         qs.checkpoint("final.created")
         found = ghcmd.list_prs(ctx.repo, head=ctx.branch, base=ctx.default_branch)
         if not found:
@@ -1819,6 +1859,9 @@ def _finish(ctx: Ctx) -> None:
         return
     if view is None and _read_owed(ctx):
         return  # nothing acts on what a failed read may have missed (as before the throttle)
+    if known is None and _no_commits_ahead(ctx):
+        _cancel_no_change(ctx)
+        return
     if mainsync.sync_main(ctx, force=True) not in ("current", "synced"):
         return
     number = _main_pr(ctx)
