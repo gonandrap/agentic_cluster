@@ -122,10 +122,12 @@ def test_spawn_starts_the_lead_with_the_composed_flags_and_records_it(conn, made
     # later session, the user's own included); identity is in the settings file only
     assert "CLAUDE_CODE_SIMPLE" not in live["_env"]
     assert not [k for k in live["_env"] if k.startswith("CLUSTER_")]
-    command = f"cluster hook --home {os.environ['CLUSTER_HOME']} --session {row['session_id']}"
     wait = harness.swap_wait(os.environ["CLUSTER_HOME"])  # waits out an upgrade's swap
-    assert settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"].startswith(
-        wait + f"{harness.ALLOW_ENV}={harness.ALLOW_EXIT} " + command + " ")
+    pre_cmd = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+    assert "cluster hook" not in pre_cmd
+    assert wait in pre_cmd
+    assert (f'{harness.ALLOW_ENV}={harness.ALLOW_EXIT} cluster "$_v" '
+            f"--home {os.environ['CLUSTER_HOME']} --session {row['session_id']} ") in pre_cmd
     assert fake_claude.hook_payload(row["short_id"])["agent_type"] == "cluster-lead"
     assert [e["state"] for e in session_events(conn, row["session_id"])] == ["spawning"]
 
