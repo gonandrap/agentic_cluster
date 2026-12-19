@@ -3,6 +3,7 @@ they read one. Neither git, gh nor uv runs here: the script's commands are exerc
 `--dry-run` against a real checkout, not in the suite."""
 
 import importlib.util
+import re
 import subprocess
 from pathlib import Path
 from types import ModuleType
@@ -102,7 +103,10 @@ def test_this_repositorys_files_take_the_bump():
     assert len(moved.splitlines()) == len(lock.splitlines())
     assert sum(a != b for a, b in zip(moved.splitlines(), lock.splitlines(), strict=True)) == 1
     changelog = (ROOT / "CHANGELOG.md").read_text()
-    assert rel.section(changelog, "Unreleased")
+    assert rel.section(changelog, "Unreleased") is not None
+    if not rel.section(changelog, "Unreleased"):  # right after a release it is empty
+        changelog = re.sub(r"^## \[Unreleased\]$", "## [Unreleased]\n\n- a fix", changelog,
+                           count=1, flags=re.M)
     rel.roll_changelog(changelog, rel.next_version(current, "minor"), "2027-01-01")
 
 
