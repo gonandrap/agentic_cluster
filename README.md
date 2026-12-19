@@ -14,8 +14,13 @@ A first real run of the cluster has been made on its own repository (agentic_clu
 ## Install
 
 ```bash
-uv tool install --force git+https://github.com/gonandrap/agentic_cluster@main
+uv tool install --force git+https://github.com/gonandrap/agentic_cluster@vX.Y.Z   # a release
+uv tool install --force git+https://github.com/gonandrap/agentic_cluster@main     # the head of main
+cluster --version
 ```
+
+Releases are `vX.Y.Z` tags with notes on GitHub and in [CHANGELOG.md](CHANGELOG.md); how one
+is cut: [docs/release.md](docs/release.md).
 
 `--force` replaces an installed copy. Needs `claude` and `gh` (logged in) on `PATH`. On machines
 with multiple GitHub or Claude identities, export `GH_CONFIG_DIR`, `CLAUDE_CONFIG_DIR`, or
@@ -169,7 +174,7 @@ them stopped.
 ```bash
 cluster upgrade --dry-run                  # read-only: the target commit, active units, who works now (no schema check: builds nothing)
 cluster upgrade                            # to the head of main, at once
-cluster upgrade --to <sha|branch|tag>      # --wait-quiet 25: opt in to waiting for no session acting
+cluster upgrade --to <sha|branch|tag>      # e.g. --to v0.2.0; --wait-quiet 25: opt in to waiting for no session acting
 cluster doctor                             # `process ... STALE`: a process still on the old code
 ```
 
