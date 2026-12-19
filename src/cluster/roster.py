@@ -110,7 +110,7 @@ def list_all(env: Mapping[str, str] | None = None, timeout: float = LIST_TIMEOUT
     ch = raw.get("CLUSTER_HOME") or str(home.cluster_home())
     filtered = os.pathsep.join(harness.safe_path(
         run_env.get("PATH", os.defpath), None, ch, harness.tmp_roots(raw)))
-    exe = harness.resolve_cli("claude", raw.get("PATH"), filtered)
+    exe = harness.resolve_cli("claude", raw.get("PATH", os.defpath), filtered)
     run_env["PATH"] = filtered
     try:
         p = subprocess.run([exe, "agents", "--json", "--all"], capture_output=True,

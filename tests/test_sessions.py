@@ -1050,3 +1050,56 @@ def test_claude_spawn_and_roster_work_when_fake_binary_is_in_tmp_path(conn, made
         assert "/usr/bin" in entries and "/bin" in entries
     live_path = fake_claude.row(row["short_id"])["_env"]["PATH"].split(os.pathsep)
     assert str(tmpbin) not in live_path
+
+
+def test_cluster_home_from_cwd_matches_innermost_cluster_id_and_never_root():
+    from cluster.vendors import claude
+
+    assert claude._cluster_home_from_cwd(
+        "/home/user/clusters/prod/clusters/k-12345678/wt/t-00000001"
+    ) == "/home/user/clusters/prod"
+    assert claude._cluster_home_from_cwd(
+        "/home/user/clusters/prod/clusters/k-12345678/clone"
+    ) == "/home/user/clusters/prod"
+    assert claude._cluster_home_from_cwd("/clusters/k-12345678/clone") is None
+    assert claude._cluster_home_from_cwd("/home/user/clusters/prod") is None
+    assert claude._cluster_home_from_cwd("clusters/k-12345678/clone") is None
+    assert claude._cluster_home_from_cwd(None) is None
+
+
+def test_claude_bare_resume_under_clusters_ancestor_keeps_user_tool_dirs(monkeypatch):
+    """PR #202 review #1: a CLUSTER_HOME under a `clusters` parent (e.g.
+    `/home/user/clusters/prod`) must not derive `/home/user` as cluster_home and strip
+    `/home/user/.local/bin` during bare `Claude.resume`."""
+    from cluster.vendors import claude
+
+    seen: list[dict[str, str]] = []
+
+    def fake_run(args, cwd, env, **_kw):
+        seen.append(dict(env))
+        return subprocess.CompletedProcess(args, 0, stdout="backgrounded · abcdef12 · n\n",
+                                           stderr="")
+
+    monkeypatch.setattr(sessions, "_claude", fake_run)
+    cwd = "/home/user/clusters/prod/clusters/k-12345678/wt/t-00000001"
+    raw_path = os.pathsep.join([
+        "/home/user/.local/bin",
+        "/home/user/clusters/prod/clusters/k-12345678/wt/t-00000001/bin",
+        "/usr/bin",
+        "/bin",
+    ])
+    short, _ = claude.VENDOR.resume("sess-1", "hi", cwd=cwd, env={"PATH": raw_path})
+    assert short == "abcdef12"
+    got = seen[0]["PATH"].split(os.pathsep)
+    assert got == ["/home/user/.local/bin", "/usr/bin", "/bin"]
+
+
+def test_roster_and_claude_do_not_inherit_parent_path_when_env_omits_path(
+        fake_claude, tmp_path, monkeypatch):
+    """PR #202 review #2: an explicit env mapping omitting PATH uses os.defpath, never
+    falling back to the parent process's os.environ['PATH'] to find fake_claude."""
+    monkeypatch.setattr(os, "defpath", str(tmp_path / "empty-defpath"))
+    with pytest.raises(roster.RosterError):
+        roster.list_all(env={})
+    with pytest.raises(sessions.CliMissing):
+        sessions._claude(["--version"], None, {})

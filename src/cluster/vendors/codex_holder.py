@@ -689,7 +689,7 @@ class Holder(holder.Base):
         self.hooks_start = len(self._hook_entries())
         env = app_server_env(s, home)
         env[holder.MARK_ENV] = self.mark
-        cli_exe = harness.resolve_cli(codex.CLI, os.environ.get("PATH"), env["PATH"])
+        cli_exe = harness.resolve_cli(codex.CLI, os.environ.get("PATH", os.defpath), env["PATH"])
         self._check_setup_stop("setup")
         with open(self.d / "codex.stderr", "ab") as stderr:
             self.rpc = Rpc([cli_exe, "app-server"], str(s["cwd"]), env, stderr)

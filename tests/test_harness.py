@@ -869,7 +869,7 @@ def test_process_env_filters_unsafe_path_entries(tmp_path):
     assert env["PATH"] == os.pathsep.join(["/usr/bin", f"{HOME}/.local/bin", "/bin"])
 
 
-def test_resolve_cli_preserves_binary_in_filtered_dir(tmp_path):
+def test_resolve_cli_preserves_binary_in_filtered_dir(tmp_path, monkeypatch):
     tmpbin = tmp_path / "tmpbin"
     tmpbin.mkdir()
     fake_cli = tmpbin / "mycli"
@@ -888,3 +888,6 @@ def test_resolve_cli_preserves_binary_in_filtered_dir(tmp_path):
     assert harness.resolve_cli("mycli", f"{tmpbin}:{other}", str(other)) == str(fake_cli)
     # Missing everywhere: returns bare name
     assert harness.resolve_cli("no-such-cli-xyz", "/usr/bin", "/usr/bin") == "no-such-cli-xyz"
+    # raw_path=None (explicit env omitting PATH): searches os.defpath, never parent os.environ
+    monkeypatch.setenv("PATH", str(tmpbin))
+    assert harness.resolve_cli("mycli", None, "") == "mycli"

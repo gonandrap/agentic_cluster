@@ -511,7 +511,8 @@ class Holder:
             raise Failure("agy_still_running", "the agy of an earlier holder did not end")
         if self.stopping or (self.d / "stop").exists():
             raise Failure("start_failed", "setup: holder stopping")
-        cli_exe = agy.harness.resolve_cli(agy.CLI, os.environ.get("PATH"), env["PATH"])
+        cli_exe = agy.harness.resolve_cli(
+            agy.CLI, os.environ.get("PATH", os.defpath), env["PATH"])
         self.acp = Acp([cli_exe, "acp", "--gemini-dir", str(g), agy.NO_DEFAULTS], str(tree),
                        env, open(self.d / "agy.stderr", "ab"))
         # recorded (one atomic write) before agy gets any request: the next holder or a stop

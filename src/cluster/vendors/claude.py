@@ -8,6 +8,7 @@ this package.
 """
 
 import os
+import re
 import shutil
 import subprocess
 from collections.abc import Mapping, Sequence
@@ -21,17 +22,17 @@ if TYPE_CHECKING:
     import sqlite3
 
 VERSION_TIMEOUT_S = 3.0
+_CLUSTER_ID = re.compile(r"k-[0-9a-f]{8}")
 
 
 def _cluster_home_from_cwd(cwd: str | None) -> str | None:
-    """Derive `cluster_home` from a session cwd (`<cluster_home>/clusters/<cid>/...`) when
-    possible, so bare resumes with a custom home still filter that cluster home from PATH."""
-    if not cwd:
+    """Derive `cluster_home` from a session cwd (`<cluster_home>/clusters/<k-xxxxxxxx>/...`),
+    matching the innermost `clusters/<cluster_id>` segment and never returning `/`."""
+    if not cwd or not os.path.isabs(cwd):
         return None
-    parts = Path(cwd).parts
-    if "clusters" in parts:
-        idx = parts.index("clusters")
-        if idx > 0:
+    parts = Path(os.path.normpath(cwd)).parts
+    for idx in range(len(parts) - 2, 1, -1):
+        if parts[idx] == "clusters" and _CLUSTER_ID.fullmatch(parts[idx + 1]):
             return str(Path(*parts[:idx]))
     return None
 
@@ -118,7 +119,7 @@ class Claude(Vendor):
             layout.home_dir())
         guard = _guard_for(composed, env, cwd)
         run_env = session_env(env, ch, guard)
-        cli = harness.resolve_cli(self.cli, env.get("PATH"), run_env["PATH"])
+        cli = harness.resolve_cli(self.cli, env.get("PATH", os.defpath), run_env["PATH"])
         p = sessions._claude(sessions.spawn_argv(name, composed, prompt), cwd, run_env,
                              cli=cli, cluster_home=ch, guard=guard)
         if p.returncode != 0:
@@ -145,7 +146,7 @@ class Claude(Vendor):
                 layout.home_dir())
             guard = _guard_for(full, env, cwd)
         run_env = session_env(env, ch, guard)
-        cli = harness.resolve_cli(self.cli, env.get("PATH"), run_env["PATH"])
+        cli = harness.resolve_cli(self.cli, env.get("PATH", os.defpath), run_env["PATH"])
         p = sessions._claude(argv, cwd, run_env, cli=cli, cluster_home=ch, guard=guard)
         if p.returncode != 0:
             raise self.classify((p.stderr + "\n" + p.stdout).strip(), p.returncode)

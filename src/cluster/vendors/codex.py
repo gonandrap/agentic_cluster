@@ -696,7 +696,7 @@ def fetch_catalog(users: Path, version: str, env: Mapping[str, str], *,
         ch = cluster_home if cluster_home is not None else layout.home_dir()
         rpc_env["PATH"] = os.pathsep.join(harness.safe_path(
             rpc_env.get("PATH", os.defpath), None, ch, harness.tmp_roots(env)))
-        cli_exe = harness.resolve_cli(CLI, env.get("PATH"), rpc_env["PATH"])
+        cli_exe = harness.resolve_cli(CLI, env.get("PATH", os.defpath), rpc_env["PATH"])
         with open(scratch / "codex.stderr", "ab") as stderr:
             rpc = Rpc([cli_exe, "app-server"], str(scratch), rpc_env, stderr)
         try:

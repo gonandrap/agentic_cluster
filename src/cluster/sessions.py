@@ -233,7 +233,7 @@ def _claude(args: Sequence[str], cwd: Path | str | None, env: Mapping[str, str],
     run_env = dict(env)
     filtered = os.pathsep.join(harness.safe_path(
         run_env.get("PATH", os.defpath), guard, ch, harness.tmp_roots(env)))
-    exe = cli or harness.resolve_cli("claude", env.get("PATH"), filtered)
+    exe = cli or harness.resolve_cli("claude", env.get("PATH", os.defpath), filtered)
     run_env["PATH"] = filtered
     argv = [exe, *args]
     prefix, unscoped = units.scope_prefix() if "--bg" in head else ([], None)

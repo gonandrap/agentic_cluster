@@ -338,8 +338,10 @@ def resolve_cli(cli: str, raw_path: str | None, filtered_path: str) -> str:
     resolves to the same file as `raw_path` (or when `cli` is absent from `raw_path`), else
     the absolute path resolved from `raw_path` before `safe_path` filtered it (so a test's
     fake CLI in a temp directory still runs without leaving that directory on the session's
-    PATH)."""
-    before = shutil.which(cli, path=raw_path)
+    PATH). When `raw_path` is None (an explicit env mapping omitting `PATH`), searches
+    `os.defpath` rather than the parent process's `os.environ["PATH"]`."""
+    search = os.defpath if raw_path is None else raw_path
+    before = shutil.which(cli, path=search)
     if before is None:
         return cli
     after = shutil.which(cli, path=filtered_path)
