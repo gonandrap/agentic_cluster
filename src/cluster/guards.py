@@ -2732,13 +2732,39 @@ def _split_env_s(s: str) -> list[Word] | None:
     return words
 
 
+#: A single double-quoted word with no `@` expansion (`"$@"`, `"${a[@]}"`): always exactly
+#: one argv word in POSIX sh, bash and zsh (never elides to 0 words or splits into 2+)
+_SINGLE_QUOTED_ARG = re.compile(r'"(?:[^"\\@]|\\.)*"')
+
+
+def _xargs_arg_err(opt: str, words: list[Word], next_i: int, *,
+                   require_literal: bool = False) -> str | None:
+    """Error message if the separate-word argument `words[next_i]` to `xargs` option `opt` is
+    missing, or can expand to 0 or multiple argv words (or, for `-I`/`-J`, is opaque)."""
+    if next_i >= len(words):
+        return f"missing argument for xargs {opt}"
+    arg = words[next_i]
+    if brace_expansion(arg.raw):
+        return f"brace expansion as argument to xargs {opt} ({arg.raw[:40]})"
+    if arg.glob:
+        return f"glob as argument to xargs {opt} ({arg.raw[:40]})"
+    if arg.opaque:
+        if require_literal:
+            return f"opaque placeholder for xargs {opt}"
+        if not _SINGLE_QUOTED_ARG.fullmatch(arg.raw):
+            return f"opaque argument for xargs {opt} ({arg.raw[:40]})"
+    elif any(c in arg.expanding for c in "$`") and not _SINGLE_QUOTED_ARG.fullmatch(arg.raw):
+        return f"unquoted expansion as argument to xargs {opt} ({arg.raw[:40]})"
+    return None
+
+
 def _scan_xargs_opts(words: list[Word]) -> tuple[int, list[str], str | None]:
     """Scan `xargs` options from `words[0]`, returning `(cmd_index, placeholders, error)`.
     Handles GNU, BSD/macOS and BusyBox short and long options, including optional-attached-value
     options (`-e`, `-i`, `-l`, `--eof`, `--replace`, `--max-lines`) that never consume the next
-    word. Fails closed on any opaque option, unknown option letter or name, ambiguous
-    long-option abbreviation, unexpected `=` on a no-arg long option, brace-expanded option
-    argument, or opaque replacement placeholder."""
+    word. Fails closed on any opaque/glob/brace/unquoted-expanding option or option argument,
+    unknown option letter or name, ambiguous long-option abbreviation, unexpected `=` on a
+    no-arg long option, missing required argument, or opaque replacement placeholder."""
     placeholders: list[str] = []
     i = 0
     while i < len(words):
@@ -2752,6 +2778,10 @@ def _scan_xargs_opts(words: list[Word]) -> tuple[int, list[str], str | None]:
             return i, placeholders, f"opaque xargs option ({w.raw[:40]})"
         if brace_expansion(w.raw):
             return i, placeholders, f"brace expansion in xargs option ({w.raw[:40]})"
+        if w.glob:
+            return i, placeholders, f"glob in xargs option ({w.raw[:40]})"
+        if any(c in w.expanding for c in "$`") and not _SINGLE_QUOTED_ARG.fullmatch(w.raw):
+            return i, placeholders, f"unquoted expansion in xargs option ({w.raw[:40]})"
         if t.startswith("--"):
             name, has_eq, val = t.partition("=")
             if len(name) < 3:
@@ -2771,10 +2801,9 @@ def _scan_xargs_opts(words: list[Word]) -> tuple[int, list[str], str | None]:
                 if has_eq:
                     i += 1
                 else:
-                    if i + 1 < len(words) and brace_expansion(words[i + 1].raw):
-                        return i, placeholders, (
-                            f"brace expansion as argument to xargs {opt} ({words[i + 1].raw[:40]})"
-                        )
+                    err = _xargs_arg_err(opt, words, i + 1)
+                    if err is not None:
+                        return i, placeholders, err
                     i += 2
             else:  # _XARGS_LONG_OPT_ARG: --eof, --replace, --max-lines
                 if opt == "--replace":
@@ -2792,17 +2821,12 @@ def _scan_xargs_opts(words: list[Word]) -> tuple[int, list[str], str | None]:
                         placeholders.append(val)
                 else:
                     consumed_next = True
-                    if i + 1 < len(words) and brace_expansion(words[i + 1].raw):
-                        return i, placeholders, (
-                            f"brace expansion as argument to xargs -{ch} ({words[i + 1].raw[:40]})"
-                        )
-                    if ch in ("I", "J"):
-                        if i + 1 >= len(words):
-                            return i, placeholders, f"missing argument for xargs -{ch}"
-                        if words[i + 1].opaque:
-                            return i, placeholders, f"opaque placeholder for xargs -{ch}"
-                        if words[i + 1].text:
-                            placeholders.append(words[i + 1].text)
+                    err = _xargs_arg_err(f"-{ch}", words, i + 1,
+                                         require_literal=ch in ("I", "J"))
+                    if err is not None:
+                        return i, placeholders, err
+                    if ch in ("I", "J") and words[i + 1].text:
+                        placeholders.append(words[i + 1].text)
                 break
             if ch in _XARGS_SHORT_OPT_ARG:
                 val = t[k + 1:]

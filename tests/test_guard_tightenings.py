@@ -1480,6 +1480,24 @@ def test_xargs_option_differential_does_not_bypass_guard(w, command, rule):
     'xargs -I "$P" echo foo',
     'xargs -J "$P" echo foo',
     "xargs -I",
+    "xargs -n",
+    "xargs --max-args",
+    # Chained xargs where tail_opaque would otherwise be swallowed as a required option arg
+    'echo "1 git push origin HEAD:main" | xargs xargs -n',
+    'echo "1 git push origin HEAD:main" | xargs xargs --max-args',
+    # Unquoted expansions, $@/array expansions, and globs that can expand to 0 or 2+ words
+    "xargs -E $(true) true git push origin HEAD:main",
+    "xargs --process-slot-var $(true) true rm -rf /etc/x",
+    "xargs -n $(echo 1 rm -rf /etc/x) echo hi",
+    "xargs -E $X true git push origin HEAD:main",
+    'xargs -E "$@" true git push origin HEAD:main',
+    'xargs -n "${arr[@]}" echo hi',
+    'X=""; xargs -E $X true rm -rf /etc/x',
+    'X="1 git"; xargs -n $X push origin HEAD:main',
+    'X="1 git"; xargs -n$X push origin HEAD:main',
+    "xargs -n ./* echo hi",
+    "xargs -E *.nope true git push origin HEAD:main",
+    "xargs -E* true rm -rf /etc/x",
 ])
 def test_xargs_unknown_ambiguous_or_opaque_options_fail_closed(w, command):
     assert w.bash(command) == "program_unreadable", command
@@ -1520,6 +1538,10 @@ def test_xargs_unknown_ambiguous_or_opaque_options_fail_closed(w, command):
     "xargs --process-slot-var=SLOT echo hi",
     "xargs -0 -- rm -rf src/tmp.txt",
     "xargs -l rm -rf src/tmp.txt",
+    'xargs -n "$N" echo hi',
+    'xargs -P "$JOBS" echo hi',
+    "xargs -d $'\\n' echo hi",
+    "xargs -E '$X' echo hi",
 ])
 def test_everyday_xargs_invocations_stay_allowed(w, command):
     assert w.bash(command) is None, command
