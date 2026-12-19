@@ -3428,34 +3428,49 @@ def _git_output_targets(sub: str, args: list[Word], home: str) -> list[Word]:
     """Write-target paths named by git output options before `--`:
     - `--output=<path>` and `--output <path>` on any git subcommand
     - `format-patch`: `-o <dir>`, `-o<dir>` (also bundled after boolean flags),
-      `--output-directory=<dir>`, `--output-directory <dir>`, and `.` when neither
-      an output directory nor `--stdout`/`-h`/`--help` is given
-    - `archive`: `-o <file>`, `-o<file>` (also bundled after boolean flags)"""
+      `--output-directory=<dir>` / `--output-directory <dir>` (and unambiguous `--o*`
+      abbreviations), plus `.` when neither an output directory nor an un-negated
+      `--stdout` (or `-h`/`--help`) is in effect
+    - `archive`: `-o <file>`, `-o<file>` (also bundled after boolean flags),
+      `--output=<file>` / `--output <file>` (and unambiguous `--o*` abbreviations)"""
     targets: list[Word] = []
     has_fp_dir = False
-    has_fp_no_write = False
+    fp_stdout = False
+    fp_help = False
     for k, w in enumerate(args):
         if w.text == "--":
             break
         nxt = args[k + 1] if k + 1 < len(args) else None
-        if sub == "format-patch" and w.text in ("--stdout", "-h", "--help"):
-            has_fp_no_write = True
+        if sub == "format-patch":
+            if w.text in ("-h", "--help"):
+                fp_help = True
+            elif w.text == "--stdout" and not brace_expansion(w.raw):
+                fp_stdout = True
+            elif OPAQUE in w.text:
+                fp_stdout = False
         variants, from_brace = _brace_words(w, home)
         for v in variants:
             t = v.text
-            if t == "--output":
+            name, sep, val = t.partition("=")
+            if sub == "format-patch" and name.startswith("--no-st") and _abbrev_of(
+                    name, ("--no-stdout",)):
+                fp_stdout = False
+            if t == "--output" or (
+                    sub == "archive" and not sep and _abbrev_of(name, ("--output",))):
                 if nxt is not None:
                     targets.extend(_brace_words(nxt, home)[0])
-            elif t.startswith("--output="):
-                targets.append(_opt_target(t[len("--output="):], w.raw, v.glob, from_brace, home))
-            elif sub == "format-patch" and t.startswith("--output-d"):
-                name, sep, val = t.partition("=")
-                if name == "--output-directory" or _abbrev_of(name, ("--output-directory",)):
-                    has_fp_dir = True
-                    if sep:
-                        targets.append(_opt_target(val, w.raw, v.glob, from_brace, home))
-                    elif nxt is not None:
-                        targets.extend(_brace_words(nxt, home)[0])
+            elif t.startswith("--output=") or (
+                    sub == "archive" and sep and _abbrev_of(name, ("--output",))):
+                targets.append(_opt_target(val, w.raw, v.glob, from_brace, home))
+            elif sub == "format-patch" and _abbrev_of(name, ("--output-directory",)):
+                if sep:
+                    if val:
+                        has_fp_dir = True
+                    targets.append(_opt_target(val, w.raw, v.glob, from_brace, home))
+                elif nxt is not None:
+                    if nxt.text:
+                        has_fp_dir = True
+                    targets.extend(_brace_words(nxt, home)[0])
             elif (sub in ("format-patch", "archive") and t.startswith("-")
                   and not t.startswith("--") and "o" in t[1:]):
                 letters = t[1:]
@@ -3463,14 +3478,16 @@ def _git_output_targets(sub: str, args: list[Word], home: str) -> list[Word]:
                 allowed = (_GIT_FORMAT_PATCH_SHORT_FLAGS if sub == "format-patch"
                            else _GIT_ARCHIVE_SHORT_FLAGS)
                 if set(letters[:idx]) <= allowed:
-                    if sub == "format-patch":
-                        has_fp_dir = True
                     rest = letters[idx + 1:]
                     if rest:
+                        if sub == "format-patch":
+                            has_fp_dir = True
                         targets.append(Word(rest, w.raw, v.glob))
                     elif nxt is not None:
+                        if sub == "format-patch" and nxt.text:
+                            has_fp_dir = True
                         targets.extend(_brace_words(nxt, home)[0])
-    if sub == "format-patch" and not has_fp_dir and not has_fp_no_write:
+    if sub == "format-patch" and not has_fp_dir and not fp_stdout and not fp_help:
         targets.append(Word(".", "."))
     return targets
 
