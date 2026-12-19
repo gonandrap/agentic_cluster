@@ -73,7 +73,7 @@ ALLOWED = [
     "busctl list", "busctl introspect a /b", "tmux ls", "tmux list-panes -a", "screen -ls",
     "grep -r kill src", "git log --grep=kill", "echo skill", "make test",
     # the word as a plain argument of a command the guard parses
-    "git commit -m 'kill the flaky test'", "npm run kill-port", "git log --grep=kill",
+    "git commit -m 'kill the flaky test'", "npm run test-kill-switch", "git log --grep=kill",
     "cat <<'EOF'\nkill the process\nEOF",
 ]
 

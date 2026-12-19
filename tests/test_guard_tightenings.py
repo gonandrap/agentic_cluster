@@ -1023,7 +1023,7 @@ def test_a_brace_neither_made_exactly_nor_proven_literal_is_refused(w, command):
 
 
 @pytest.mark.parametrize("command", [
-    "find . -name x -exec rm {} \\;", "xargs -I{} cp {} /tmp/", "awk '{print $1}' f",
+    "find . -name x -exec rm {} \\;", "awk '{print $1}' f",
     "jq '{a: .b}' f", 'python3 -c "d = {1, 2}"', "git log --format='%h {x}'",
     "sed 's/{/x/' f", "echo {1..3}", "echo {", "echo {a,b", "gh api repos/{owner}/{repo}",
     "echo $(echo {a,b})", "echo ${x}", 'echo "${x,,}"', "echo {a}", "echo {}"])
@@ -1504,15 +1504,13 @@ def test_xargs_unknown_ambiguous_or_opaque_options_fail_closed(w, command):
 
 
 @pytest.mark.parametrize("command", [
+    # non-replace everyday xargs invocations (replace-string options `-I`/`-J`/`-i`/`--replace`
+    # are refused under #173 A3/A4, tested in `test_guard_gaps.py`)
     "xargs",
     "xargs -0",
     "xargs -0 echo hi",
     "xargs -0r grep -l main",
     "xargs -0 -r -n 1 -P 4 grep -l main",
-    "xargs -I {} echo {}",
-    "xargs -I{} cp {} /tmp/",
-    "xargs -0I {} echo {}",
-    "xargs -J % cp % /tmp/",
     "xargs -n 1 echo hi",
     "xargs -P 4 echo hi",
     "xargs -L 1 echo hi",
@@ -1524,16 +1522,12 @@ def test_xargs_unknown_ambiguous_or_opaque_options_fail_closed(w, command):
     "xargs -l echo hi",
     "xargs -0l echo hi",
     "xargs -l1 echo hi",
-    "xargs -i{} echo {}",
-    "xargs -0i{} echo {}",
-    "xargs -iZ echo Z",
     "xargs -eEOF echo hi",
     "xargs -0e echo hi",
     "xargs -eI echo hi",
     "xargs --null --no-run-if-empty --open-tty echo hi",
     "xargs --max-args=1 --max-procs 4 --max-chars=1024 echo hi",
     "xargs --eof=EOF --max-lines=1 echo hi",
-    "xargs --replace={} echo {}",
     "xargs --process-slot-var SLOT echo hi",
     "xargs --process-slot-var=SLOT echo hi",
     "xargs -0 -- rm -rf src/tmp.txt",
