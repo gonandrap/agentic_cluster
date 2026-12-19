@@ -19,7 +19,7 @@ import shutil
 import sqlite3
 from pathlib import Path
 
-from . import clones, gitcmd, harness, layout, machines, prepush, sparse, vendors
+from . import clones, gitcmd, harness, integrity, layout, machines, prepush, sparse, vendors
 from .errors import VerbError
 from .orders import order_row
 
@@ -60,11 +60,12 @@ def add_task_worktree(conn: sqlite3.Connection, order_id: str, task_id: str, *,
     `origin/cluster/<id>`, trust it, and return its path. Idempotent."""
     cluster_id, default_branch, clone = _context(conn, order_id, home)
     branch = layout.task_branch(cluster_id, task_id, default_branch)
-    row = conn.execute("SELECT branch FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
-    recorded = row["branch"] if row is not None else None
-    if recorded and recorded != branch and recorded.startswith(f"{branch}-r") and (
-            layout.branch_task_id(recorded.rsplit("/", 1)[-1]) == task_id):
-        branch = recorded  # a reopened task's own `-r<n>` branch (design 3.11)
+    row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+    if row is not None:
+        integrity.verify_task(conn, row, home=home)
+        branch = integrity.validate_task_branch(
+            row["branch"], cluster_id, task_id, default_branch,
+            conn=conn, order_id=order_id)
     path = layout.task_worktree(cluster_id, task_id, home)
     prepush.ensure_guard(clone, home)
     gitcmd.run("worktree", "prune", cwd=clone)
