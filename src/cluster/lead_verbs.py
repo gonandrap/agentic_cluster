@@ -18,7 +18,18 @@ import re
 import sqlite3
 from typing import Any
 
-from . import CONTRACT, client_commands, events, graph, ids, machines, mailbox, questions, vendors
+from . import (
+    CONTRACT,
+    client_commands,
+    events,
+    graph,
+    ids,
+    integrity,
+    machines,
+    mailbox,
+    questions,
+    vendors,
+)
 from .errors import VerbError
 from .identity import Caller
 from .orders import order_row
@@ -61,9 +72,11 @@ def task_new(conn: sqlite3.Connection, caller: Caller, *, title: str, brief: str
 
     task_id = ids.new_task_id(order["cluster_id"], order["default_branch"], taken=taken)
     branch = ids.task_branch(order["cluster_id"], task_id)
+    seal = integrity.task_seal(task_id, order["order_id"], branch)
     conn.execute("INSERT INTO tasks (task_id, order_id, kind, title, brief, state, branch,"
-                 " created_at, updated_at) VALUES (?, ?, 'work', ?, ?, 'pending', ?, ?, ?)",
-                 (task_id, order["order_id"], title, brief, branch, now, now))
+                 " created_at, updated_at, seal) VALUES (?, ?, 'work', ?, ?, 'pending', ?, ?, ?,"
+                 " ?)",
+                 (task_id, order["order_id"], title, brief, branch, now, now, seal))
     events.append_for_order(conn, "task_state", order["order_id"], ts=now, task_id=task_id,
                             reason="created", pr=None, **{"from": None, "to": "pending"})
     edge_ids = graph.add_declared_task_deps(conn, task_id, depends_on, now=now)

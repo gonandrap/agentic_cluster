@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 import rows
 
-from cluster import db, doctor, harness, idempotency, orders, schema, sessions, vendors
+from cluster import db, doctor, harness, idempotency, layout, orders, schema, sessions, vendors
 from cluster import supervisor as sv
 from cluster.thin_client import orderfile
 from cluster.ui import snapshot
@@ -298,7 +298,7 @@ def test_a_session_takes_its_orders_vendor(conn):
 
 def test_a_session_of_a_vendor_not_available_is_lost_not_resumed(conn, unavailable):
     rows.order(conn, "o-1", "running", cluster_id="k-0000000a")
-    rows.session(conn, "s-1", "working", role="lead")
+    rows.session(conn, "s-1", "working", role="lead", cwd=str(layout.clone_dir("k-0000000a")))
     with db.write(conn):
         conn.execute("UPDATE sessions SET vendor = 'codex', claude_session_id = 'x'")
     d = sessions.reconcile_one(conn, "s-1", [], pidless_since={}, blocked_since={})
