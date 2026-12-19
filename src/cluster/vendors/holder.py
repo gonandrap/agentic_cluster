@@ -52,6 +52,12 @@ STOP_GRACE_S = 20.0
 GATE_DEADLINE_S = 8.0
 #: How long a pause is retried (a busy store) before it is left to the supervisor
 PAUSE_RETRY_S = 30.0
+#: Test-only env var (`<pid>` or `<pid>:<lstart>`): when set in a holder's environment, a
+#: daemon watchdog exits the holder and reaps its child if the test owner exits (or its start
+#: time changes) or the session directory disappears. Never set in production.
+TEST_OWNER_ENV = "PYTEST_HOLDER_OWNER"
+TEST_WATCHDOG_POLL_S = 0.2
+TEST_WATCHDOG_GRACE_S = 3.0
 
 
 class HolderError(Exception):
@@ -230,6 +236,102 @@ def start_time(pid: int) -> str | None:
     except (OSError, subprocess.SubprocessError):
         return None
     return p.stdout.strip() or None
+
+
+def _lstart(pid: int) -> tuple[str, str | None]:
+    """Read `ps -o lstart=` for `pid`: `('ok', text)`, `('gone', None)`, or `('err', None)`."""
+    try:
+        p = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True,
+                           text=True, timeout=5, env={"PATH": "/bin:/usr/bin", "LC_ALL": "C"})
+    except (OSError, subprocess.SubprocessError):
+        return "err", None
+    out = p.stdout.strip()
+    if out:
+        return "ok", out
+    return "gone", None
+
+
+def format_test_owner(pid: int | None = None) -> str:
+    """Format `TEST_OWNER_ENV` (`<pid>:<lstart>`, or `<pid>` when start time is unavailable)."""
+    p = os.getpid() if pid is None else pid
+    started = start_time(p)
+    return f"{p}:{started}" if started else str(p)
+
+
+def parse_test_owner(raw: str | None) -> tuple[int, str | None] | None:
+    """Parse `TEST_OWNER_ENV` (`<pid>` or `<pid>:<lstart>`); None when unset or invalid."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    pid_str, sep, started = text.partition(":")
+    if not pid_str.isdigit():
+        return None
+    pid = int(pid_str)
+    if pid <= 1 or pid == os.getpid():
+        return None
+    started_s = started.strip() if sep else ""
+    return pid, (started_s or None)
+
+
+def start_test_watchdog(
+    d: Path,
+    on_trigger: Callable[[], None],
+    on_force_kill: Callable[[], None],
+    *,
+    env: Mapping[str, str] | None = None,
+    poll_s: float = TEST_WATCHDOG_POLL_S,
+    force_grace_s: float = TEST_WATCHDOG_GRACE_S,
+) -> Callable[[], None]:
+    """Test-only self-exit watchdog. No-op when `TEST_OWNER_ENV` is unset or invalid.
+
+    When active, runs a daemon thread that monitors whether the recorded test owner PID is
+    still live (with matching start time when given) and whether session directory `d` still
+    exists. On trigger, invokes `on_trigger()` for graceful shutdown; if the holder does not
+    exit within `force_grace_s`, invokes `on_force_kill()` and exits the process immediately.
+    Returns a `stop()` callable to cancel the watchdog on normal shutdown.
+    """
+    parsed = parse_test_owner((os.environ if env is None else env).get(TEST_OWNER_ENV))
+    if parsed is None:
+        return lambda: None
+    owner_pid, owner_started = parsed
+    done = threading.Event()
+    lstart_every = max(1, int(round(5.0 / max(poll_s, 0.05))))
+
+    def _owner_dead(check_lstart: bool) -> bool:
+        from .. import procs
+
+        if not procs.alive(owner_pid):
+            return True
+        if owner_started is not None and check_lstart:
+            status, now_started = _lstart(owner_pid)
+            if status == "ok" and now_started != owner_started:
+                return True
+            if status == "gone" and not procs.alive(owner_pid):
+                return True
+        return False
+
+    def _watch() -> None:
+        ticks = 0
+        while not done.is_set():
+            if not d.is_dir() or _owner_dead(ticks % lstart_every == 0):
+                try:
+                    on_trigger()
+                except Exception:  # noqa: BLE001 - fall through to force kill if needed
+                    pass
+                if done.wait(max(force_grace_s, 0.1)):
+                    return
+                try:
+                    on_force_kill()
+                except Exception:  # noqa: BLE001 - always exit on watchdog timeout
+                    pass
+                os._exit(0)
+            ticks += 1
+            done.wait(poll_s)
+
+    threading.Thread(target=_watch, name="test-owner-watchdog", daemon=True).start()
+    return done.set
 
 
 def _group_live(pgid: int) -> bool:
