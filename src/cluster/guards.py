@@ -2147,6 +2147,15 @@ _GIT_EXEC_OPTS: dict[str, tuple[str, ...]] = {
 #: Boolean short flags that may precede `-o` in a bundled short-option word
 _GIT_FORMAT_PATCH_SHORT_FLAGS = frozenset("nNskpq")
 _GIT_ARCHIVE_SHORT_FLAGS = frozenset("lv0123456789")
+#: Long options of `git format-patch` that take no argument (cannot consume the next word)
+_GIT_FP_NO_ARG_LONG = frozenset({
+    "--stdout", "--no-stdout", "--numbered", "--no-numbered", "--signoff", "--no-signoff",
+    "--cover-letter", "--no-cover-letter", "--numbered-files", "--no-numbered-files",
+    "--keep-subject", "--no-keep-subject", "--binary", "--no-binary", "--zero-commit",
+    "--no-zero-commit", "--ignore-if-in-upstream", "--no-ignore-if-in-upstream",
+    "--no-stat", "--stat", "--quiet", "--no-quiet", "--progress", "--no-progress",
+    "--force-in-body-from", "--no-force-in-body-from", "--root",
+})
 MAX_DEPTH = 8
 _RESERVED = frozenset({"{", "}", "!", "if", "then", "else", "elif", "fi", "do", "done", "while",
                        "until", "function", "coproc", "[[", "]]", "for", "select", "case", "in",
@@ -3424,69 +3433,91 @@ def _opt_target(val: str, raw: str, glob: bool, from_brace: bool, home: str) -> 
     return Word(val, raw, glob)
 
 
+def _is_fp_no_arg(t: str) -> bool:
+    """`t` cannot consume the next word as a `git format-patch` option value"""
+    if not t.startswith("-") or "=" in t or t in _GIT_FP_NO_ARG_LONG:
+        return True
+    if not t.startswith("--") and len(t) >= 2:
+        rest = t[1:]
+        return rest.isdigit() or set(rest) <= _GIT_FORMAT_PATCH_SHORT_FLAGS
+    return False
+
+
 def _git_output_targets(sub: str, args: list[Word], home: str) -> list[Word]:
-    """Write-target paths named by git output options before `--`:
+    """Write-target paths named by git output options:
     - `--output=<path>` and `--output <path>` on any git subcommand
     - `format-patch`: `-o <dir>`, `-o<dir>` (also bundled after boolean flags),
       `--output-directory=<dir>` / `--output-directory <dir>` (and unambiguous `--o*`
       abbreviations), plus `.` when neither an output directory nor an un-negated
-      `--stdout` (or `-h`/`--help`) is in effect
+      `--stdout` (or `-h`/`--help`) is unambiguously in effect
     - `archive`: `-o <file>`, `-o<file>` (also bundled after boolean flags),
-      `--output=<file>` / `--output <file>` (and unambiguous `--o*` abbreviations)"""
+      `--output=<file>` / `--output <file>` (and unambiguous `--o*` abbreviations)
+    Brace-expanded words are flattened into the argv sequence first so `{--output,path}` and
+    `{-o,dir}` pair option and target as the shell does. Option scanning never breaks on `--`
+    so a value-taking option (`--prefix --`, `--to --`) cannot hide a later `-o`/`--output`;
+    exemptions from `format-patch`'s default `.` target require no prior `--` and no
+    preceding option that may consume the word as its value."""
+    flat: list[tuple[Word, bool]] = []
+    for w in args:
+        variants, from_brace = _brace_words(w, home)
+        for v in variants:
+            flat.append((v, from_brace))
+
     targets: list[Word] = []
     has_fp_dir = False
     fp_stdout = False
     fp_help = False
-    for k, w in enumerate(args):
-        if w.text == "--":
-            break
-        nxt = args[k + 1] if k + 1 < len(args) else None
+    seen_dd = False
+    prev_may_take_val = False
+    for k, (v, from_brace) in enumerate(flat):
+        t = v.text
+        nxt = flat[k + 1][0] if k + 1 < len(flat) else None
+        trusted_opt = not seen_dd and not prev_may_take_val and not from_brace
+        name, sep, val = t.partition("=")
         if sub == "format-patch":
-            if w.text in ("-h", "--help"):
+            if t == "--":
+                seen_dd = True
+            elif trusted_opt and t in ("-h", "--help"):
                 fp_help = True
-            elif w.text == "--stdout" and not brace_expansion(w.raw):
+            elif trusted_opt and t == "--stdout":
                 fp_stdout = True
-            elif OPAQUE in w.text:
+            elif OPAQUE in t or (
+                    name.startswith("--no-st") and _abbrev_of(name, ("--no-stdout",))):
                 fp_stdout = False
-        variants, from_brace = _brace_words(w, home)
-        for v in variants:
-            t = v.text
-            name, sep, val = t.partition("=")
-            if sub == "format-patch" and name.startswith("--no-st") and _abbrev_of(
-                    name, ("--no-stdout",)):
-                fp_stdout = False
-            if t == "--output" or (
-                    sub == "archive" and not sep and _abbrev_of(name, ("--output",))):
-                if nxt is not None:
-                    targets.extend(_brace_words(nxt, home)[0])
-            elif t.startswith("--output=") or (
-                    sub == "archive" and sep and _abbrev_of(name, ("--output",))):
-                targets.append(_opt_target(val, w.raw, v.glob, from_brace, home))
-            elif sub == "format-patch" and _abbrev_of(name, ("--output-directory",)):
-                if sep:
-                    if val:
+        if t == "--output" or (
+                sub == "archive" and not sep and _abbrev_of(name, ("--output",))):
+            if nxt is not None:
+                targets.append(nxt)
+        elif t.startswith("--output=") or (
+                sub == "archive" and sep and _abbrev_of(name, ("--output",))):
+            targets.append(_opt_target(val, v.raw, v.glob, from_brace, home))
+        elif sub == "format-patch" and _abbrev_of(name, ("--output-directory",)):
+            if sep:
+                if trusted_opt and val:
+                    has_fp_dir = True
+                targets.append(_opt_target(val, v.raw, v.glob, from_brace, home))
+            elif nxt is not None:
+                if trusted_opt and nxt.text:
+                    has_fp_dir = True
+                targets.append(nxt)
+        elif (sub in ("format-patch", "archive") and t.startswith("-")
+              and not t.startswith("--") and "o" in t[1:]):
+            letters = t[1:]
+            idx = letters.index("o")
+            allowed = (_GIT_FORMAT_PATCH_SHORT_FLAGS if sub == "format-patch"
+                       else _GIT_ARCHIVE_SHORT_FLAGS)
+            if set(letters[:idx]) <= allowed:
+                rest = letters[idx + 1:]
+                if rest:
+                    if sub == "format-patch" and trusted_opt:
                         has_fp_dir = True
-                    targets.append(_opt_target(val, w.raw, v.glob, from_brace, home))
+                    targets.append(Word(rest, v.raw, v.glob))
                 elif nxt is not None:
-                    if nxt.text:
+                    if sub == "format-patch" and trusted_opt and nxt.text:
                         has_fp_dir = True
-                    targets.extend(_brace_words(nxt, home)[0])
-            elif (sub in ("format-patch", "archive") and t.startswith("-")
-                  and not t.startswith("--") and "o" in t[1:]):
-                letters = t[1:]
-                idx = letters.index("o")
-                allowed = (_GIT_FORMAT_PATCH_SHORT_FLAGS if sub == "format-patch"
-                           else _GIT_ARCHIVE_SHORT_FLAGS)
-                if set(letters[:idx]) <= allowed:
-                    rest = letters[idx + 1:]
-                    if rest:
-                        if sub == "format-patch":
-                            has_fp_dir = True
-                        targets.append(Word(rest, w.raw, v.glob))
-                    elif nxt is not None:
-                        if sub == "format-patch" and nxt.text:
-                            has_fp_dir = True
-                        targets.extend(_brace_words(nxt, home)[0])
+                    targets.append(nxt)
+        if sub == "format-patch":
+            prev_may_take_val = not _is_fp_no_arg(t)
     if sub == "format-patch" and not has_fp_dir and not fp_stdout and not fp_help:
         targets.append(Word(".", "."))
     return targets
