@@ -64,9 +64,10 @@ Refused, for every tool call of every cluster session (subagents included):
   NFC-normalised (`.Claude`, `GIT`); never in the checks that allow (the session's own tree,
   its write area), so folding only ever refuses more.
 - Git as a writer: the pathspecs of `git mv`, `checkout`, `restore` and `rm` (not `--cached`)
-  are write targets; `git apply` / `am` and `patch` on a line naming a guarded path are
-  refused; `git update-index`, `read-tree`, `checkout-index`, `hash-object -w`, `--git-dir`
-  and `--work-tree` are refused outright.
+  and the output-path options (`--output`, `format-patch -o`/`--output-directory`,
+  `archive -o`) are write targets; `git apply` / `am` and `patch` on a line naming a guarded
+  path are refused; `git update-index`, `read-tree`, `checkout-index`, `hash-object -w`,
+  `--git-dir` and `--work-tree` are refused outright.
 - Aliases: sessions define none (`alias x=...`, `shopt -s expand_aliases`).
 - Generated code: a shell, `source` or `.` reading a pipe, or `eval` / `bash -c` / a program
   word fed by a substitution, runs only what literal printers produce (`echo`, `printf`, `cat`
@@ -2143,6 +2144,18 @@ _GIT_EXEC_OPTS: dict[str, tuple[str, ...]] = {
     "archive": ("--exec",), "send-email": ("--to-cmd", "--cc-cmd", "--header-cmd",
                                            "--smtp-server"),
 }
+#: Boolean short flags that may precede `-o` in a bundled short-option word
+_GIT_FORMAT_PATCH_SHORT_FLAGS = frozenset("nNskpq")
+_GIT_ARCHIVE_SHORT_FLAGS = frozenset("lv0123456789")
+#: Long options of `git format-patch` that take no argument (cannot consume the next word)
+_GIT_FP_NO_ARG_LONG = frozenset({
+    "--stdout", "--no-stdout", "--numbered", "--no-numbered", "--signoff", "--no-signoff",
+    "--cover-letter", "--no-cover-letter", "--numbered-files", "--no-numbered-files",
+    "--keep-subject", "--no-keep-subject", "--binary", "--no-binary", "--zero-commit",
+    "--no-zero-commit", "--ignore-if-in-upstream", "--no-ignore-if-in-upstream",
+    "--no-stat", "--stat", "--quiet", "--no-quiet", "--progress", "--no-progress",
+    "--force-in-body-from", "--no-force-in-body-from", "--root",
+})
 MAX_DEPTH = 8
 _RESERVED = frozenset({"{", "}", "!", "if", "then", "else", "elif", "fi", "do", "done", "while",
                        "until", "function", "coproc", "[[", "]]", "for", "select", "case", "in",
@@ -3400,6 +3413,129 @@ def _option_values(args: list[Word], names: tuple[str, ...]) -> list[Word]:
             elif not n.startswith("--") and t.startswith(n) and len(t) > len(n):
                 out.append(Word(t[len(n):], w.raw))
     return out
+
+
+def _brace_words(w: Word, home: str) -> tuple[list[Word], bool]:
+    """`w` expanded as brace words (with `~` read after braces), or `[w]` when plain or
+    unexpandable (`w.text` already holds `OPAQUE`)"""
+    if not brace_expansion(w.raw):
+        return [w], False
+    paths = _brace_paths(Word(w.raw, w.raw, w.glob), home)
+    if paths is None:
+        return [w], False
+    return [Word(p, w.raw, w.glob or any(c in p for c in "*?[")) for p in paths], True
+
+
+def _opt_target(val: str, raw: str, glob: bool, from_brace: bool, home: str) -> Word:
+    if from_brace:
+        expanded = _tilde(val, home)
+        val = OPAQUE if expanded is None else expanded
+    return Word(val, raw, glob)
+
+
+def _is_fp_no_arg(t: str) -> bool:
+    """`t` cannot consume the next word as a `git format-patch` option value"""
+    if not t.startswith("-") or "=" in t or t in _GIT_FP_NO_ARG_LONG:
+        return True
+    if not t.startswith("--") and len(t) >= 2:
+        rest = t[1:]
+        return rest.isdigit() or set(rest) <= _GIT_FORMAT_PATCH_SHORT_FLAGS
+    return False
+
+
+def _git_output_targets(sub: str, args: list[Word], home: str) -> list[Word]:
+    """Write-target paths named by git output options:
+    - `--output=<path>` and `--output <path>` on any git subcommand
+    - `format-patch`: `-o <dir>`, `-o<dir>` (also bundled after boolean flags),
+      `--output-directory=<dir>` / `--output-directory <dir>` (and unambiguous `--o*`
+      abbreviations), plus `.` when neither an output directory nor an un-negated
+      `--stdout` (or `-h`/`--help`) is unambiguously in effect
+    - `archive`: `-o <file>`, `-o<file>` (also bundled after boolean flags),
+      `--output=<file>` / `--output <file>` (and unambiguous `--o*` abbreviations)
+    Brace-expanded words are flattened into the argv sequence first so `{--output,path}` and
+    `{-o,dir}` pair option and target as the shell does. Option scanning never breaks on `--`
+    so a value-taking option (`--prefix --`, `--to --`) cannot hide a later `-o`/`--output`;
+    exemptions from `format-patch`'s default `.` target require no prior `--` and no
+    preceding option that may consume the word as its value."""
+    flat: list[tuple[Word, bool]] = []
+    for w in args:
+        variants, from_brace = _brace_words(w, home)
+        for v in variants:
+            flat.append((v, from_brace))
+
+    targets: list[Word] = []
+    has_fp_dir = False
+    fp_stdout = False
+    fp_help = False
+    seen_dd = False
+    prev_may_take_val = False
+    for k, (v, from_brace) in enumerate(flat):
+        t = v.text
+        nxt = flat[k + 1][0] if k + 1 < len(flat) else None
+        trusted_opt = not seen_dd and not prev_may_take_val and not from_brace
+        name, sep, val = t.partition("=")
+        if sub == "format-patch":
+            if t == "--":
+                seen_dd = True
+            elif trusted_opt and t in ("-h", "--help"):
+                fp_help = True
+            elif trusted_opt and t == "--stdout":
+                fp_stdout = True
+            elif OPAQUE in t:
+                fp_stdout = False
+                has_fp_dir = False
+            elif name.startswith("--no-st") and _abbrev_of(name, ("--no-stdout",)):
+                fp_stdout = False
+            elif name.startswith("--no-o") and _abbrev_of(name, ("--no-output-directory",)):
+                has_fp_dir = False
+        if t == "--output" or (
+                sub == "archive" and not sep and _abbrev_of(name, ("--output",))):
+            if nxt is not None:
+                targets.append(nxt)
+        elif t.startswith("--output=") or (
+                sub == "archive" and sep and _abbrev_of(name, ("--output",))):
+            targets.append(_opt_target(val, v.raw, v.glob, from_brace, home))
+        elif sub == "format-patch" and _abbrev_of(name, ("--output-directory",)):
+            if sep:
+                if not val:
+                    has_fp_dir = False
+                elif trusted_opt:
+                    has_fp_dir = True
+                targets.append(_opt_target(val, v.raw, v.glob, from_brace, home))
+            elif nxt is not None:
+                if not nxt.text:
+                    has_fp_dir = False
+                elif trusted_opt:
+                    has_fp_dir = True
+                targets.append(nxt)
+            else:
+                has_fp_dir = False
+        elif (sub in ("format-patch", "archive") and t.startswith("-")
+              and not t.startswith("--") and "o" in t[1:]):
+            letters = t[1:]
+            idx = letters.index("o")
+            allowed = (_GIT_FORMAT_PATCH_SHORT_FLAGS if sub == "format-patch"
+                       else _GIT_ARCHIVE_SHORT_FLAGS)
+            if set(letters[:idx]) <= allowed:
+                rest = letters[idx + 1:]
+                if rest:
+                    if sub == "format-patch" and trusted_opt:
+                        has_fp_dir = True
+                    targets.append(Word(rest, v.raw, v.glob))
+                elif nxt is not None:
+                    if sub == "format-patch":
+                        if not nxt.text:
+                            has_fp_dir = False
+                        elif trusted_opt:
+                            has_fp_dir = True
+                    targets.append(nxt)
+                elif sub == "format-patch":
+                    has_fp_dir = False
+        if sub == "format-patch":
+            prev_may_take_val = not _is_fp_no_arg(t)
+    if sub == "format-patch" and not has_fp_dir and not fp_stdout and not fp_help:
+        targets.append(Word(".", "."))
+    return targets
 
 
 class _Checker:
@@ -5143,13 +5279,21 @@ class _Checker:
         return None
 
     def git_writes(self, sub: str, args: list[Word], here: str) -> Refusal | None:
-        """Files git writes for the session: the pathspecs of mv, checkout, restore and rm are
-        write targets; a patch applied (apply, am) is refused when the line names a guarded
-        path; the index and object plumbing that writes files from blobs is refused"""
+        """Files git writes for the session: output-path options (`--output`,
+        `format-patch -o`/`--output-directory`, `archive -o`) and the pathspecs of mv,
+        checkout, restore and rm are write targets; a patch applied (apply, am) is refused
+        when the line names a guarded path; the index and object plumbing that writes files
+        from blobs is refused"""
         texts = [w.text for w in args]
         if sub in ("update-index", "read-tree", "checkout-index") or (
                 sub == "hash-object" and "-w" in texts):
             return Refusal("git_index_write", f"git {sub}")
+        for w in _git_output_targets(sub, args, self.ctx.home):
+            refusal = self.write_target(w, here)
+            if refusal:
+                return refusal
+            if OPAQUE in _resolve(w.text, here):
+                return Refusal("path_unreadable", w.raw)
         if sub in ("apply", "am") and "--check" not in texts and "--stat" not in texts:
             if _GUARDED_PATHS.search(self.top_src):
                 return Refusal("path_unreadable", f"git {sub} on a line naming a guarded path")
