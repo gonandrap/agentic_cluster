@@ -1125,7 +1125,7 @@ def test_multihome_launchd_dry_run_plans_bootout_bootstrap_without_side_effects(
 
     # 2. Restart-only dry-run (target already installed, stale service -> plans kickstart -k only)
     host.calls.clear()
-    host.services["com.jarvis.cluster-node-supervisor"]["commit"] = OLD
+    host.services["com.jarvis.cluster-node-supervisor"]["commit"] = "0" * 40
     r2 = upgrade.upgrade(
         upgrade.Options(to=OLD, dry_run=True, poll_s=5),
         host,
@@ -1137,6 +1137,10 @@ def test_multihome_launchd_dry_run_plans_bootout_bootstrap_without_side_effects(
         launch_agents_dir=env["agents"],
         uid=UID,
     )
-    assert r2["ok"] is True and r2["dry_run"] is True
+    assert r2["ok"] is True and r2["dry_run"] is True and "schema_checked" not in r2
+    assert r2["plan"] == [f"launchctl kickstart -k gui/{UID}/com.jarvis.cluster-node-supervisor"]
+    assert not any("bootout" in c or "bootstrap" in c for c in r2["plan"])
+    assert (f"would run: launchctl kickstart -k gui/{UID}/com.jarvis.cluster-node-supervisor"
+            in upgrade.render(r2))
     assert not any(c[:2] in (["launchctl", "bootout"], ["launchctl", "bootstrap"],
                              ["launchctl", "kickstart"]) for c in host.calls)
