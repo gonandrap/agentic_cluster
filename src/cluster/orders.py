@@ -4,11 +4,12 @@
 import json
 import re
 import sqlite3
+import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import CONTRACT, db, events, harness, home, idempotency, ids, machines, vendors
+from . import CONTRACT, db, events, harness, home, idempotency, ids, machines, pushtree, vendors
 from .errors import VerbError
 
 MAX_BRIEF_BYTES = 64 * 1024
@@ -25,7 +26,7 @@ class PushArgs:
     """A push's arguments after normalisation; their canonical JSON is the order's args_hash.
     `vendor` is in it only when it is not the default, and `role_models` / `role_efforts` only
     when they name a role, so a push from before they existed (or one that leaves the flags
-    out) hashes as it always did"""
+    out) hashes as it always did. `local_tests` likewise is in it only when it is True"""
 
     order_id: str
     project: str
@@ -49,6 +50,7 @@ class PushArgs:
     validation_contract: str = harness.DEFAULT_VALIDATION_CONTRACT
     experiment_id: str | None = None
     base_sha: str | None = None
+    local_tests: bool = False
 
     def hashed(self) -> dict[str, Any]:
         """The arguments the hash covers"""
@@ -63,6 +65,8 @@ class PushArgs:
         for key in ("experiment_id", "base_sha"):
             if args[key] is None:
                 del args[key]
+        if not args["local_tests"]:
+            del args["local_tests"]
         return args
 
     def digest(self) -> str:
@@ -105,7 +109,8 @@ def normalise(*, order_id: str, project: str, repo: str, default_branch: str, ti
               role_subclusters: dict[str, bool] | None = None,
               validation_contract: str | None = None,
               experiment_id: str | None = None,
-              base_sha: str | None = None) -> PushArgs:
+              base_sha: str | None = None,
+              local_tests: bool = False) -> PushArgs:
     """Normalised push arguments; the brief is already resolved to its content. No vendor:
     the default; an empty or blank one is kept, and refused (`bad_args`). `role_models`,
     `role_efforts` and `role_subclusters` map a role to its overrides (checked by `_invalid`)"""
@@ -124,7 +129,8 @@ def normalise(*, order_id: str, project: str, repo: str, default_branch: str, ti
                                          if validation_contract is None
                                          else validation_contract.strip()),
                     experiment_id=None if experiment_id is None else experiment_id.strip(),
-                    base_sha=None if base_sha is None else base_sha.strip())
+                    base_sha=None if base_sha is None else base_sha.strip(),
+                    local_tests=bool(local_tests))
 
 
 def _invalid(a: PushArgs) -> tuple[str, str] | None:
@@ -146,6 +152,8 @@ def _invalid(a: PushArgs) -> tuple[str, str] | None:
         return "bad_args", "--pr must be a positive number"
     if a.ci_timeout_min <= 0:
         return "bad_args", "--ci-timeout must be positive"
+    if a.local_tests and not a.test_cmd:
+        return "bad_args", "--local-tests requires --test-cmd"
     if not a.ci_checks and not a.test_cmd:
         return "no_ci", "neither --ci-check nor --test-cmd"
     if a.order_id in a.depends_on:
@@ -311,6 +319,8 @@ def push(conn: sqlite3.Connection, a: PushArgs, now: float | None = None) -> dic
     The key is the order id. An accepted order: same arguments replay it, others are
     `order_id_reused`. A rejected push is stored too: the identical retry replays the
     rejection without a new event; a corrected push under the same id is evaluated afresh.
+    An agy order whose repository tracks agy's own roots is refused `vendor_files_in_tree`
+    (`pushtree`), not stored: a retry after they are removed is evaluated afresh.
     """
     ts = db.now() if now is None else now
     digest = a.digest()
@@ -322,6 +332,7 @@ def push(conn: sqlite3.Connection, a: PushArgs, now: float | None = None) -> dic
                 harness.bundle_dir(home.cluster_home(), a.bundle or harness.DEFAULT_REF))
         except harness.BundleError as exc:
             bundle_problems = exc.errors
+    tree = _tree_check(conn, a, digest)
     refusal: VerbError | None = None
     cluster_id = ""
     with db.write(conn):
@@ -346,6 +357,13 @@ def push(conn: sqlite3.Connection, a: PushArgs, now: float | None = None) -> dic
                    or _against_store(conn, a))
         if problem is not None:
             refusal = _store_rejection(conn, a, digest, *problem, ts=ts)
+        elif tree is not None and tree.roots:
+            # not stored: the same push once the repository no longer tracks them is accepted
+            events.append(conn, "rejected", project=a.project, order_id=a.order_id,
+                          reason="vendor_files_in_tree", ts=ts)
+            refusal = VerbError("vendor_files_in_tree", order_id=a.order_id,
+                                vendor=a.vendor, paths=tree.roots, files=tree.files,
+                                detail=tree.refusal_detail(a.vendor))
         else:
             cluster_id = ids.new_cluster_id(
                 a.default_branch, taken=lambda cid: conn.execute(
@@ -354,6 +372,23 @@ def push(conn: sqlite3.Connection, a: PushArgs, now: float | None = None) -> dic
     if refusal is not None:
         raise refusal
     return accepted(a.order_id, cluster_id)
+
+
+def _tree_check(conn: sqlite3.Connection, a: PushArgs, digest: str
+                ) -> pushtree.TreeCheck | None:
+    """The repository's tracked own roots of the order's vendor (`pushtree`), read before the
+    store is locked; None for a vendor not checked, a push refused anyway without the store,
+    or the replay of an order already pushed. A check that cannot run is a warning on stderr:
+    the push goes on (the agy holder still checks the tree at start)"""
+    if a.vendor not in pushtree.VENDORS or _invalid(a) is not None:
+        return None
+    if conn.execute("SELECT 1 FROM orders WHERE order_id = ? AND args_hash = ?",
+                    (a.order_id, digest)).fetchone() is not None:
+        return None
+    tree = pushtree.own_roots_check(a.vendor, a.repo, a.default_branch, a.base_sha)
+    if tree.skipped:
+        print(tree.warning(a.vendor), file=sys.stderr)
+    return tree
 
 
 def _against_store(conn: sqlite3.Connection, a: PushArgs) -> tuple[str, str] | None:
@@ -389,6 +424,10 @@ def _insert(conn: sqlite3.Connection, a: PushArgs, cluster_id: str, digest: str,
          json.dumps(a.role_subclusters, sort_keys=True) if a.role_subclusters else None,
          None if a.validation_contract == harness.DEFAULT_VALIDATION_CONTRACT
          else a.validation_contract, a.experiment_id, a.base_sha))
+    if a.local_tests:  # in the insert's write, as `queue.set_local_tests` stores it
+        from . import queuestate  # queuestate -> clones -> orders: imported here, not at the top
+
+        queuestate.put(conn, queuestate.key(a.order_id, "local_tests"), True)
     envelope = {"project": a.project, "order_id": a.order_id, "cluster_id": cluster_id, "ts": ts}
     events.append(conn, "accepted", state="held", **envelope)
     for dep in a.depends_on:

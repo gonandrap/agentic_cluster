@@ -93,7 +93,7 @@ def _push(conn: sqlite3.Connection, a: argparse.Namespace) -> dict[str, Any]:
         role_models=_per_role("--role-model", a.role_model),
         role_efforts=_per_role("--role-effort", a.role_effort),
         role_subclusters=_per_role_bool("--role-subcluster", a.role_subcluster),
-        validation_contract=a.validation_contract)
+        validation_contract=a.validation_contract, local_tests=a.local_tests)
     return orders.push(conn, args)
 
 
@@ -159,6 +159,8 @@ def _push_parser() -> Parser:
                    help="validation contract (default outer_owns_review)")
     p.add_argument("--ci-check", action="append", help="a required check name; repeatable")
     p.add_argument("--test-cmd")
+    p.add_argument("--local-tests", action="store_true",
+                   help="run --test-cmd on the supervisor's machine (needs --test-cmd)")
     p.add_argument("--ci-timeout", type=_int(1, 7 * 24 * 60), help="minutes, default 45")
     p.add_argument("--bundle", help="name@version")
     p.add_argument("--vendor", help="the CLI every session runs on (default claude)")
