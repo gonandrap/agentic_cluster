@@ -346,9 +346,12 @@ def test_compose_invariants(role, monkeypatch):
         c = ctx(role)
         command = (f"cluster hook --home {CLUSTER_HOME} --session {c.session_id} --role {role}"
                    f" --branch {c.branch} --user-home {c.home} --config-dir {c.home}/.claude")
+        wait = harness.swap_wait(CLUSTER_HOME)  # waits out an upgrade's swap
         if event == "PreToolUse":  # allows on ALLOW_EXIT only, fails closed otherwise
-            command = harness.fail_closed(command, "cluster", CLUSTER_HOME)
-        command = harness.swap_wait(CLUSTER_HOME) + command  # waits out an upgrade's swap
+            command = harness.fail_closed(command, "cluster", CLUSTER_HOME, wait=wait)
+            assert "cluster hook" not in command
+        else:
+            command = wait + command
         assert groups == [{"hooks": [{"type": "command", "command": command}]}], event
     assert "matcher" not in s["hooks"]["PreToolUse"][0]  # every tool: Bash, writes, mcp__*
     assert s["permissions"]["defaultMode"] == m["permission_mode"]
