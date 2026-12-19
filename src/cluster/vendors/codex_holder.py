@@ -64,6 +64,7 @@ import json
 import os
 import queue
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
@@ -633,6 +634,7 @@ class Holder(holder.Base):
     def verify(self) -> None:
         """The installed Codex must have passed the self-test (`codex_selftest.verify`, which
         runs it the first time a version is seen); else `codex_unverified`, which pauses"""
+        from .. import guards
         from . import codex_selftest
 
         env = dict(os.environ)
@@ -644,6 +646,12 @@ class Holder(holder.Base):
             for name in harness.GUARD_FLAGS.values():
                 env.pop(name, None)
             env.update(harness.guard_inputs(guard))
+        ctx = guards.context(codex.gate_env(self.spec), self.spec.get("cwd"))
+        env["PATH"] = os.pathsep.join(harness.safe_path(
+            env.get("PATH", os.defpath), ctx, self.spec["cluster_home"],
+            harness.tmp_roots(os.environ)))
+        if not env["PATH"] or shutil.which(codex.CLI, path=env["PATH"]) is None:
+            raise Failure("cli_missing", f"{codex.CLI} is not on safe PATH")
         try:
             version, why = codex_selftest.verify(env, Path(self.spec["cluster_home"]))
         except holder.HolderError as e:
@@ -689,6 +697,8 @@ class Holder(holder.Base):
         self.hooks_start = len(self._hook_entries())
         env = app_server_env(s, home)
         env[holder.MARK_ENV] = self.mark
+        if not env["PATH"] or shutil.which(codex.CLI, path=env["PATH"]) is None:
+            raise Failure("cli_missing", f"{codex.CLI} is not on safe PATH")
         self._check_setup_stop("setup")
         with open(self.d / "codex.stderr", "ab") as stderr:
             self.rpc = Rpc([codex.CLI, "app-server"], str(s["cwd"]), env, stderr)
