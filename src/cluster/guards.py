@@ -3481,9 +3481,13 @@ def _git_output_targets(sub: str, args: list[Word], home: str) -> list[Word]:
                 fp_help = True
             elif trusted_opt and t == "--stdout":
                 fp_stdout = True
-            elif OPAQUE in t or (
-                    name.startswith("--no-st") and _abbrev_of(name, ("--no-stdout",))):
+            elif OPAQUE in t:
                 fp_stdout = False
+                has_fp_dir = False
+            elif name.startswith("--no-st") and _abbrev_of(name, ("--no-stdout",)):
+                fp_stdout = False
+            elif name.startswith("--no-o") and _abbrev_of(name, ("--no-output-directory",)):
+                has_fp_dir = False
         if t == "--output" or (
                 sub == "archive" and not sep and _abbrev_of(name, ("--output",))):
             if nxt is not None:
