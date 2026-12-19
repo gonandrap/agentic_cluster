@@ -1156,3 +1156,151 @@ def test_push_with_local_tests_enables_the_queue_switch_in_the_insert_write(conn
     assert refused.value.payload()["error"] == "bad_args"
     assert refused.value.payload()["detail"] == "--local-tests requires --test-cmd"
     assert qs.get(conn, qs.key("o-bad", "local_tests")) is None
+
+
+# -- finishing with zero commits ahead of the default branch (issue 187) -----------------------
+
+
+@pytest.mark.parametrize("main_advanced", [False, True])
+def test_finishing_with_no_commits_ahead_ends_cancelled_no_change(w, main_advanced):
+    branch_before = w.head(BRANCH)
+    assert branch_before is not None
+    if main_advanced:
+        w.commit(DEFAULT, {"upstream.txt": "moved ahead\n"})
+    qs.store(w.conn, qs.key(OID, "resync_at"), w.now - 10)
+    qs.store(w.conn, qs.key(OID, "main_pr_intent"), {"action": "create", "at": w.now - 10})
+    complete(w)
+
+    r = w.tick()
+    assert (w.order()["state"], w.order()["reason"]) == ("cancelled", "no_change")
+    assert w.order()["main_pr"] is None
+    assert r.state == "cancelled" and r.error is None
+    assert any("no_change" in a for a in r.actions)
+    assert w.head(BRANCH) == branch_before  # never synthesized an empty --no-ff merge commit
+    creates = [c for c in w.gh.calls() if c["argv"][:2] == ["pr", "create"]]
+    assert creates == []
+    assert w.events("queue_error") == []
+    [ev] = [e for e in w.events("cluster_state") if e.get("to") == "cancelled"]
+    assert (ev["from"], ev["to"], ev["reason"]) == ("finishing", "cancelled", "no_change")
+    assert qs.get(w.conn, qs.key(OID, "main_pr_intent")) is None
+    assert qs.get(w.conn, qs.key(OID, "resync_at")) is None
+    assert any("no_change" in m and "no PR was opened" in m for m in w.messages())
+
+    # terminal and loop-free: later ticks do nothing
+    calls_before = len(w.gh.calls())
+    r2 = w.tick()
+    assert r2.state == "cancelled" and r2.error is None and r2.actions == []
+    assert len(w.gh.calls()) == calls_before
+
+
+def test_finishing_cancels_no_change_when_sync_main_fetches_absorbed_commits(w, monkeypatch):
+    w.work("t-00000001", {"one.txt": "1\n"})
+    w.drive(w.integrated("t-00000001"))
+    tip = w.head(BRANCH)
+    assert tip is not None
+    complete(w)
+
+    real_sync = mainsync.sync_main
+
+    def sync_after_default_absorbs(ctx, *, force):
+        # Default branch fast-forwards to include the cluster branch between initial fetch and
+        # sync_main's fetch.
+        git("--git-dir", str(w.bare), "update-ref", f"refs/heads/{DEFAULT}", tip)
+        return real_sync(ctx, force=force)
+
+    monkeypatch.setattr(mainsync, "sync_main", sync_after_default_absorbs)
+    r = w.tick()
+    assert (w.order()["state"], w.order()["reason"]) == ("cancelled", "no_change")
+    assert w.order()["main_pr"] is None
+    assert r.error is None
+    assert w.events("queue_error") == []
+    creates = [c for c in w.gh.calls() if c["argv"][:2] == ["pr", "create"]
+               and f"--base={DEFAULT}" in c["argv"]]
+    assert creates == []
+
+
+def test_finishing_treats_gh_no_commits_between_as_permanent_no_change(w, monkeypatch):
+    from cluster import ghcmd
+
+    w.work("t-00000001", {"one.txt": "1\n"})
+    w.drive(w.integrated("t-00000001"))
+    qs.store(w.conn, qs.key(OID, "resync_at"), w.now - 10)
+    complete(w)
+
+    real_run = ghcmd.run
+    create_calls = 0
+
+    def fail_no_commits(argv, *, repo, ok_codes=(0,), _internal=False):
+        nonlocal create_calls
+        if list(argv[:2]) == ["pr", "create"]:
+            create_calls += 1
+            raise ghcmd.GhError(
+                argv, 1, "",
+                f"pull request create failed: GraphQL: No commits between {DEFAULT} and {BRANCH}",
+            )
+        return real_run(argv, repo=repo, ok_codes=ok_codes, _internal=_internal)
+
+    monkeypatch.setattr(ghcmd, "run", fail_no_commits)
+    r = w.tick()
+    assert create_calls == 1
+    assert (w.order()["state"], w.order()["reason"]) == ("cancelled", "no_change")
+    assert w.order()["main_pr"] is None
+    assert r.state == "cancelled" and r.error is None
+    assert qs.get(w.conn, qs.key(OID, "main_pr_intent")) is None
+    assert qs.get(w.conn, qs.key(OID, "resync_at")) is None
+    assert w.events("queue_error") == []
+    assert any("no_change" in m and "no PR was opened" in m for m in w.messages())
+
+    # terminal: does not retry gh pr create
+    r2 = w.tick()
+    assert create_calls == 1 and r2.state == "cancelled" and r2.error is None
+
+
+def test_finishing_keeps_retrying_transient_gh_error_from_pr_create(w, monkeypatch):
+    from cluster import ghcmd
+
+    w.work("t-00000001", {"one.txt": "1\n"})
+    w.drive(w.integrated("t-00000001"))
+    complete(w)
+
+    real_run = ghcmd.run
+    attempts = 0
+
+    def fail_once(argv, *, repo, ok_codes=(0,), _internal=False):
+        nonlocal attempts
+        if list(argv[:2]) == ["pr", "create"]:
+            attempts += 1
+            if attempts == 1:
+                raise ghcmd.GhError(argv, 1, "", "HTTP 502: Bad Gateway")
+        return real_run(argv, repo=repo, ok_codes=ok_codes, _internal=_internal)
+
+    monkeypatch.setattr(ghcmd, "run", fail_once)
+    r1 = w.tick()
+    assert attempts == 1
+    assert w.order()["state"] == "finishing" and w.order()["main_pr"] is None
+    assert r1.error and "Bad Gateway" in r1.error
+    assert len(w.events("queue_error")) == 1
+
+    r2 = w.tick()
+    assert attempts == 2
+    assert r2.error is None and w.order()["main_pr"] is not None
+
+
+def test_finishing_does_not_auto_cancel_when_main_pr_already_exists(w):
+    w.work("t-00000001", {"one.txt": "1\n"})
+    w.drive(w.integrated("t-00000001"))
+    complete(w)
+    w.drive(lambda: w.order()["state"] == "ready_for_main", approve=False)
+    main_pr = int(w.order()["main_pr"])
+
+    # User merges the PR while the order is back in finishing; _final_view / _main_pr_settled
+    # settles it as merged (not no_change) even though the branch now has 0 commits ahead.
+    with db.write(w.conn):
+        machines.move_order(w.conn, OID, "ready_for_main", "finishing", reason="resync",
+                            now=w.now)
+    desk = w.tmp / USER_DESK
+    desk.mkdir()
+    subprocess.run(["gh", "pr", "merge", str(main_pr), "--repo", REPO, "--merge"],
+                   check=True, capture_output=True, cwd=desk)
+    w.tick()
+    assert (w.order()["state"], w.order()["reason"]) == ("merged", "user_merged")
