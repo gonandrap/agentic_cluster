@@ -732,7 +732,7 @@ def test_cluster_judge_verb_succeeds_and_deanonymizes(conn, tmp_path, cluster_ho
         exp_id="exp-3arm-v",
     )
     payload = _valid_payload(["B", "A", "C"])
-    scores_file = tmp_path / "scores.json"
+    scores_file = tree / "scores.json"
     scores_file.write_text(json.dumps(payload), encoding="utf-8")
 
     argv = ["judge", "j-33333333", "--scores-file", str(scores_file), "--json"]
@@ -1478,3 +1478,375 @@ def test_run_judge_upfront_transcript_and_claude_backfill_and_effort_clamp(
         "SELECT transcript_path FROM sessions WHERE session_id = 's-bf000001'"
     ).fetchone()["transcript_path"]
     assert got_path == str(tfile)
+
+
+# -- 7. --scores-file confinement & error sanitization (Finding 2 / issue #185)
+
+
+def test_scores_file_outside_workspace_refused_and_no_content_leak(
+    conn, tmp_path, cluster_home, monkeypatch, capsys
+):
+    """Regression (#185 Finding 2): `--scores-file` must refuse paths outside the judge's
+    allowed area and must not leak file contents, secret paths, or untrusted payload keys/values
+    in VerbError details."""
+    _, tree = _setup_running_judgement(
+        conn, tmp_path, cluster_home, ["arm-a", "arm-b"],
+        seed=11, judgement_id="j-88881111", session_id="s-88881111", claude_id="c-8881",
+        exp_id="exp-sec-1",
+    )
+    outside_secret = tmp_path / "SECRET_OUTSIDE_TOKEN.json"
+    outside_secret.write_text(
+        json.dumps({"arms": {"LEAKED_ARM_KEY_XYZ": "LEAKED_VAL_999"}}),
+        encoding="utf-8",
+    )
+    argv = ["judge", "j-88881111", "--scores-file", str(outside_secret), "--json"]
+    _record_verb(conn, "s-88881111", "c-8881", argv, tool_use_id="tu-sec-outside-1")
+    monkeypatch.chdir(tree)
+    monkeypatch.setenv("CLUSTER_SESSION", "s-88881111")
+    monkeypatch.setenv("CLUSTER_ROLE", "reviewer")
+    rc = main(argv)
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 2 and out["error"] == "bad_args", out
+    detail = str(out.get("detail", ""))
+    assert "outside" in detail.lower()
+    assert "LEAKED_ARM_KEY_XYZ" not in detail
+    assert "LEAKED_VAL_999" not in detail
+    assert "SECRET_OUTSIDE_TOKEN" not in detail
+    assert str(tmp_path) not in detail
+
+
+def test_scores_file_allowed_in_workspace_relative_and_tmp(
+    conn, tmp_path, cluster_home, monkeypatch, capsys
+):
+    """Valid `--scores-file` succeeds for relative paths inside `tree/` and for `/tmp` (the
+    path `build_judge_prompt` instructs real confined judge sessions to write)."""
+    # 1. Relative path inside judge workspace (`tree/sub/scores.json`)
+    case1 = tmp_path / "case1"
+    case1.mkdir()
+    _, tree1 = _setup_running_judgement(
+        conn, case1, cluster_home, ["arm-a", "arm-b"],
+        seed=12, judgement_id="j-88882221", session_id="s-88882221", claude_id="c-8882",
+        exp_id="exp-sec-ok1",
+    )
+    sub = tree1 / "sub"
+    sub.mkdir()
+    (sub / "scores.json").write_text(json.dumps(_valid_payload(["A", "B"])), encoding="utf-8")
+    argv1 = ["judge", "j-88882221", "--scores-file", "sub/scores.json", "--json"]
+    _record_verb(conn, "s-88882221", "c-8882", argv1, tool_use_id="tu-sec-rel-1")
+    monkeypatch.chdir(tree1)
+    monkeypatch.setenv("CLUSTER_SESSION", "s-88882221")
+    monkeypatch.setenv("CLUSTER_ROLE", "reviewer")
+    assert main(argv1) == 0
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+
+    # 2. `/tmp/judge-<id>-<rand>.json` (real judge prompt path)
+    case2 = tmp_path / "case2"
+    case2.mkdir()
+    _, tree2 = _setup_running_judgement(
+        conn, case2, cluster_home, ["arm-a", "arm-b"],
+        seed=13, judgement_id="j-88882222", session_id="s-88882222", claude_id="c-8883",
+        exp_id="exp-sec-ok2",
+    )
+    tmp_scores = Path("/tmp") / f"judge-j-88882222-{os.getpid()}.json"
+    tmp_scores.write_text(json.dumps(_valid_payload(["B", "A"])), encoding="utf-8")
+    try:
+        argv2 = ["judge", "j-88882222", "--scores-file", str(tmp_scores), "--json"]
+        _record_verb(conn, "s-88882222", "c-8883", argv2, tool_use_id="tu-sec-tmp-1")
+        monkeypatch.chdir(tree2)
+        monkeypatch.setenv("CLUSTER_SESSION", "s-88882222")
+        monkeypatch.setenv("CLUSTER_ROLE", "reviewer")
+        assert main(argv2) == 0
+        assert json.loads(capsys.readouterr().out)["ok"] is True
+    finally:
+        tmp_scores.unlink(missing_ok=True)
+
+
+def test_scores_file_refuses_traversal_symlinks_nonregular_and_cluster_home(
+    conn, tmp_path, cluster_home, monkeypatch, capsys
+):
+    """`--scores-file` must refuse `..` traversal, `$CLUSTER_HOME` files outside `tree/`,
+    symlinks (file or intermediate dir, pointing outside or inside), directories, FIFOs, hard
+    links, oversized files, invalid UTF-8, and fail-closed calls without policy."""
+    _, tree = _setup_running_judgement(
+        conn, tmp_path, cluster_home, ["arm-a", "arm-b"],
+        seed=14, judgement_id="j-88883333", session_id="s-88883333", claude_id="c-8884",
+        exp_id="exp-sec-deny",
+    )
+    jroot = tree.parent
+    settings_dir = jroot / "settings"
+    settings_dir.mkdir(parents=True, exist_ok=True)
+    settings_file = settings_dir / "s-88883333.json"
+    settings_file.write_text('{"SECRET_HOOK_SETTING": "DO_NOT_LEAK"}', encoding="utf-8")
+    inputs_dir = jroot / "inputs"
+    inputs_dir.mkdir(parents=True, exist_ok=True)
+    (inputs_dir / "manifest.json").write_text('{"SECRET_MANIFEST": 1}', encoding="utf-8")
+
+    outside_dir = tmp_path / "outside-dir"
+    outside_dir.mkdir()
+    outside_file = outside_dir / "secret.json"
+    outside_file.write_text('{"SECRET_OUTSIDE": "TOP_SECRET_VALUE"}', encoding="utf-8")
+
+    # Symlinks inside tree/
+    sym_out = tree / "sym_out.json"
+    sym_out.symlink_to(outside_file)
+    real_in = tree / "real.json"
+    real_in.write_text(json.dumps(_valid_payload(["A", "B"])), encoding="utf-8")
+    sym_in = tree / "sym_in.json"
+    sym_in.symlink_to(real_in)
+    sym_dir = tree / "sym_dir"
+    sym_dir.symlink_to(outside_dir)
+
+    # Symlink inside /tmp pointing outside
+    tmp_sym = Path("/tmp") / f"judge-sym-test-{os.getpid()}.json"
+    tmp_sym.unlink(missing_ok=True)
+    tmp_sym.symlink_to(outside_file)
+
+    # Directory, FIFO, hard link, invalid UTF-8
+    sub_dir = tree / "subdir"
+    sub_dir.mkdir()
+    fifo_path = tree / "pipe.json"
+    os.mkfifo(fifo_path)
+    hard_src = tree / "hard_src.json"
+    hard_src.write_text(json.dumps(_valid_payload(["A", "B"])), encoding="utf-8")
+    hard_link = tree / "hard_link.json"
+    os.link(hard_src, hard_link)
+    bad_utf8 = tree / "binary.json"
+    bad_utf8.write_bytes(b"\xff\xfe\xfdSECRET_BINARY_BYTES")
+
+    monkeypatch.chdir(tree)
+    monkeypatch.setenv("CLUSTER_SESSION", "s-88883333")
+    monkeypatch.setenv("CLUSTER_ROLE", "reviewer")
+
+    cases = [
+        ("traversal_settings", "../settings/s-88883333.json"),
+        ("traversal_inputs", "../inputs/manifest.json"),
+        ("traversal_nested", "subdir/../../settings/s-88883333.json"),
+        ("traversal_tmp", "/tmp/../etc/passwd"),
+        ("abs_outside", str(outside_file)),
+        ("abs_cluster_db", str(cluster_home / "cluster.db")),
+        ("abs_settings", str(settings_file)),
+        ("abs_inputs", str(inputs_dir / "manifest.json")),
+        ("abs_etc_passwd", "/etc/passwd"),
+        ("sym_outside", str(sym_out)),
+        ("sym_inside", str(sym_in)),
+        ("sym_parent_dir", str(sym_dir / "secret.json")),
+        ("sym_in_tmp", str(tmp_sym)),
+        ("dir_tree", str(tree)),
+        ("dir_subdir", str(sub_dir)),
+        ("dir_tmp", "/tmp"),
+        ("fifo", str(fifo_path)),
+        ("hard_link", str(hard_link)),
+        ("invalid_utf8", str(bad_utf8)),
+        ("missing_file", str(tree / "does_not_exist_SECRET_NAME.json")),
+    ]
+    try:
+        for idx, (label, path_arg) in enumerate(cases):
+            argv = ["judge", "j-88883333", "--scores-file", path_arg, "--json"]
+            _record_verb(conn, "s-88883333", "c-8884", argv, tool_use_id=f"tu-deny-{idx}")
+            rc = main(argv)
+            out = json.loads(capsys.readouterr().out)
+            assert rc == 2 and out["error"] == "bad_args", (label, rc, out)
+            detail = str(out.get("detail", ""))
+            for secret in (
+                "SECRET_HOOK_SETTING",
+                "DO_NOT_LEAK",
+                "SECRET_MANIFEST",
+                "SECRET_OUTSIDE",
+                "TOP_SECRET_VALUE",
+                "SECRET_BINARY_BYTES",
+                "SECRET_NAME",
+                str(outside_file),
+                str(settings_file),
+                str(cluster_home),
+            ):
+                assert secret not in detail, (label, secret, detail)
+    finally:
+        tmp_sym.unlink(missing_ok=True)
+
+    # Size bound enforced
+    big_file = tree / "huge.json"
+    big_file.write_text('{"x": "' + ("A" * 2048) + '"}', encoding="utf-8")
+    policy = exp_judge.ScoresFilePolicy(workspace_roots=(str(tree),))
+    with pytest.raises(VerbError) as exc_big:
+        exp_judge.load_scores_payload(None, str(big_file), policy=policy, max_bytes=128)
+    assert exc_big.value.error == "bad_args"
+    assert "size" in str(exc_big.value.fields.get("detail", "")).lower()
+
+    # Fail closed when policy is omitted
+    with pytest.raises(VerbError) as exc_no_pol:
+        exp_judge.load_scores_payload(None, str(real_in))
+    assert exc_no_pol.value.error == "bad_args"
+
+
+def test_scores_file_excludes_cluster_home_even_when_under_tmp(tmp_path):
+    """If `$CLUSTER_HOME` lives under `/tmp`, temp-root allowance must still exclude
+    `$CLUSTER_HOME` outside the judge's own `tree/`."""
+    fake_tmp = tmp_path / "fake-tmp"
+    ch = fake_tmp / "cluster-home"
+    tree = ch / "experiments" / "exp-x" / "judge" / "j-12345678" / "tree"
+    settings = ch / "experiments" / "exp-x" / "judge" / "j-12345678" / "settings"
+    tree.mkdir(parents=True)
+    settings.mkdir(parents=True)
+    (ch / "cluster.db").write_text('{"LEAK_DB": 1}', encoding="utf-8")
+    (settings / "s.json").write_text('{"LEAK_SETTINGS": 1}', encoding="utf-8")
+    ok_tmp = fake_tmp / "judge-j-12345678.json"
+    ok_tmp.write_text('{"ok": true}', encoding="utf-8")
+    ok_tree = tree / "scores.json"
+    ok_tree.write_text('{"ok": true}', encoding="utf-8")
+
+    policy = exp_judge.ScoresFilePolicy(
+        workspace_roots=(str(tree),),
+        temp_roots=(str(fake_tmp),),
+        excluded_roots=(str(ch),),
+    )
+    assert exp_judge.load_scores_payload(None, str(ok_tmp), policy=policy) == {"ok": True}
+    assert exp_judge.load_scores_payload(None, str(ok_tree), policy=policy) == {"ok": True}
+    for forbidden in (ch / "cluster.db", settings / "s.json"):
+        with pytest.raises(VerbError) as exc:
+            exp_judge.load_scores_payload(None, str(forbidden), policy=policy)
+        assert exc.value.error == "bad_args"
+        assert "LEAK_" not in str(exc.value.fields.get("detail", ""))
+
+
+def test_scores_file_and_validation_errors_do_not_leak_payload_strings(
+    conn, tmp_path, cluster_home, monkeypatch, capsys
+):
+    """Malformed JSON and invalid payloads from `--scores-file` must never echo file contents
+    or untrusted keys/values while keeping actionable field/label names."""
+    _, tree = _setup_running_judgement(
+        conn, tmp_path, cluster_home, ["arm-a", "arm-b"],
+        seed=15, judgement_id="j-88884444", session_id="s-88884444", claude_id="c-8885",
+        exp_id="exp-sec-err",
+    )
+    monkeypatch.chdir(tree)
+    monkeypatch.setenv("CLUSTER_SESSION", "s-88884444")
+    monkeypatch.setenv("CLUSTER_ROLE", "reviewer")
+
+    # 1. Malformed JSON in allowed file
+    malformed = tree / "malformed.json"
+    malformed.write_text("SECRET_RAW_FILE_BODY_ABC123\n{not valid json", encoding="utf-8")
+    argv = ["judge", "j-88884444", "--scores-file", str(malformed), "--json"]
+    _record_verb(conn, "s-88884444", "c-8885", argv, tool_use_id="tu-mal-1")
+    rc = main(argv)
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 2 and out["error"] == "bad_args"
+    assert out["detail"] == "scores payload is not valid JSON"
+    assert "SECRET_RAW_FILE_BODY_ABC123" not in json.dumps(out)
+
+    # 2. Untrusted keys and values across every validation branch
+    label_map = {"A": "arm-a", "B": "arm-b"}
+    bad_cases: list[tuple[str, dict[str, Any], str]] = []
+
+    p_extra_arm = _valid_payload(["A", "B"])
+    p_extra_arm["arms"]["SECRET_EXTRA_ARM_KEY"] = p_extra_arm["arms"]["A"]
+    bad_cases.append(("SECRET_EXTRA_ARM_KEY", p_extra_arm, "'arms'"))
+
+    p_extra_dim = _valid_payload(["A", "B"])
+    p_extra_dim["arms"]["A"]["scores"]["SECRET_EXTRA_DIM_KEY"] = 5
+    bad_cases.append(("SECRET_EXTRA_DIM_KEY", p_extra_dim, "arms.A.scores"))
+
+    p_bad_score = _valid_payload(["A", "B"])
+    p_bad_score["arms"]["A"]["scores"]["correctness"] = "SECRET_SCORE_VALUE"
+    bad_cases.append(("SECRET_SCORE_VALUE", p_bad_score, "arms.A.scores.correctness"))
+
+    p_bad_sev = _valid_payload(["A", "B"])
+    p_bad_sev["arms"]["A"]["external_bugs"].append(
+        {"severity": "SECRET_SEV_VALUE", "file": "a.py", "line": 1, "description": "d"}
+    )
+    bad_cases.append(("SECRET_SEV_VALUE", p_bad_sev, "arms.A.external_bugs[0].severity"))
+
+    p_bad_line = _valid_payload(["A", "B"])
+    p_bad_line["arms"]["A"]["external_bugs"].append(
+        {"severity": "minor", "file": "a.py", "line": "SECRET_LINE_VALUE", "description": "d"}
+    )
+    bad_cases.append(("SECRET_LINE_VALUE", p_bad_line, "arms.A.external_bugs[0].line"))
+
+    p_bad_winner = _valid_payload(["A", "B"])
+    p_bad_winner["winner"] = "SECRET_WINNER_VALUE"
+    bad_cases.append(("SECRET_WINNER_VALUE", p_bad_winner, "'winner'"))
+
+    for idx, (secret, payload, expected_hint) in enumerate(bad_cases):
+        # Direct unit check
+        with pytest.raises(VerbError) as exc:
+            exp_judge.validate_judgement_payload(payload, label_map)
+        detail = str(exc.value.fields.get("detail", ""))
+        assert secret not in detail, (secret, detail)
+        assert expected_hint in detail, (expected_hint, detail)
+
+        # End-to-end via --scores-file
+        f = tree / f"bad_payload_{idx}.json"
+        f.write_text(json.dumps(payload), encoding="utf-8")
+        argv_i = ["judge", "j-88884444", "--scores-file", str(f), "--json"]
+        _record_verb(conn, "s-88884444", "c-8885", argv_i, tool_use_id=f"tu-val-leak-{idx}")
+        rc_i = main(argv_i)
+        out_i = json.loads(capsys.readouterr().out)
+        assert rc_i == 2 and out_i["error"] == "bad_args", out_i
+        assert secret not in json.dumps(out_i), (secret, out_i)
+        assert expected_hint in str(out_i.get("detail", ""))
+
+
+def test_scores_file_authorizes_caller_before_reading(
+    conn, tmp_path, cluster_home, monkeypatch, capsys
+):
+    """An unauthorized reviewer session passing `--scores-file` must get `role_refused` before
+    any file path is read or validated."""
+    _, tree = _setup_running_judgement(
+        conn, tmp_path, cluster_home, ["arm-a", "arm-b"],
+        seed=16, judgement_id="j-88885555", session_id="s-88885555", claude_id="c-8886",
+        exp_id="exp-sec-auth",
+    )
+    with db.write(conn):
+        conn.execute(
+            "INSERT INTO sessions (session_id, name, claude_session_id, order_id, role,"
+            " cwd, state, vendor, created_at) VALUES ('s-other-rev', 'k-r-other', 'c-other',"
+            " 'exp-sec-auth', 'reviewer', ?, 'working', 'claude', 200.0)",
+            (str(tree),),
+        )
+    argv = ["judge", "j-88885555", "--scores-file", "/etc/passwd", "--json"]
+    _record_verb(conn, "s-other-rev", "c-other", argv, tool_use_id="tu-auth-file-1")
+    monkeypatch.chdir(tree)
+    monkeypatch.setenv("CLUSTER_SESSION", "s-other-rev")
+    monkeypatch.setenv("CLUSTER_ROLE", "reviewer")
+    rc = main(argv)
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 1 and out["error"] == "role_refused", out
+
+
+def test_scores_file_private_tmpdir_policy(conn, tmp_path, cluster_home):
+    """`resolve_scores_policy` admits a private 0700 `$TMPDIR` that does not cover `HOME`,
+    `$CLUSTER_HOME`, or `tree/`, and rejects a world-writable or covering `$TMPDIR`."""
+    _, tree = _setup_running_judgement(
+        conn, tmp_path, cluster_home, ["arm-a", "arm-b"],
+        seed=17, judgement_id="j-88886666", session_id="s-88886666", claude_id="c-8887",
+        exp_id="exp-sec-tmpdir",
+    )
+    from cluster.identity import Caller
+
+    caller = Caller(role="reviewer", session_id="s-88886666", order_id="exp-sec-tmpdir")
+
+    # Private 0700 dir outside cluster_home and HOME -> admitted
+    priv = tmp_path / "priv-tmp"
+    priv.mkdir(mode=0o700)
+    priv.chmod(0o700)
+    priv_file = priv / "scores.json"
+    priv_file.write_text('{"ok": true}', encoding="utf-8")
+    pol_ok = exp_judge.resolve_scores_policy(
+        conn, caller, "j-88886666",
+        env={"HOME": str(tmp_path / "userhome"), "CLUSTER_HOME": str(cluster_home),
+             "TMPDIR": str(priv)},
+    )
+    assert exp_judge.load_scores_payload(None, str(priv_file), policy=pol_ok) == {"ok": True}
+
+    # Covering $TMPDIR (contains cluster_home) -> NOT admitted
+    pol_cover = exp_judge.resolve_scores_policy(
+        conn, caller, "j-88886666",
+        env={"HOME": str(tmp_path / "userhome"), "CLUSTER_HOME": str(cluster_home),
+             "TMPDIR": str(tmp_path)},
+    )
+    with pytest.raises(VerbError) as exc:
+        exp_judge.load_scores_payload(None, str(priv_file), policy=pol_cover)
+    assert exc.value.error == "bad_args"
+    assert str(tree) in pol_cover.workspace_roots
+
+
+
