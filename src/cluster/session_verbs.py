@@ -218,7 +218,8 @@ def _learning(conn: sqlite3.Connection, caller: Caller, text: str,
 
 
 def _effect(conn: sqlite3.Connection, caller: Caller, verb: str, ns: argparse.Namespace,
-            now: float) -> tuple[str, dict[str, Any], Callable[[], dict[str, Any]]]:
+            now: float, env: Mapping[str, str] | None = None
+            ) -> tuple[str, dict[str, Any], Callable[[], dict[str, Any]]]:
     """The command name, its stored arguments and its effect"""
     c = caller
     if verb == "task":
@@ -275,7 +276,12 @@ def _effect(conn: sqlite3.Connection, caller: Caller, verb: str, ns: argparse.Na
     if verb == "judge":
         from . import exp_judge
 
-        payload = exp_judge.load_scores_payload(ns.scores_json, ns.scores_file)
+        policy = (
+            exp_judge.resolve_scores_policy(conn, c, ns.judgement_id, env=env)
+            if ns.scores_file is not None
+            else None
+        )
+        payload = exp_judge.load_scores_payload(ns.scores_json, ns.scores_file, policy=policy)
         return "judge", {"judgement_id": ns.judgement_id, "payload": payload}, \
             lambda: exp_judge.submit_judgement(conn, c, ns.judgement_id, payload, now)
     if verb == "learning":
@@ -357,7 +363,7 @@ def execute(verb: str, argv: list[str], env: Mapping[str, str],
                          now)
         if verb == "answer":
             client_commands.project_guard(conn, ns.question_id, ns.project)
-        name, args, fn = _effect(conn, caller, verb, ns, now)
+        name, args, fn = _effect(conn, caller, verb, ns, now, env=env)
         return apply(conn, caller, name, args, fn, now)
     finally:
         conn.close()
