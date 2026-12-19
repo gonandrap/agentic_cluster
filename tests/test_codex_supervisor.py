@@ -247,21 +247,24 @@ def test_codex_pre_session_pause_does_not_burn_worker_respawns(
 @pytest.mark.parametrize("code", ["codex_unverified", "codex_catalog_missing",
                                   "codex_still_running", "codex_tree_tampered"])
 def test_codex_pre_session_pause_in_reopen_deliver_reraises_without_counting(
-        conn, tmp_path, monkeypatch, code):
+        conn, cluster_home, monkeypatch, code):
     """reopen.deliver re-raises Codex pre-session pausing setup codes (matching agy_unverified)
     instead of counting a failed reopen attempt"""
     import rows
 
-    from cluster import db, reopen, sessions
+    from cluster import db, layout, reopen, sessions
 
+    tid = "t-00000001"
+    branch = f"work/k-00000001/{tid}-r1"
     rows.order(conn, "o-1", "running", cluster_id="k-00000001")
-    rows.task(conn, "t-1", "running", order_id="o-1")
-    rows.session(conn, "s-w1", "idle", role="worker", task_id="t-1", order_id="o-1")
+    rows.task(conn, tid, "running", order_id="o-1", branch=branch)
+    rows.session(conn, "s-w1", "idle", role="worker", task_id=tid, order_id="o-1",
+                 cwd=str(layout.task_worktree("k-00000001", tid, cluster_home)))
     with db.write(conn):
         conn.execute("UPDATE sessions SET claude_session_id = 'thr-1' WHERE session_id = 's-w1'")
-        qs.put(conn, reopen.key("t-1"), {
+        qs.put(conn, reopen.key(tid), {
             "state": "mailed", "session_id": "s-w1", "n": 1, "attempts": 0,
-            "from_pr": 1, "branch": "work/k-00000001/t-1-r1", "head": "abc123",
+            "from_pr": 1, "branch": branch, "head": "abc123",
             "files_changed": 1, "reason": "fix review",
         })
 
@@ -272,8 +275,8 @@ def test_codex_pre_session_pause_in_reopen_deliver_reraises_without_counting(
 
     monkeypatch.setattr(sessions, "send", boom)
     with pytest.raises(sessions.StartFailed) as exc_info:
-        reopen.deliver(conn, "t-1", now=time.time(), cluster_bin="cluster",
-                       env={}, config=None, home=tmp_path)
+        reopen.deliver(conn, tid, now=time.time(), cluster_bin="cluster",
+                       env={}, config=None, home=cluster_home)
     assert exc_info.value.code == code and exc_info.value.error == code
-    rec = qs.get(conn, reopen.key("t-1"))
+    rec = qs.get(conn, reopen.key(tid))
     assert rec is not None and rec["attempts"] == 0 and rec["state"] == "mailed"
