@@ -483,6 +483,20 @@ def test_pr_closed_sends_closed_feedback(h, sup, tmp_path, fake_gh, remote, cloc
     assert sup.apply_commands() == []
 
 
+def test_finishing_cancelled_no_change_produces_clear_client_notice(h, sup, tmp_path):
+    push_orders(h, tmp_path, "o-1")
+    c = h.client()
+    c.tick()
+    sup.start("o-1")
+    sup.move("o-1", "running", "finishing", reason="complete")
+    sup.move("o-1", "finishing", "cancelled", reason="no_change")
+    c.tick()
+    notices = [line for line in h.lines() if line.startswith("[cancelled o-1]")]
+    assert notices == ["[cancelled o-1] o-1 (title o-1): no_change"]
+    order_state = h.state.read()["orders"]["o-1"]
+    assert (order_state["state"], order_state["reason"]) == ("cancelled", "no_change")
+
+
 def test_review_comments_relayed_once_then_ready_again_notifies_again(h, sup, tmp_path,
                                                                       fake_gh, remote, clock):
     push_orders(h, tmp_path, "o-1")
