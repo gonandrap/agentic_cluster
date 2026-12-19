@@ -952,9 +952,9 @@ def hook_entries(cluster_bin: str = "cluster", cluster_home: str | None = None,
     for flag, value in zip(rest[::2], rest[1::2], strict=True):
         command += f" {flag} {_quote(value)}"
     return {event: [{"hooks": [{"type": "command",
-                                "command": wait + (
-                                    fail_closed(command, cluster_bin, cluster_home)
-                                    if event == "PreToolUse" else command)}]}]
+                                "command": (
+                                    fail_closed(command, cluster_bin, cluster_home, wait=wait)
+                                    if event == "PreToolUse" else wait + command)}]}]
             for event in HOOK_EVENTS}
 
 
@@ -998,7 +998,7 @@ FALLBACK_FILE = "hook-fallback"
 
 
 def fail_closed(command: str, cluster_bin: str = "cluster",
-                cluster_home: str | None = None) -> str:
+                cluster_home: str | None = None, *, wait: str = "") -> str:
     """The PreToolUse form of a hook command. `ALLOW_EXIT` becomes 0 (allow) and 2 stays 2
     (refuse), stdout untouched. Exit 0 is an allow only on positive proof that a complete
     package from before the protocol answered (`_PRE_PROTOCOL`): the package directory
@@ -1011,25 +1011,61 @@ def fail_closed(command: str, cluster_bin: str = "cluster",
     `FALLBACK_FILE` line. Anything else becomes 2 with one line on stderr: 0 from this
     code (it ended without deciding), 1 (an import failed), 126/127 (the binary removed or
     not executable mid-life, which Claude Code would treat as a non-blocking error and run
-    the tool unguarded). PostToolUse/Stop stay fail-open"""
+    the tool unguarded), or 128+sig (the inner hook killed by a signal). PostToolUse/Stop
+    stay fail-open.
+
+    Signal hardening (issue #173 C1):
+    - The outer wrapper traps catchable termination signals (TERM, INT, HUP, QUIT), terminates
+      any running inner hook child, writes a refusal line to stderr, and exits 2. Because
+      POSIX `/bin/sh` defers traps while waiting on a foreground command, the inner hook runs
+      asynchronously with stdin preserved over fd 3 (`exec 3<&0; ... <&3 3<&- & _pid=$!;
+      exec 3<&-; wait "$_pid"`), so trapped signals interrupt `wait` immediately.
+    - The wrapper command line keeps `_v=hook` at the front and references `$_v` everywhere
+      else so the outer wrapper's argv never contains the literal substring `cluster hook`
+      (nor matches `pkill -f "cluster hook"` or `pkill -9 -f "cluster hook"`): those kill
+      only the inner child, and the wrapper observes its non-allow status and exits 2.
+      `ALLOW_ENV` stays in the wrapper argv so `guards._HOOK_LINE` still recognizes a
+      parallel hook's wrapper shell.
+    - Unix boundary: `SIGKILL` sent directly to the top-level wrapper PID spawned by Claude
+      Code cannot be caught by any Unix process; only Claude Code itself or OS isolation (#57)
+      can change SIGKILL handling on its direct child."""
+    prefix = f"{_quote(cluster_bin)} hook"
+    if command == prefix or command.startswith(prefix + " "):
+        run_cmd = f'{_quote(cluster_bin)} "$_v"{command[len(prefix):]}'
+    else:
+        run_cmd = command
     record = ""
     if cluster_home is not None:
         run_dir = _quote(f"{cluster_home.rstrip('/')}/run")
+        fallback = FALLBACK_FILE.replace("hook", "$_v")
         record = (f' mkdir -p {run_dir} 2>/dev/null; date +%s >>'
-                  f' {run_dir}/{FALLBACK_FILE} 2>/dev/null;')
+                  f' {run_dir}/{fallback} 2>/dev/null;')
+    proto = PROTOCOL_HEADER.replace("hook", "$_v")
     pre = (f'_p=$(readlink -f "$(command -v {_quote(cluster_bin)})") &&'
            ' _d=$(dirname "$(dirname "$_p")") &&'
            ' for _k in "$_d"/lib/python*/site-packages/cluster; do :; done &&'
-           ' [ -f "$_k/cli.py" ] && [ -f "$_k/hook.py" ] &&'
-           f' {{ grep -rqsx --include="*.py" {_quote(PROTOCOL_HEADER)} "$_k"; [ "$?" -eq 1 ]; }}')
-    return (f"{ALLOW_ENV}={ALLOW_EXIT} {command}"
-            f'; c=$?; [ "$c" -eq {ALLOW_EXIT} ] && exit 0; [ "$c" -eq 2 ] && exit 2;'
+           ' [ -f "$_k/cli.py" ] && [ -f "$_k/$_v.py" ] &&'
+           f' {{ grep -rqsx --include="*.py" "{proto}" "$_k"; [ "$?" -eq 1 ]; }}')
+    # Trap catchable termination signals before swap_wait and child launch so any TERM/INT/
+    # HUP/QUIT to the wrapper fails closed (exit 2). Direct SIGKILL to the top-level wrapper
+    # PID is an uncatchable Unix OS boundary.
+    setup = (
+        '_v=hook; _pid="";'
+        ' _r() { trap \'\' TERM INT HUP QUIT;'
+        ' [ -n "$_pid" ] && kill -TERM "$_pid" 2>/dev/null;'
+        ' echo "cluster $_v interrupted by signal: tool call refused" >&2; exit 2; };'
+        ' trap _r TERM INT HUP QUIT; '
+    )
+    return (f'{setup}{wait}exec 3<&0;'
+            f' {ALLOW_ENV}={ALLOW_EXIT} {run_cmd} <&3 3<&- & _pid=$!;'
+            ' exec 3<&-; wait "$_pid"; c=$?; _pid="";'
+            f' [ "$c" -eq {ALLOW_EXIT} ] && exit 0; [ "$c" -eq 2 ] && exit 2;'
             f' if [ "$c" -eq 0 ] && {pre}; then'
-            ' echo "cluster hook: answered by an install from before the explicit-allow'
+            ' echo "cluster $_v: answered by an install from before the explicit-allow'
             ' protocol: its exit 0 taken as allow (run cluster upgrade)" >&2;'
             f'{record} exit 0; fi;'
-            ' echo "cluster hook could not run or decide (exit $c): tool call refused;'
-            ' retry it in a few seconds (a cluster upgrade may be replacing the hook)" >&2;'
+            ' echo "cluster $_v could not run or decide (exit $c): tool call refused;'
+            ' retry it in a few seconds (a cluster upgrade may be replacing the $_v)" >&2;'
             ' exit 2')
 
 
