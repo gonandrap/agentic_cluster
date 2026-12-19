@@ -325,26 +325,46 @@ def test_the_real_session_root_is_found_end_to_end(tmp_path):
 
 
 
-# -- what a killed Claude hook gives: the wrapper fails closed, but not when it dies itself
+# -- what a killed Claude hook gives: the wrapper fails closed against inner kills,
+# `pkill -f "cluster hook"`, and catchable signals to itself; direct SIGKILL to the top-level
+# wrapper PID is the Unix OS boundary
 
 
-def _composed(tmp_path):
+def _composed(tmp_path, body: str = "cat >/dev/null; sleep 30"):
     from cluster import harness
     exe = tmp_path / "bin" / "cluster"
-    exe.parent.mkdir()
-    exe.write_text("#!/bin/sh\ncat >/dev/null; sleep 30\n")
+    exe.parent.mkdir(exist_ok=True)
+    exe.write_text(f"#!/bin/sh\n{body}\n")
     exe.chmod(0o755)
     return harness.hook_entries(str(exe), str(tmp_path / "ch"), "s-1")["PreToolUse"][0][
         "hooks"][0]["command"]
 
 
-def _wait_for(pattern: str) -> int:
+def _default_signals() -> None:
+    """Restore default dispositions for catchable termination signals before execing `/bin/sh`
+    (POSIX forbids trapping a signal that entered the shell as SIG_IGN)"""
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
+        signal.signal(sig, signal.SIG_DFL)
+
+
+def _wait_for(pattern: str, *, pgid: int | None = None) -> int:
+    cmd = ["pgrep", *([] if pgid is None else ["-g", str(pgid)]), "-f", pattern]
     for _ in range(100):
-        p = subprocess.run(["pgrep", "-f", pattern], capture_output=True, text=True)
+        p = subprocess.run(cmd, capture_output=True, text=True)
         if p.stdout.split():
             return int(p.stdout.split()[0])
         time.sleep(0.05)
     raise AssertionError(f"no process matches {pattern}")
+
+
+def _wait_for_file(path) -> str:
+    for _ in range(100):
+        if path.exists():
+            text = path.read_text().strip()
+            if text:
+                return text
+        time.sleep(0.05)
+    raise AssertionError(f"{path} was not written")
 
 
 def _end_group(p: subprocess.Popen) -> None:
@@ -363,7 +383,7 @@ def test_a_killed_hook_process_is_a_refusal_through_the_wrapper(tmp_path):
     try:
         assert p.stdin is not None and p.stderr is not None
         p.stdin.close()
-        hook = _wait_for(f"^/bin/sh {tmp_path}/bin/cluster hook")
+        hook = _wait_for(f"^/bin/sh {tmp_path}/bin/cluster hook", pgid=p.pid)
         os.kill(hook, signal.SIGKILL)
         assert p.wait(timeout=10) == 2  # Claude Code: exit 2 blocks the tool call
         _end_group(p)  # the hook's `sleep` holds stderr open: end it before reading
@@ -372,17 +392,147 @@ def test_a_killed_hook_process_is_a_refusal_through_the_wrapper(tmp_path):
         _end_group(p)
 
 
+@pytest.mark.parametrize("pkill_args", [[], ["-9"]])
+def test_pkill_cluster_hook_kills_only_inner_child_and_wrapper_exits_2(tmp_path, pkill_args):
+    """Issue #173 C1: the outer wrapper argv does not contain `cluster hook`, so
+    `pkill [-9] -f "cluster hook"` matches only the inner hook child; the wrapper observes
+    the killed child and exits 2 with a refusal line on stderr."""
+    cmd = _composed(tmp_path)
+    assert "cluster hook" not in cmd
+    assert guards._HOOK_LINE.search(cmd)  # parallel-hook kill guard still recognizes wrapper
+    p = subprocess.Popen(["/bin/sh", "-c", cmd], stdin=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        assert p.stdin is not None and p.stderr is not None
+        p.stdin.close()
+        hook = _wait_for(f"^/bin/sh {tmp_path}/bin/cluster hook", pgid=p.pid)
+        # Scope to this test's own process group so host processes are never touched.
+        matched = subprocess.run(["pgrep", "-g", str(p.pid), "-f", "cluster hook"],
+                                 capture_output=True, text=True).stdout.split()
+        assert str(hook) in matched and str(p.pid) not in matched
+        subprocess.run(["pkill", *pkill_args, "-g", str(p.pid), "-f", "cluster hook"],
+                       check=True)
+        assert p.wait(timeout=10) == 2
+        _end_group(p)
+        assert "tool call refused" in p.stderr.read()
+    finally:
+        _end_group(p)
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT])
+def test_catchable_signal_to_wrapper_exits_2_and_terminates_child(tmp_path, sig):
+    """Catchable termination signals sent directly to the wrapper interrupt `wait`
+    immediately, terminate the inner hook child, write a refusal on stderr, and exit 2."""
+    pidfile = tmp_path / "child.pid"
+    cmd = _composed(tmp_path, f"cat >/dev/null; echo $$ > '{pidfile}'; exec sleep 30")
+    p = subprocess.Popen(["/bin/sh", "-c", cmd], stdin=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True, start_new_session=True,
+                         preexec_fn=_default_signals)
+    try:
+        assert p.stdin is not None and p.stderr is not None
+        p.stdin.close()
+        child_pid = int(_wait_for_file(pidfile))
+        t0 = time.monotonic()
+        os.kill(p.pid, sig)
+        assert p.wait(timeout=10) == 2
+        assert time.monotonic() - t0 < 5  # interrupted wait immediately, did not wait 30s
+        assert "tool call refused" in p.stderr.read()
+        for _ in range(50):
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            pytest.fail(f"inner hook child {child_pid} still alive after wrapper got {sig.name}")
+    finally:
+        _end_group(p)
+
+
+@pytest.mark.parametrize("shell", [s for s in ("/bin/sh", "/bin/dash") if os.path.exists(s)])
+def test_wrapper_delivers_stdin_json_payload_intact_to_cluster_hook(tmp_path, shell):
+    """Async execution (`exec 3<&0; ... <&3 3<&- &`) preserves the full JSON stdin payload
+    and stdout response for both direct `hook_entries` and full `Composed.write()` settings."""
+    import json
+
+    from cluster import harness
+
+    captured = tmp_path / "stdin.json"
+    exe = tmp_path / "bin" / "cluster"
+    exe.parent.mkdir()
+    exe.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        f"open({str(captured)!r}, 'w').write(sys.stdin.read())\n"
+        'sys.stdout.write(\'{"ok":true}\\n\')\n'
+        "sys.exit(int(os.environ.get('CLUSTER_HOOK_ALLOW_EXIT', '0')))\n")
+    exe.chmod(0o755)
+    payload = {
+        "hook_event_name": "PreToolUse",
+        "session_id": "s-1",
+        "tool_name": "Bash",
+        "tool_input": {"command": "echo 'hello \"world\"'\n# café " + "x" * 8192},
+    }
+    raw = json.dumps(payload)
+    # 1. Direct hook_entries caller
+    cmd = harness.hook_entries(str(exe), str(tmp_path / "ch"), "s-1")["PreToolUse"][0][
+        "hooks"][0]["command"]
+    assert "cluster hook" not in cmd
+    p = subprocess.run([shell, "-c", cmd], input=raw, capture_output=True, text=True,
+                       timeout=10)
+    assert p.returncode == 0, p.stderr
+    assert json.loads(p.stdout) == {"ok": True}
+    assert json.loads(captured.read_text()) == payload
+    # 2. Full Composed.write() session settings
+    captured.unlink()
+    settings_path = tmp_path / "settings" / "s-1.json"
+    composed = harness.compose(
+        harness.load_default(), "worker",
+        harness.SessionContext(
+            role="worker", session_id="s-1", cluster_home=str(tmp_path / "ch"),
+            home=str(tmp_path / "home"), branch="work/k-1/t-1",
+            settings_path=str(settings_path), cluster_bin=str(exe)))
+    composed.write()
+    written = json.loads(settings_path.read_text())
+    written_cmd = written["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+    assert "cluster hook" not in written_cmd
+    p2 = subprocess.run([shell, "-c", written_cmd], input=raw, capture_output=True,
+                        text=True, timeout=10)
+    assert p2.returncode == 0, p2.stderr
+    assert json.loads(p2.stdout) == {"ok": True}
+    assert json.loads(captured.read_text()) == payload
+
+
+@pytest.mark.parametrize("shell", [s for s in ("/bin/sh", "/bin/dash") if os.path.exists(s)])
+def test_sigterm_to_wrapper_under_posix_shells_exits_2(tmp_path, shell):
+    """Verify trap-interrupts-wait works identically under `/bin/sh` and `/bin/dash`."""
+    pidfile = tmp_path / "child.pid"
+    cmd = _composed(tmp_path, f"cat >/dev/null; echo $$ > '{pidfile}'; exec sleep 30")
+    p = subprocess.Popen([shell, "-c", cmd], stdin=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True, start_new_session=True,
+                         preexec_fn=_default_signals)
+    try:
+        assert p.stdin is not None and p.stderr is not None
+        p.stdin.close()
+        _wait_for_file(pidfile)
+        os.kill(p.pid, signal.SIGTERM)
+        assert p.wait(timeout=10) == 2
+        assert "tool call refused" in p.stderr.read()
+    finally:
+        _end_group(p)
+
+
 def test_a_killed_wrapper_ends_without_the_refusal_code(tmp_path):
-    """Tracked for the owner: `pkill -f 'cluster hook'` also matches the wrapper shell, whose
-    command line holds the hook command. The process Claude Code started then dies by a signal,
-    with no exit 2; Claude Code documents only exit 2 as blocking. The signal rule refuses the
-    obvious spellings of such a kill; it is not the boundary"""
+    """OS boundary: `SIGKILL` sent directly to the top-level wrapper PID spawned by Claude
+    Code cannot be caught by any Unix process (only Claude Code itself or OS isolation #57 can
+    change SIGKILL handling on its direct child). Catchable signals (`TERM`, `INT`, `HUP`,
+    `QUIT`) and `pkill [-9] -f "cluster hook"` are hardened above to exit 2."""
     p = subprocess.Popen(["/bin/sh", "-c", _composed(tmp_path)], stdin=subprocess.PIPE,
                          stderr=subprocess.PIPE, text=True, start_new_session=True)
     try:
         assert p.stdin is not None
         p.stdin.close()
-        _wait_for(f"^/bin/sh {tmp_path}/bin/cluster hook")
+        _wait_for(f"^/bin/sh {tmp_path}/bin/cluster hook", pgid=p.pid)
         p.kill()
         assert p.wait(timeout=10) == -signal.SIGKILL
     finally:
