@@ -2,10 +2,12 @@
 """The systemd user units and macOS LaunchAgent plists of the long-running cluster processes
 (README "Running the supervisor")
 
-`cluster supervisor unit`, `cluster client unit` and `cluster ui unit` print one each (systemd
-by default, LaunchAgent plist with `--launchd`); the cluster never writes them into
-`~/.config/systemd/user/` or `~/Library/LaunchAgents/` nor runs `systemctl` or `launchctl`
-itself (except `cluster upgrade`, which the operator runs, through its injectable runner).
+`cluster supervisor unit`, `cluster client unit` and `cluster ui unit` print one each
+(`--format systemd|launchd`, defaulting to `launchd` on macOS and `systemd` otherwise;
+`--launchd` is a backwards-compatible alias for `--format launchd`); the cluster never writes
+them into `~/.config/systemd/user/` or `~/Library/LaunchAgents/` nor runs `systemctl` or
+`launchctl` itself (except `cluster upgrade`, which the operator runs, through its injectable
+runner).
 
 Each unit carries the absolute `cluster` (as the supervisor resolves it), `CLUSTER_HOME`,
 the `PATH` captured when it is printed (where `claude`, `git` and `gh` are found), and — when
@@ -30,6 +32,7 @@ import plistlib
 import re
 import secrets
 import shutil
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -40,6 +43,9 @@ from .exe import resolve_cluster_bin
 SUPERVISOR = "cluster-supervisor"
 CLIENT = "cluster-client"
 UI = "cluster-ui"
+
+#: Supported unit output formats for `cluster {supervisor,client,ui} unit --format`
+UNIT_FORMATS: tuple[str, ...] = ("systemd", "launchd")
 
 #: Identity environment variables carried into service units when set and non-empty
 #: (non-secret paths and host only; never secrets such as `GH_TOKEN` or `GITHUB_TOKEN`)
@@ -237,9 +243,12 @@ def scan_claude(names: tuple[str, ...] = tuple(KINDS)
     """(`claude_in_units`, the pids of this user's processes whose command line or cgroup
     could not be read: any of them could be a `claude` inside a unit). A process gone since
     the listing is neither. A process table that cannot be listed is one unreadable entry,
-    pid 0"""
+    pid 0. On macOS (no Linux `/proc`), when `PROC_ROOT` is the default `/proc` and absent,
+    there are no systemd cgroups to walk and `([], [])` is returned"""
     found: list[dict[str, object]] = []
     unreadable: list[int] = []
+    if sys.platform == "darwin" and PROC_ROOT == Path("/proc") and not PROC_ROOT.exists():
+        return found, unreadable
     try:
         pids = _pids()
     except OSError:
@@ -318,6 +327,27 @@ def _validate_port(name: str, port: int | None) -> None:
         raise ValueError(f"invalid port: {port!r}")
 
 
+def default_unit_format() -> str:
+    """Default unit output format for this platform: `launchd` on macOS, `systemd` otherwise"""
+    return "launchd" if sys.platform == "darwin" else "systemd"
+
+
+def resolve_unit_format(fmt: str | None = None, *, launchd: bool = False) -> str:
+    """Resolve `--format {systemd,launchd}` combined with the legacy `--launchd` flag.
+
+    Raises `ValueError` for an unknown format or conflicting `--launchd` + `--format systemd`."""
+    if fmt is not None:
+        if fmt not in UNIT_FORMATS:
+            raise ValueError(f"unsupported unit format {fmt!r}: expected one of"
+                             f" {', '.join(UNIT_FORMATS)}")
+        if launchd and fmt != "launchd":
+            raise ValueError("--launchd cannot be combined with --format systemd")
+        return fmt
+    if launchd:
+        return "launchd"
+    return default_unit_format()
+
+
 def launchd_label(name: str, home: Path | None = None) -> str:
     """Deterministic LaunchAgent label for unit `name` and this cluster home:
     `com.cluster.<home-hash>.{supervisor,client,ui}`"""
@@ -365,6 +395,8 @@ def launchd_plist(name: str, home: Path | None = None, exe: str | None = None,
         "Label": launchd_label(name, resolved),
         "ProgramArguments": program_args,
         "EnvironmentVariables": unit_env(resolved, path, env),
+        "ProcessType": "Interactive",
+        "AbandonProcessGroup": True,
         "RunAtLoad": True,
         "KeepAlive": keep_alive,
         "ThrottleInterval": 5,

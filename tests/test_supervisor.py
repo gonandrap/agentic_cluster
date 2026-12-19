@@ -3,6 +3,7 @@ and leads, usage limits, guard tampering, questions, the lock, the loop, slow or
 
 import json
 import os
+import plistlib
 import signal
 import subprocess
 import sys
@@ -698,11 +699,23 @@ def test_run_once_ticks_and_prints_the_result(conn, cli, fake_claude):
     assert code == 0 and out["ticks"] == 1
 
 
-def test_the_unit_names_this_home(capsys, cluster_home):
+def test_the_unit_names_this_home(capsys, cluster_home, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
     assert main(["supervisor", "unit"]) == 0
     text = capsys.readouterr().out
     assert f'Environment="CLUSTER_HOME={cluster_home}"' in text
     assert "supervisor run" in text and "[Install]" in text
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert main(["supervisor", "unit"]) == 0
+    plist = plistlib.loads(capsys.readouterr().out.encode("utf-8"))
+    assert plist["EnvironmentVariables"]["CLUSTER_HOME"] == str(layout.home_dir(cluster_home))
+    assert plist["ProgramArguments"][1:] == ["supervisor", "run"]
+    assert plist["ProcessType"] == "Interactive"
+    assert plist["AbandonProcessGroup"] is True
+
+    assert main(["supervisor", "unit", "--format", "systemd"]) == 0
+    assert f'Environment="CLUSTER_HOME={cluster_home}"' in capsys.readouterr().out
 
 
 def test_sigterm_stops_the_loop_cleanly(cluster_home, tmp_path):

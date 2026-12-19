@@ -116,21 +116,29 @@ macOS (`launchd` / LaunchAgents):
 
 ```bash
 mkdir -p "${CLUSTER_HOME:-$HOME/.cluster}/logs" ~/Library/LaunchAgents
-cluster supervisor unit --launchd > ~/Library/LaunchAgents/com.cluster.supervisor.plist
-cluster client unit --launchd > ~/Library/LaunchAgents/com.cluster.client.plist
-cluster ui unit --launchd --port 8791 > ~/Library/LaunchAgents/com.cluster.ui.plist   # optional
+cluster supervisor unit > ~/Library/LaunchAgents/com.cluster.supervisor.plist
+cluster client unit > ~/Library/LaunchAgents/com.cluster.client.plist
+cluster ui unit --port 8791 > ~/Library/LaunchAgents/com.cluster.ui.plist   # optional
 launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.cluster.supervisor.plist
 launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.cluster.client.plist
 launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/com.cluster.supervisor.plist     # stop / unload
 ```
 
-`--launchd` is rendering-only (it creates no directories or files and never calls `launchctl`).
-Each plist carries a deterministic `Label` (`com.cluster.<home-hash>.{supervisor,client,ui}`),
-the unit environment below, and log paths under `$CLUSTER_HOME/logs/`, so a second cluster home on
-the same machine does not collide (give its plist files distinct names and pass `--port N` to
-`cluster ui unit`). `cluster upgrade` is systemd-only.
+All three unit verbs accept `--format {systemd,launchd}` (defaulting to `launchd` on macOS and
+`systemd` on Linux; `--launchd` is a backwards-compatible alias for `--format launchd` and cannot
+be combined with `--format systemd`). Rendering is strictly read-only: it creates no directories or
+files and never calls `systemctl` or `launchctl`. Each LaunchAgent plist carries a deterministic
+`Label` (`com.cluster.<home-hash>.{supervisor,client,ui}`), `ProcessType=Interactive` (preventing
+macOS `launchd` from throttling the services and their child processes — `pytest`, `git`, `gh`,
+and vendor CLIs such as `agy`, `claude`, and `codex` — to background QoS),
+`AbandonProcessGroup=true` (so detached session daemons and vendor holders such as `claude --bg`,
+`agy-holder`, and `codex-holder` survive supervisor/client restarts and `launchctl
+bootout`/`kickstart`, matching Linux `KillMode=mixed` + `systemd-run --scope`), `ExitTimeOut`
+matching Linux `TimeoutStopSec` (180 / 90 / 15 s), the unit environment below, and log paths under
+`$CLUSTER_HOME/logs/`, so a second cluster home on the same machine does not collide (give its
+plist files distinct names and pass `--port N` to `cluster ui unit`).
 
-**Unit environment.** Each unit (systemd or `--launchd` plist) carries `CLUSTER_HOME`, `PATH`
+**Unit environment.** Each unit (`systemd` or `launchd` plist) carries `CLUSTER_HOME`, `PATH`
 (captured when the unit is printed), and — when set and non-empty in the calling shell — the
 non-secret identity variables `GH_CONFIG_DIR`, `CLAUDE_CONFIG_DIR`, and `GH_HOST`. On machines with
 multiple GitHub or Claude identities, carrying those paths/host keeps the supervisor's `gh`, `git`,
@@ -138,12 +146,14 @@ and `claude` calls on the same identity instead of silently falling back to the 
 Secrets such as `GH_TOKEN`, `GITHUB_TOKEN`, API keys, and any unlisted variable are never written:
 a unit file is not a secret store.
 
-**A stop is graceful.** The units set `KillMode=mixed`: `systemctl --user stop` sends SIGTERM
-to the main process only. The supervisor finishes the stage in flight (its `git`, `gh` and
-`claude` children run to their end), starts nothing new, gives the merge-queue threads in flight
-20 s and exits 0; the client loop finishes its step in flight and exits 0. A `git` or `gh`
-killed anyway (an old unit file, an OOM kill) is "unknown, retry next tick": never
-`guard_unsafe`, never a hold, and no `queue_error` while stopping. A client loop started with
+**A stop is graceful.** On Linux, the units set `KillMode=mixed`: `systemctl --user stop` sends
+SIGTERM to the main process only. On macOS, the LaunchAgent plists set `ExitTimeOut` and
+`AbandonProcessGroup=true` so `launchctl bootout` sends SIGTERM, waits for a clean exit, and leaves
+detached session daemons untouched. The supervisor finishes the stage in flight (its `git`, `gh`
+and `claude` children run to their end), starts nothing new, gives the merge-queue threads in
+flight 20 s and exits 0; the client loop finishes its step in flight and exits 0. A `git` or `gh`
+killed anyway (an old unit file, an OOM kill) is "unknown, retry next tick": never `guard_unsafe`,
+never a hold, and no `queue_error` while stopping. A client loop started with
 `systemd-run --user --unit=cluster-client ...` is a transient unit: move it to the unit file once
 (docs/client.md "Moving off the transient unit").
 
@@ -163,24 +173,33 @@ cluster upgrade --to <sha|branch|tag>      # --wait-quiet 25: opt in to waiting 
 cluster doctor                             # `process ... STALE`: a process still on the old code
 ```
 
-`cluster upgrade` does the hand procedure, run from a shell (never from a session): it records
-`cluster doctor` and every order's state; refuses (`sessions_in_unit`, also in `--dry-run`)
-when a `claude` process, the Claude Code daemon or a session, runs inside a unit it would
+`cluster upgrade` works on both Linux (`systemd --user`) and macOS (`launchd` / `launchctl` in
+`gui/<uid>`), upgrading every cluster home on the machine that runs from the installed `cluster`
+binary (including wrapper-owned services; LaunchAgent plists and systemd unit files are never
+modified). Run it from a shell (never from a session): it records
+`cluster doctor` and every order's state (on macOS, `cluster doctor` skips the Linux `/proc`
+cgroup scan when `/proc` does not exist); refuses (`sessions_in_unit`, also in `--dry-run`)
+when a `claude` process, the Claude Code daemon or a session, runs inside a systemd unit it would
 stop, since the stop would kill it (`--allow-kill-sessions` stops anyway; `cluster doctor`
 lists them too); builds the commit first, with everything running, into a uv tool directory of
 its own (`$CLUSTER_HOME/versions/<commit>`; a short `--to` becomes the full commit there);
 refuses a commit that raises the store's schema version unless `--wait-quiet` or
 `--allow-schema-change`; records the sessions working at that moment (`working_at_stop`);
-stops `cluster-client` then `cluster-supervisor` by SIGTERM to each main process (`systemctl
---user kill --kill-whom=main`, systemd 252 or later) and waits for each to exit; makes the new
-build live by pointing `~/.local/bin/cluster` (the symlink uv made) at it with one rename, so
+stops each home's client loop then supervisor — on Linux by SIGTERM to each main process
+(`systemctl --user kill --kill-whom=main`, systemd 252 or later), and on macOS via `launchctl
+bootout gui/<uid>/<label>` (so `KeepAlive=true` does not respawn during the swap) — and waits for
+each to exit, then gracefully stops live vendor holders (`agy-holder`, `codex-holder`); makes the
+new build live by pointing `~/.local/bin/cluster` (the symlink uv made) at it with one rename, so
 a hook or verb starting then runs the old tree or the new one, each whole (when `cluster` is
 not a symlink: `uv tool install --force git+<repo>@<commit>` in place, with
 `$CLUSTER_HOME/upgrade.swap` present, which session hooks wait out, at most 15 s); checks
-`cluster doctor` reports that commit; starts the supervisor then the client loop, restarts
-`cluster-ui` when it runs as a unit; then checks the supervisor ticked, the units are active,
-doctor's schema and indexes, no service on the old commit, and that no order became `failed`,
-paused or held, and removes every staged version but the live one and the previous one. A
+`cluster doctor` reports that commit; starts each home's supervisor then client loop (`systemctl
+--user start` on Linux, `launchctl bootstrap gui/<uid> <plist>` and `launchctl kickstart` on
+macOS) and restarts a service-managed UI (`systemctl --user restart` / `launchctl kickstart -k`);
+then checks the supervisor ticked, the services are active,
+doctor's schema and indexes, no service or holder on the old commit, and that no order became
+`failed`, paused, held, or stalled, and removes every staged version but the live one and the
+previous one. A
 failure from the switch on goes back to the previous commit (one rename back to the previous
 tree: no network) and starts the units again; the report says both. Before the
 new code starts, a copy of the store is written with SQLite's backup API

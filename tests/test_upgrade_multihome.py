@@ -1085,3 +1085,58 @@ def test_hand_started_ui_reported_per_home_without_breaking_upgrade(tmp_path):
     assert any("cluster ui" in n and "5544" in n for n in r["notes"])
     rendered = upgrade.render(r)
     assert "hand_ui_pids=5544" in rendered
+
+
+def test_multihome_launchd_dry_run_plans_bootout_bootstrap_without_side_effects(tmp_path):
+    env = _setup_two_launchd_homes(tmp_path)
+    owner = env["owner_home"]
+    host: FakeLaunchdHost = env["host"]
+    link: Path = env["link"]
+    before_fps = {k: _file_fingerprint(p) for k, p in env["plists"].items()}
+
+    # 1. Normal upgrade dry-run: plans staging, bootout, symlink rename, bootstrap, UI kickstart
+    r = upgrade.upgrade(
+        upgrade.Options(dry_run=True, poll_s=5),
+        host,
+        cluster_bin=str(link),
+        root=owner,
+        version=("0.1.0", OLD),
+        url=URL,
+        registry_path=env["reg_file"],
+        launch_agents_dir=env["agents"],
+        uid=UID,
+    )
+    assert r["ok"] is True and r["dry_run"] is True and r["schema_checked"] is False
+    assert r["to"] == NEW
+    plan = r["plan"]
+    assert any(f"launchctl bootout gui/{UID}/com.cluster.supervisor" == c for c in plan)
+    assert any(f"launchctl bootout gui/{UID}/com.jarvis.cluster-node-supervisor" == c for c in plan)
+    assert any(f"launchctl bootstrap gui/{UID} {env['plists']['owner_sup']}" == c for c in plan)
+    assert any(f"launchctl bootstrap gui/{UID} {env['plists']['relay_sup']}" == c for c in plan)
+    assert any(f"launchctl kickstart -k gui/{UID}/com.cluster.ui" == c for c in plan)
+    assert any(f"launchctl kickstart -k gui/{UID}/com.jarvis.cluster-node-ui" == c for c in plan)
+    assert not any(c[:2] in (["launchctl", "bootout"], ["launchctl", "bootstrap"],
+                             ["launchctl", "kickstart"]) for c in host.calls)
+    assert host._current_commit() == OLD
+    assert {k: _file_fingerprint(p) for k, p in env["plists"].items()} == before_fps
+    rendered = upgrade.render(r)
+    assert f"would run: launchctl bootout gui/{UID}/com.cluster.supervisor" in rendered
+    assert f"would run: launchctl bootstrap gui/{UID} {env['plists']['owner_sup']}" in rendered
+
+    # 2. Restart-only dry-run (target already installed, stale service -> plans kickstart -k only)
+    host.calls.clear()
+    host.services["com.jarvis.cluster-node-supervisor"]["commit"] = OLD
+    r2 = upgrade.upgrade(
+        upgrade.Options(to=OLD, dry_run=True, poll_s=5),
+        host,
+        cluster_bin=str(link),
+        root=owner,
+        version=("0.1.0", OLD),
+        url=URL,
+        registry_path=env["reg_file"],
+        launch_agents_dir=env["agents"],
+        uid=UID,
+    )
+    assert r2["ok"] is True and r2["dry_run"] is True
+    assert not any(c[:2] in (["launchctl", "bootout"], ["launchctl", "bootstrap"],
+                             ["launchctl", "kickstart"]) for c in host.calls)
