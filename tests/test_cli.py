@@ -3,7 +3,7 @@ import sys
 
 import pytest
 
-from cluster import client_verbs
+from cluster import __version__, client_verbs
 from cluster.cli import HANDLERS, VERBS, handler_for, main
 
 
@@ -45,7 +45,7 @@ def test_unknown_verb_is_refused(capsys):
 def test_module_entry_point():
     out = subprocess.run([sys.executable, "-m", "cluster", "--version"],
                          capture_output=True, text=True, check=True).stdout
-    assert out.strip() == "cluster 0.1.0 (contract 1)"
+    assert out.strip() == f"cluster {__version__} (contract 1)"
 
 
 # -- push --local-tests (issue 128, part 3)
