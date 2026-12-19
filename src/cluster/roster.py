@@ -15,6 +15,7 @@ Unknown fields are kept in `raw` and otherwise ignored.
 import json
 import os
 import re
+import shutil
 import subprocess
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -101,11 +102,21 @@ def parse(text: str) -> list[Row]:
 
 
 def list_all(env: Mapping[str, str] | None = None, timeout: float = LIST_TIMEOUT_S) -> list[Row]:
-    """Every row of `claude agents --json --all`"""
+    """Every row of `claude agents --json --all` (scrubbed and with `PATH` filtered through
+    `harness.safe_path`, since any `claude` call may start the daemon)"""
+    from . import harness, home
+
+    raw = os.environ if env is None else env
+    run_env = harness.scrub_env(raw)
+    ch = raw.get("CLUSTER_HOME") or str(home.cluster_home())
+    filtered = os.pathsep.join(harness.safe_path(
+        run_env.get("PATH", os.defpath), None, ch, harness.tmp_roots(raw)))
+    run_env["PATH"] = filtered
+    if not filtered or shutil.which("claude", path=filtered) is None:
+        raise RosterError("claude is not on PATH")
     try:
         p = subprocess.run(["claude", "agents", "--json", "--all"], capture_output=True,
-                           text=True, timeout=timeout,
-                           env=dict(env) if env is not None else None)
+                           text=True, timeout=timeout, env=run_env)
     except FileNotFoundError as e:
         raise RosterError("claude is not on PATH") from e
     except subprocess.TimeoutExpired as e:

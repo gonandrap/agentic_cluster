@@ -64,6 +64,7 @@ the supervisor's (step 9).
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import time
@@ -219,12 +220,23 @@ def classify(text: str, returncode: int | None = None) -> StartFailed:
 
 
 def _claude(args: Sequence[str], cwd: Path | str | None, env: Mapping[str, str],
-            timeout: float = CLI_TIMEOUT_S) -> subprocess.CompletedProcess[str]:
+            timeout: float = CLI_TIMEOUT_S, *, cluster_home: str | Path | None = None,
+            guard: Any = None) -> subprocess.CompletedProcess[str]:
     """One `claude` call. A `--bg` call (a start or resume, which starts the Claude Code
     daemon when none runs) made from inside a cluster unit runs in a transient scope of its
     own (`units.scope_prefix`), so a stop of the unit never kills the daemon and its sessions;
-    a scope that cannot be made runs the call plain, once"""
+    a scope that cannot be made runs the call plain, once. `PATH` is always filtered through
+    `harness.safe_path` before looking up `claude` so neither a session nor any daemon this
+    call starts inherits or executes from writable, relative, cluster-home, or temp PATH
+    entries."""
     head = list(args[:list(args).index("--")] if "--" in args else args)
+    ch = cluster_home if cluster_home is not None else layout.home_dir()
+    run_env = dict(env)
+    filtered = os.pathsep.join(harness.safe_path(
+        run_env.get("PATH", os.defpath), guard, ch, harness.tmp_roots(env)))
+    run_env["PATH"] = filtered
+    if not filtered or shutil.which("claude", path=filtered) is None:
+        raise CliMissing("claude is not on PATH")
     argv = ["claude", *args]
     prefix, unscoped = units.scope_prefix() if "--bg" in head else ([], None)
     if unscoped is not None:
@@ -232,7 +244,7 @@ def _claude(args: Sequence[str], cwd: Path | str | None, env: Mapping[str, str],
     try:
         if prefix:
             try:
-                p = subprocess.run([*prefix, *argv], cwd=cwd, env=dict(env),
+                p = subprocess.run([*prefix, *argv], cwd=cwd, env=run_env,
                                    capture_output=True, text=True, timeout=timeout)
                 if not units.scope_failed(p.returncode, p.stderr):
                     units.note_scoped()
@@ -242,7 +254,7 @@ def _claude(args: Sequence[str], cwd: Path | str | None, env: Mapping[str, str],
                 why = "systemd-run went away"
             # the call runs plain: loudly, a daemon it starts dies with this unit's next stop
             _unscoped(units.own_unit() or "unknown", f"no scope: {why}")
-        return subprocess.run(argv, cwd=cwd, env=dict(env), capture_output=True,
+        return subprocess.run(argv, cwd=cwd, env=run_env, capture_output=True,
                               text=True, timeout=timeout)
     except FileNotFoundError as e:
         raise CliMissing("claude is not on PATH") from e

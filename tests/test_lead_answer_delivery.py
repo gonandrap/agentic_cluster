@@ -11,10 +11,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from supfix import ORDER, SupWorld, make
+from supfix import ORDER, SupWorld, cluster_bin_for_test, hermetic_path, make
 
 from cluster import db, vendors, waitverb
 from cluster import supervisor as sv
+from cluster.adapter import Runtime
 from cluster.vendors import agy
 
 
@@ -56,8 +57,10 @@ def w(conn, cli, fake_claude, fake_gh, tmp_path):
 
 
 @pytest.fixture
-def aw(conn, cli, fake_claude, fake_agy, fake_gh, tmp_path):
-    base = make(conn, cli, fake_claude, fake_gh, tmp_path)
+def aw(conn, cli, fake_claude, fake_agy, fake_gh, tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", hermetic_path())
+    base = make(conn, cli, fake_claude, fake_gh, tmp_path,
+                rt=Runtime(cluster_bin=cluster_bin_for_test(tmp_path)))
     world = _AgyWorld(**{k: getattr(base, k) for k in SupWorld.__dataclass_fields__})
     world.fake = fake_agy
     return world
