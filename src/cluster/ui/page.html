@@ -593,7 +593,10 @@ code.cmd { display: inline-block; user-select: all; background: var(--panel);
               el("div", null, "answer with: ", el("code", {cls: "cmd", text: n.answer_command}))];
     },
     ready_for_main: function (n) { return ["PR ", prLink(n.main_pr, n.url), " to main is ready: review and merge it"]; },
-    failed: function (n) { return ["failed" + (n.reason ? ": " + n.reason : "")]; },
+    failed: function (n) {
+      return ["failed" + (n.reason ? ": " + n.reason : "") +
+              (n.refused ? " (" + n.refused.rule + ": " + n.refused.detail + "; " + n.refused.hint + ")" : "")];
+    },
     stalled: function (n) {
       var parts = [n.role + " ", el("code", {text: n.session_id}), " stalled"];
       if (n.activity && n.activity.phase && n.activity.phase !== "idle") {
@@ -797,7 +800,7 @@ code.cmd { display: inline-block; user-select: all; background: var(--panel);
     if (p.finished.length) add(sec, [el("h4", {text: "finished (failed until purged; others for a day)"}),
       table(["order", "vendor", "title", "state", "reason", "PR to main", "when"], p.finished.map(function (f) {
         return el("tr", null, td(el("code", {text: f.order_id})), td(f.vendor || "–"), td(f.title, "wrap"), td(badge(f.state)),
-          td(f.reason || ""), td(prLink(f.main_pr, f.main_pr_url)), td(rel(f.updated_at)));
+          td((f.reason || "") + (f.refused ? " (" + f.refused.rule + ")" : ""), "wrap"), td(prLink(f.main_pr, f.main_pr_url)), td(rel(f.updated_at)));
       }))]);
     return sec;
   }

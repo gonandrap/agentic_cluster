@@ -9,7 +9,8 @@ becomes are in docs/client.md ("The order file"). Required: `kind` (`feature`, `
 (a review only), `bundle`, `model`, `effort`, `vendor` (the CLI the sessions run on; the cluster
 checks the name and the effort against it at push), `models` and `efforts` (tables of role to
 model / effort, over `model` / `effort` for that role; the cluster checks the roles and the
-values at push).
+values at push), `local_tests` (true: run `test_cmd` on the supervisor's machine; needs
+`test_cmd`).
 
 The contract knows two kinds, `work` and `review`. A feature, a work order and an investigation
 are all `work` to the cluster; the client says which in the brief's first line, and an
@@ -35,7 +36,8 @@ HEADERS = {
 }
 KEYS = {"kind", "project", "repo", "default_branch", "title", "brief", "brief_file", "order_id",
         "depends_on", "ci_checks", "test_cmd", "ci_timeout_min", "pr", "bundle", "model",
-        "effort", "vendor", "models", "efforts", "subclusters", "validation_contract"}
+        "effort", "vendor", "models", "efforts", "subclusters", "validation_contract",
+        "local_tests"}
 ROLES = ("lead", "worker", "reviewer", "integrator")
 SUPPORTED_VALIDATION_CONTRACTS = ("outer_owns_review",)
 UNAVAILABLE_VALIDATION_CONTRACTS = ("inner_owns_task_review",)
@@ -70,6 +72,7 @@ class Order:
     efforts: dict[str, str] = field(default_factory=dict)
     subclusters: dict[str, bool] = field(default_factory=dict)
     validation_contract: str | None = None
+    local_tests: bool = False
 
     @property
     def contract_kind(self) -> str:
@@ -78,7 +81,7 @@ class Order:
     def full_brief(self) -> str:
         return HEADERS[self.kind].format(order_id=self.order_id) + "\n\n" + self.brief
 
-    def push_options(self, brief_path: Path) -> list[tuple[str, str | int | None]]:
+    def push_options(self, brief_path: Path) -> list[tuple[str, str | int | bool | None]]:
         """`cluster push` options (each sent as `--name=value`); the brief as `@brief_path`"""
         return [("order-id", self.order_id), ("project", self.project), ("repo", self.repo),
                 ("default-branch", self.default_branch), ("title", self.title),
@@ -92,7 +95,8 @@ class Order:
                 *[("role-effort", f"{role}={e}") for role, e in sorted(self.efforts.items())],
                 *[("role-subcluster", f"{role}={'true' if v else 'false'}")
                   for role, v in sorted(self.subclusters.items())],
-                ("validation-contract", self.validation_contract)]
+                ("validation-contract", self.validation_contract),
+                ("local-tests", True if self.local_tests else None)]
 
 
 def _str(raw: dict[str, Any], key: str, required: bool = False) -> str | None:
@@ -199,6 +203,11 @@ def parse(raw: dict[str, Any], base_dir: Path, content: bytes = b"") -> Order:
     test_cmd = _str(raw, "test_cmd")
     if not ci_checks and not test_cmd:
         raise OrderFileError("give ci_checks or test_cmd: the cluster merges only on green CI")
+    local_tests = raw.get("local_tests", False)
+    if not isinstance(local_tests, bool):
+        raise OrderFileError("local_tests must be true or false")
+    if local_tests and not test_cmd:
+        raise OrderFileError("--local-tests requires --test-cmd")
     pr = _int(raw, "pr")
     if (kind == "review") != (pr is not None):
         raise OrderFileError("pr is required for a review and only for a review")
@@ -228,7 +237,7 @@ def parse(raw: dict[str, Any], base_dir: Path, content: bytes = b"") -> Order:
                  model=_str(raw, "model"), effort=_str(raw, "effort"),
                  vendor=_str(raw, "vendor"), models=_table(raw, "models"),
                  efforts=_table(raw, "efforts"), subclusters=_bool_table(raw, "subclusters"),
-                 validation_contract=validation_contract)
+                 validation_contract=validation_contract, local_tests=local_tests)
 
 
 def load(path: Path) -> Order:

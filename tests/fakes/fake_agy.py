@@ -16,7 +16,10 @@ the directory named by FAKE_AGY_STATE:
                     version that runs a call the hook denied or the client rejected),
                     "acp_prefix": str (call ids over ACP are `<prefix>:<id>`, the hook's
                     `<id>`: a sub-agent's call), "hang": bool (ignores SIGTERM, a cancel
-                    and the end of its stdin)}
+                    and the end of its stdin), "unhooked": [tool names] (tools agy runs
+                    without asking the hook or the client: `manage_task` on agy 1.6.0),
+                    "task_shape": "plain" (a background command's id is `task-<n>`, not
+                    agy 1.6.0's `<conversation id>/task-<n>`)}
     script.jsonl    scripted turns, one per line, taken by the next prompt of any session:
                     {"actions": [...]}; a prompt with no script line opens a turn the test
                     drives through `ctl/<conversation id>/`
@@ -26,7 +29,9 @@ the directory named by FAKE_AGY_STATE:
 
 An action: {"tool": name, "args": {...}, "run": bool, "id": str, "fail_none": bool} (run:
 really execute a run_command / write_file / read_file; otherwise "ok"; id: the call's id;
-fail_none: the call fails with no output, unasked), {"text": "..."}, {"end": {"usage":
+fail_none: the call fails with no output, unasked; background: a run_command that goes to the
+background, not run: its output names its new task id, which `{task}` in any later string
+argument stands for), {"text": "..."}, {"end": {"usage":
 {...}}}, {"raw": {...}} (one message sent as is), {"exit": code} (agy exits mid-turn). Tool
 calls follow agy: the PreToolUse hook from `<G>/config/hooks.json` runs first (deny: the call
 fails, no permission request); a permission request follows for `force_ask` and for shell and
@@ -79,6 +84,7 @@ class Server:
         self.proc: subprocess.Popen[str] | None = None
         self.n = 0
         self.deferred: list[dict[str, Any]] = []
+        self.tasks: list[str] = []  # background command ids, in order
 
     def send(self, obj: dict[str, Any]) -> None:
         with self.out:
@@ -223,7 +229,7 @@ class Server:
                     spawn_conv=act.get("spawn_conv"),
                     root_conv=act.get("root_conv"), no_prefix=bool(act.get("no_prefix")),
                     skip_permission=act.get("skip_permission"),
-                    children=act.get("children"),
+                    children=act.get("children"), background=bool(act.get("background")),
                 )
                 if act.get("_result") and not Path(act["_result"]).exists():
                     _report(act["_result"], res)
@@ -304,9 +310,13 @@ class Server:
              result: str | None = None, *, child_conv: str | None = None,
              spawn_conv: str | None = None, root_conv: str | None = None,
              no_prefix: bool = False, skip_permission: bool | None = None,
-             children: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+             children: list[dict[str, Any]] | None = None,
+             background: bool = False) -> dict[str, Any]:
         """One tool call. Its result goes to the test (`result`) before agy reports the
         call's end: the holder may kill agy as that report arrives"""
+        if self.tasks:
+            args = {k: v.replace("{task}", self.tasks[-1]) if isinstance(v, str) else v
+                    for k, v in args.items()}
 
         def end(res: dict[str, Any], update: dict[str, Any] | None) -> dict[str, Any]:
             if result:
@@ -329,7 +339,9 @@ class Server:
         if fail_none:
             return end({"blocked": True, "reason": "failed", "asked": False},
                        {"sessionUpdate": "tool_call_update", **base, "status": "failed"})
-        decision = self.hook(name, args, tid, child_conv=child_conv, root_conv=root_conv)
+        unhooked = name in (_config().get("unhooked") or ())
+        decision = (None if unhooked else
+                    self.hook(name, args, tid, child_conv=child_conv, root_conv=root_conv))
         if decision and decision.get("decision") == "deny" and not _config().get("ignore_deny"):
             out = f"tool call denied by pre-tool hook: {decision.get('reason')}"
             return end({"blocked": True, "reason": decision.get("reason"), "asked": False},
@@ -338,7 +350,7 @@ class Server:
         skip_perm = (_config().get("skip_permission") if skip_permission is None
                      else bool(skip_permission))
         ask = ((decision or {}).get("decision") == "force_ask"
-               or base["kind"] in ("execute", "edit")) and not skip_perm
+               or base["kind"] in ("execute", "edit")) and not skip_perm and not unhooked
         if ask:
             pid = f"perm_{acp_id}"
             self.update({"sessionUpdate": "tool_call_update", **base, "status": "pending"})
@@ -392,7 +404,17 @@ class Server:
                 return end(res, None)
             return end(res, final)
         out, code = "ok", 0
-        if run:
+        if background and name == "run_command":
+            n = len(self.tasks) + 1
+            task = (f"task-{n}" if _config().get("task_shape") == "plain"
+                    else f"{self.sid}/task-{n}")
+            self.tasks.append(task)
+            out = f"Command is running in the background. TaskId: {task}"
+        elif name == "manage_task" and args.get("Action") == "list":
+            out = json.dumps([{"TaskId": t, "status": "running"} for t in self.tasks])
+        elif name == "manage_task":
+            out = json.dumps({"TaskId": args.get("TaskId"), "status": "running"})
+        elif run:
             out, code = self.execute(name, args)
         failed = code != 0 or (self.turn and self.turn["cancelled"])
         final = {"sessionUpdate": "tool_call_update", **base,
@@ -469,6 +491,11 @@ class FakeAgy:
         (state / "pids").mkdir(parents=True, exist_ok=True)
 
     def config(self, **kw: Any) -> None:
+        # the version a fake prints is this config, not its file: forget the one
+        # this process kept (`vendors.read_version` keys on the binary's stat)
+        from cluster import vendors
+
+        vendors.clear_version_cache()
         data = _read(self.state / "config.json")
         data.update(kw)
         tmp = self.state / f".config.{os.getpid()}.{threading.get_ident()}.tmp"
@@ -507,10 +534,12 @@ class FakeAgy:
              fail_none: bool = False, *, child_conv: str | None = None,
              spawn_conv: str | None = None, root_conv: str | None = None,
              no_prefix: bool = False, skip_permission: bool | None = None,
-             children: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-        """One tool call in the open turn; `late`: its end is reported after the turn"""
+             children: list[dict[str, Any]] | None = None,
+             background: bool = False) -> dict[str, Any]:
+        """One tool call in the open turn; `late`: its end is reported after the turn;
+        `background`: a run_command that goes to the background (its task id is `{task}`)"""
         cmd: dict[str, Any] = {"tool": name, "args": args, "run": run, "late": late,
-                               "id": id, "fail_none": fail_none}
+                               "id": id, "fail_none": fail_none, "background": background}
         if child_conv is not None:
             cmd["child_conv"] = child_conv
         if spawn_conv is not None:

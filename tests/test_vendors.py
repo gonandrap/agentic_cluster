@@ -67,7 +67,8 @@ def test_the_interface_holds_only_what_the_core_calls():
                        "reports_per_call_usage", "explicit_cache_write",
                        "supports_subcluster", "subagent_cost_mode",
                        "reporting_capabilities", "normalize_usage",
-                       "facts", "pending_pauses", "pause_taken", "verification"}
+                       "facts", "pending_pauses", "pause_taken", "verification",
+                       "version_status"}
     assert vendors.Vendor.supports_subcluster is False
     assert vendors.Vendor.subagent_cost_mode == "separate_jsonl"
     assert (vendors.get("claude").supports_subcluster,

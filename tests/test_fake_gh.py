@@ -5,6 +5,7 @@ import subprocess
 
 import pytest
 from fakes.fake_gh import EXIT_PENDING, init_remote
+from gitfix import clean_git_env
 
 REPO = "owner/project"
 
@@ -19,7 +20,8 @@ def gh(*args, cwd=None, check=True):
 
 def git(*args, cwd):
     return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t", *args], cwd=cwd,
-                          capture_output=True, text=True, check=True).stdout.strip()
+                          env=clean_git_env(), capture_output=True, text=True,
+                          check=True).stdout.strip()
 
 
 @pytest.fixture

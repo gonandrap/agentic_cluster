@@ -9,13 +9,43 @@ import os
 
 import homeguard
 import pytest
+from gitfix import scrub_git_config
 
 
 def test_no_cluster_variable_but_the_test_home_reaches_a_test(cluster_home):
-    leaked = sorted(v for v in os.environ
-                    if v.startswith("CLUSTER_") and v not in ("CLUSTER_HOME", "CLUSTER_REGISTRY"))
+    own = ("CLUSTER_HOME", "CLUSTER_REGISTRY", "CLUSTER_REPO_SOURCE")
+    leaked = sorted(v for v in os.environ if v.startswith("CLUSTER_") and v not in own)
     assert leaked == []
     assert os.environ["CLUSTER_HOME"] == str(cluster_home)
+    # the suite's own source, a missing path beside the test home: no test reaches a network
+    assert os.environ["CLUSTER_REPO_SOURCE"] == str(
+        cluster_home.parent / "no-such-source" / "{repo}")
+
+
+def _git_config_vars() -> list[str]:
+    return sorted(v for v in os.environ if v in ("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS")
+                  or v.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")))
+
+
+def test_no_injected_git_config_reaches_a_test():
+    """A suite run as an order's local test command (`queuestate.test_env()`) inherits
+    `GIT_CONFIG_COUNT` and its keys and values, `origin`'s push URL pointing nowhere: the
+    tests that push to their own local remotes would fail"""
+    assert _git_config_vars() == []
+
+
+def test_the_scrub_drops_every_injected_git_config_variable(monkeypatch):
+    """What the autouse guard runs, fed the variables `queuestate.test_env()` injects"""
+    injected = {"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "credential.helper",
+                "GIT_CONFIG_VALUE_0": "", "GIT_CONFIG_KEY_1": "remote.origin.pushurl",
+                "GIT_CONFIG_VALUE_1": "https://cluster-test-command-may-not-push.invalid/",
+                "GIT_CONFIG_PARAMETERS": "'core.askPass='"}
+    for k, v in injected.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    scrub_git_config(monkeypatch)
+    assert _git_config_vars() == []
+    assert os.environ["GIT_CONFIG_NOSYSTEM"] == "1"  # only the injected overrides go
 
 
 @pytest.mark.parametrize("event, args", [

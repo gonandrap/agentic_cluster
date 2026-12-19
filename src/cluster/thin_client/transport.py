@@ -5,8 +5,8 @@ The client stands in for a future external client, so it never opens the store: 
 and write is a `cluster <verb> --json` call and its one printed object (design 2).
 
 Every verb's argv is built by `command`: options as `--name=value` (so a value starting with a
-dash stays a value), then `--json`, then `--`, then the positionals (so an answer such as
-`--json` or `-h` is text, never an option).
+dash stays a value; True is the bare flag `--name`, False and None leave it out), then `--json`,
+then `--`, then the positionals (so an answer such as `--json` or `-h` is text, never an option).
 """
 
 import contextlib
@@ -21,7 +21,7 @@ from typing import Any, Protocol
 
 from .. import CONTRACT
 
-Options = Sequence[tuple[str, str | int | None]]
+Options = Sequence[tuple[str, str | int | bool | None]]
 
 
 class ContractMismatch(Exception):
@@ -29,7 +29,8 @@ class ContractMismatch(Exception):
 
 
 def command(verb: str, positionals: Sequence[str] = (), options: Options = ()) -> list[str]:
-    opts = [f"--{name}={value}" for name, value in options if value is not None]
+    opts = [f"--{name}" if value is True else f"--{name}={value}"
+            for name, value in options if value is not None and value is not False]
     # argparse refuses a bare trailing `--` when the verb takes no positionals
     return [verb, *opts, "--json", *(["--", *positionals] if positionals else [])]
 

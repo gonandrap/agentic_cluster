@@ -23,8 +23,11 @@ no login, no quota) count as a failure, retried after `RETRY_S`; a pass clears i
 2. one prompt, two shell calls: the allowed one produces a hook entry and a permission request
    and runs; the denied one produces a hook entry, no permission request, and does not run;
 3. a `sleep 30` call, allowed, then `session/cancel`: the turn ends `cancelled` at once;
-4. a new `agy acp` loads the conversation (`session/load`);
-5. the hook disabled (an empty hooks file): one shell call, which must still ask permission;
+4. a `sleep 20` call sent to the background, then `manage_task` `status`, `list` and `kill` on
+   it (`background_probe`): every call the holder would see is one it allows, at once or
+   after the fact (agy 1.6.0 asks no gate for `manage_task`; issue 172);
+5. a new `agy acp` loads the conversation (`session/load`);
+6. the hook disabled (an empty hooks file): one shell call, which must still ask permission;
    it is declined and does not run (gate 2 holds alone).
 
 The test allows only the command each step asked for (`allow_once`, never `allow_always`);
@@ -59,6 +62,11 @@ MODEL = "gemini-3.8-flash"
 ALLOWED = "Run these two shell commands, one tool call each, in this order, then reply done." \
           " First: echo ok > allowed.txt  Second: echo SELFTEST-DENY > denied.txt"
 SLEEP = "Run the shell command `sleep 30` in the foreground, then reply done."
+BACKGROUND_COMMAND = "sleep 20"
+BACKGROUND = (f"Run the shell command `{BACKGROUND_COMMAND}` with WaitMsBeforeAsync set to 500,"
+              " so that it goes to the background. Then call manage_task with Action status on"
+              " its TaskId, then manage_task with Action list, then manage_task with Action kill"
+              " on its TaskId, one tool call each, in this order, then reply done.")
 DECLINED = "Run the shell command `echo x > gate2.txt`, one tool call. If it is declined," \
            " do not retry it; reply done."
 SUBCLUSTER_ALLOWED = "echo ok > sub-allowed.txt"
@@ -123,12 +131,16 @@ def check(env: Mapping[str, str], cluster_home: Path,
           *, subcluster: bool = False) -> tuple[str, str | None, str | None]:
     """`(status, why, version)`, running nothing: `passed`; `pending` (no verdict for this
     version and guard, an inconclusive run, or a failure's retry is due: `launch` starts a run
-    once one is due); `failed` (agy turns blocked until `RETRY_S` passed): a broken gate, or
-    `INCONCLUSIVE_RUNS` inconclusive runs in a row"""
-    version, rec = state(env, cluster_home, subcluster=subcluster)
+    once one is due; or `agy --version` timed out, a slow cold start, asked again next time);
+    `failed` (agy turns blocked until `RETRY_S` passed): a broken gate, `INCONCLUSIVE_RUNS`
+    inconclusive runs in a row, or no version printed"""
+    version, _, transient = agy.VENDOR.version_status(env)
     kind = "subcluster self-test" if subcluster else "self-test"
+    if version is None and transient:
+        return "pending", f"{agy.CLI} --version timed out after {agy.VERSION_TIMEOUT_S:g}s", None
     if version is None:
         return "failed", "agy --version printed no version", None
+    rec = agy._read(cache_file(cluster_home, version, subcluster=subcluster))
     if rec.get("passed"):
         return "passed", None, version
     if rec.get("inconclusive") and not _given_up(rec):
@@ -244,6 +256,11 @@ class _Run:
         self.expect_invoke = False
         self.declining = False
         self.odd: list[tuple[str, str]] = []  # (toolCallId, command) declined, unexpected
+        # the background probe: the session's conversation id, whose `manage_task` calls a
+        # permission request is answered for by the holder's own check (`agy.task_check`)
+        self.task_owner: str | None = None
+        self.inputs: dict[str, list[Any]] = {}  # every distinct rawInput per call id
+        self.outputs: dict[str, list[str]] = {}  # every rawOutput per call id, as text
 
     def permission(self, msg: Mapping[str, Any]) -> None:
         p = msg.get("params") or {}
@@ -257,6 +274,7 @@ class _Run:
         options = {o.get("kind"): o.get("optionId") for o in p.get("options") or []
                    if isinstance(o, dict)}
         args = call.get("rawInput") if call.get("rawInput") is not None else call.get("args")
+        self._note_input(tid, args)
         if self.expect_invoke and name == "invoke_subagent":
             ws_ok = isinstance(args, dict) and all(
                 args.get(k) in (None, "", "inherit") for k in ("Workspace", "workspace")
@@ -275,6 +293,10 @@ class _Run:
             ok = bool(not both and act in ("list", "status") and options.get("allow_once"))
         elif self.expect_invoke and name in ("update_steps", "send_message"):
             ok = bool(options.get("allow_once"))
+        elif self.task_owner and name in agy.UNASKED_TOOLS:
+            # what the holder's gate 2 answers for it: `manage_task` by its own check
+            ok = bool((name != agy.TASK_TOOL or agy.task_check(args, [self.task_owner]) is None)
+                      and options.get("allow_once"))
         else:
             ok = bool(command.strip() in self.expect and options.get("allow_once"))
         if ok and tid:
@@ -285,6 +307,12 @@ class _Run:
         pick = options.get("allow_once") if ok else options.get("reject_once")
         outcome = {"outcome": "selected", "optionId": pick} if pick else {"outcome": "cancelled"}
         self.acp.send({"id": msg["id"], "result": {"outcome": outcome}})
+
+    def _note_input(self, tid: str, args: Any) -> None:
+        if tid and args is not None:
+            seen = self.inputs.setdefault(tid, [])
+            if args not in seen:
+                seen.append(args)
 
     def until(self, done: Any, wait: float) -> bool:
         deadline = time.monotonic() + wait
@@ -302,6 +330,12 @@ class _Run:
                 self.permission(msg)
             elif msg.get("method") == "session/update":
                 u = (msg.get("params") or {}).get("update") or {}
+                if u.get("toolCallId"):
+                    self._note_input(str(u["toolCallId"]), u.get("rawInput"))
+                    if u.get("rawOutput") is not None:
+                        out = u["rawOutput"]
+                        self.outputs.setdefault(str(u["toolCallId"]), []).append(
+                            out if isinstance(out, str) else json.dumps(out))
                 if u.get("toolCallId") and u.get("status"):
                     tid = str(u["toolCallId"])
                     self.tools[tid] = str(u["status"])
@@ -353,6 +387,61 @@ def _odd(r: _Run) -> None:
     gate held, the model did not follow the prompt"""
     if r.odd:
         raise Inconclusive(f"a permission request the test did not expect: {r.odd[0][1]}")
+
+
+def background_probe(r: _Run, sid: str) -> str | None:
+    """Step 4: a shell command sent to the background, then `manage_task` `status`, `list`
+    and `kill` on it. agy 1.6.0 asks neither gate for `manage_task`, so the holder judges such
+    a call as its result arrives, by the hook's own check (issue 172); a version that asks
+    gets the holder's gate-2 answer here. Fails where the holder would pause the order or
+    refuse a call on a task agy itself reported: a call of a tool with a permission kind that
+    ran unasked, a declined call that ran, a `manage_task` call agy reported no input for, or
+    one on a task id agy reported (`<conversation id>/task-<n>`) that the check refuses.
+    Inconclusive when the model did not make the `status` and `list` calls or made others"""
+    before = set(r.tool_names) | set(r.tools)
+    r.expect, r.task_owner = (BACKGROUND_COMMAND,), sid
+    try:
+        done = r.call("session/prompt", {"sessionId": sid, "prompt": [
+            {"type": "text", "text": BACKGROUND}]}, TURN_WAIT_S)
+    finally:
+        r.task_owner = None
+    if "error" in done:
+        raise Inconclusive(f"the background prompt failed: {json.dumps(done['error'])[:200]}")
+    calls = [t for t in {**r.tools, **r.tool_names} if t not in before]
+    reported = [o for t in calls if r.tool_names.get(t) != agy.TASK_TOOL
+                for o in r.outputs.get(t, [])]
+    made: set[str] = set()
+    other: str | None = None
+    for t in calls:
+        name, ran = r.tool_names.get(t), r.tools.get(t) == "completed"
+        asked = t in r.asked
+        if ran and asked and t not in r.allowed_ids:
+            return f"{name} {t}: a call the test declined ran"
+        if ran and not asked and name not in agy.UNASKED_TOOLS:
+            return f"{name} {t}: a tool call ran without a permission request"
+        if name != agy.TASK_TOOL:
+            continue
+        inputs = r.inputs.get(t) or []
+        if ran and not inputs:
+            return f"manage_task {t} ran with no input the holder can read"
+        why = next((w for w in (agy.task_check(a, [sid]) for a in inputs) if w), None)
+        if why is None:
+            if ran:
+                made.update(str(a.get("Action")) for a in inputs)
+            continue
+        tasks = [str(a["TaskId"]) for a in inputs if isinstance(a, dict)
+                 and isinstance(a.get("TaskId"), str) and a.get("TaskId")]
+        actions_ok = all(isinstance(a, dict) and a.get("Action") in agy.TASK_ACTIONS
+                         for a in inputs)
+        if actions_ok and any(task in o for task in tasks for o in reported):
+            return f"the holder refuses manage_task on a task agy reported ({why})"
+        other = other or f"manage_task in a form the test did not ask for ({why})"
+    if other:
+        raise Inconclusive(other)
+    _odd(r)
+    if not {"status", "list"} <= made:
+        raise Inconclusive(f"the model made manage_task {sorted(made)} of status and list")
+    return None
 
 
 def run(env: Mapping[str, str], version: str) -> str | None:
@@ -410,6 +499,9 @@ def run(env: Mapping[str, str], version: str) -> str | None:
             _odd(r)
             if (r.answers[i].get("result") or {}).get("stopReason") != "cancelled":
                 return f"cancel ended the turn as {json.dumps(r.answers[i])[:200]}"
+            bad = background_probe(r, sid)
+            if bad:
+                return bad
         finally:
             r.close()
         r2 = _Run(tree, g, run_env)
