@@ -1465,8 +1465,8 @@ def main(_verb: str, argv: list[str]) -> int:
             state = agy._read(d / "state.json")
             pgid = state.get("agy_pgid")
             if isinstance(pgid, int) and not isinstance(pgid, bool) and pgid > 1:
-                with contextlib.suppress(OSError):
-                    os.killpg(pgid, signal.SIGKILL)
+                with contextlib.suppress(Exception):
+                    holder_mod.reap_group(pgid, state.get("agy_started"), grace=0.2, polite=False)
 
     stop_watchdog = holder_mod.start_test_watchdog(d, _on_owner_gone, _force_kill)
 

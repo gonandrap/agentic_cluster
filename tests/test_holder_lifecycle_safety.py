@@ -23,7 +23,7 @@ from homeguard import REAL_CLUSTER_HOME, REAL_HOME
 from supfix import make
 
 from cluster import guards, harness, procs, sessions
-from cluster.vendors import agy, codex, holder
+from cluster.vendors import agy, agy_holder, codex, holder
 
 CID, TASK, SID = "k-0123abcd", "t-1", "s-0000aaaa"
 
@@ -503,3 +503,69 @@ def test_test_owner_env_survives_scrub_and_propagates_through_supervisor_spawns(
             owner.kill()
         with contextlib.suppress(subprocess.TimeoutExpired):
             owner.wait(timeout=5)
+
+
+def test_agy_watchdog_force_kill_verifies_stale_agy_pgid_before_killing(
+        cluster_home: Path, monkeypatch) -> None:
+    """When watchdog force-kills an agy holder before `holder.acp` is set (during setup),
+    a stale `agy_pgid` from a prior run must only be signalled if `agy_started` matches and
+    never if it is our own process group."""
+    spec = _agy_spec(cluster_home, "s-0000f0rc")
+    d = Path(spec["dir"])
+    d.mkdir(parents=True, exist_ok=True)
+    agy._write(d / "launch.json", spec)
+
+    unrelated = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(300)"],
+        start_new_session=True,
+    )
+    matching = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(300)"],
+        start_new_session=True,
+    )
+    captured: list[Callable[[], None]] = []
+
+    def fake_watchdog(_d: Path, _on_trigger: Callable[[], None],
+                      on_force_kill: Callable[[], None], **_kw: Any) -> Callable[[], None]:
+        captured.append(on_force_kill)
+        return lambda: None
+
+    try:
+        matching_started = holder.start_time(matching.pid)
+        assert matching_started is not None
+
+        def fake_run(self: agy_holder.Holder) -> None:
+            assert len(captured) == 1
+            force_kill = captured[0]
+
+            # 1. Stale agy_pgid whose PID was reused (mismatched agy_started): must NOT kill
+            agy._write(d / "state.json", {
+                "agy_pgid": unrelated.pid,
+                "agy_started": "Mon Jan  1 00:00:00 1990",
+            })
+            force_kill()
+            assert procs.alive(unrelated.pid) and _group_live(unrelated.pid)
+
+            # 2. Own process group: must NOT kill self
+            agy._write(d / "state.json", {"agy_pgid": os.getpgid(0), "agy_started": None})
+            force_kill()
+
+            # 3. Matching agy_pgid + agy_started: MUST kill
+            agy._write(d / "state.json", {
+                "agy_pgid": matching.pid,
+                "agy_started": matching_started,
+            })
+            force_kill()
+            matching.wait(timeout=5)
+            assert not _group_live(matching.pid)
+
+        monkeypatch.setattr(holder, "start_test_watchdog", fake_watchdog)
+        monkeypatch.setattr(agy_holder.Holder, "run", fake_run)
+        assert agy_holder.main("agy-holder", [str(d)]) == 0
+        assert procs.alive(unrelated.pid)
+    finally:
+        for p in (unrelated, matching):
+            with contextlib.suppress(OSError):
+                os.killpg(p.pid, signal.SIGKILL)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                p.wait(timeout=5)
