@@ -2750,6 +2750,8 @@ def _scan_xargs_opts(words: list[Word]) -> tuple[int, list[str], str | None]:
             return i, placeholders, None
         if w.opaque:
             return i, placeholders, f"opaque xargs option ({w.raw[:40]})"
+        if brace_expansion(w.raw):
+            return i, placeholders, f"brace expansion in xargs option ({w.raw[:40]})"
         if t.startswith("--"):
             name, has_eq, val = t.partition("=")
             if len(name) < 3:

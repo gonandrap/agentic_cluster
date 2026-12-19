@@ -1467,6 +1467,14 @@ def test_xargs_option_differential_does_not_bypass_guard(w, command, rule):
     # Opaque option, opaque placeholder, missing placeholder, or brace-expanded option/arg
     'xargs "-$OPT" true rm -rf /etc/x',
     "xargs -{0,I} true git push origin HEAD:main",
+    "xargs -E{x,} true rm -rf /etc/x",
+    "xargs -I{x,} true rm -rf /etc/x",
+    "xargs -J{x,} true rm -rf /etc/x",
+    "xargs -d{x,} true rm -rf /etc/x",
+    "xargs -0E{x,} true rm -rf /etc/x",
+    "xargs -I{a,b} echo b",
+    "xargs -i{a,b} echo b",
+    "xargs --replace={a,b} echo b",
     "xargs -n {1,git} push origin HEAD:main",
     "xargs --max-args {1,git} push origin HEAD:main",
     'xargs -I "$P" echo foo',
@@ -1531,3 +1539,17 @@ def test_xargs_placeholders_respects_optional_attached_values():
     assert ph("xargs -0I{} echo {}") == ["{}"]
     assert ph("xargs --replace echo {}") == ["{}"]
     assert ph("xargs --replace=% echo %") == ["%"]
+
+
+def test_scan_xargs_opts_fails_closed_on_brace_expanded_option_tokens():
+    """`_scan_xargs_opts` itself refuses brace-expanded option tokens even on raw parsed words
+    (without `self.command` pre-marking `w.opaque`), while keeping literal `{}` allowed."""
+    for cmd in ("xargs -E{x,} true rm -rf /etc/x", "xargs -I{a,b} echo b",
+                "xargs -i{a,b} echo b", "xargs --replace={a,b} echo b"):
+        words = hook_shell.parse(cmd).commands[0].words[1:]
+        assert guards._scan_xargs_opts(words)[2] is not None, cmd
+    for cmd, want_ph in (("xargs -I{} echo {}", ["{}"]), ("xargs -i{} echo {}", ["{}"]),
+                         ("xargs --replace={} echo {}", ["{}"])):
+        words = hook_shell.parse(cmd).commands[0].words[1:]
+        idx, phs, err = guards._scan_xargs_opts(words)
+        assert err is None and idx == 1 and phs == want_ph, (cmd, idx, phs, err)
