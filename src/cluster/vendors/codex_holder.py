@@ -431,6 +431,7 @@ class Holder(holder.Base):
         self._deferred_idle = False
         self._pending_failure: tuple[str, str] | None = None
         self._stopped = False
+        self._owner_gone = False
         self.grant: str | None = None  # the git dir the profile grants (`codex.own_git_dir`)
         # every approval answered by `(turn_no, item_id, item_kind)`, plus item ids answered
         # or completed in this holder (never reused across calls or turns)
@@ -493,7 +494,7 @@ class Holder(holder.Base):
                 leader = table.get(pgid)
                 self.tool_groups[pgid] = leader[2] if leader is not None else None
                 new = True
-        if new:
+        if new and self.d.is_dir():
             self.save(child_groups=[[g, s] for g, s in sorted(self.tool_groups.items())])
 
     def end_tools(self) -> None:
@@ -688,6 +689,7 @@ class Holder(holder.Base):
         self.hooks_start = len(self._hook_entries())
         env = app_server_env(s, home)
         env[holder.MARK_ENV] = self.mark
+        self._check_setup_stop("setup")
         with open(self.d / "codex.stderr", "ab") as stderr:
             self.rpc = Rpc([codex.CLI, "app-server"], str(s["cwd"]), env, stderr)
         # recorded before the app-server gets any request: the next holder or a stop must be
@@ -698,7 +700,9 @@ class Holder(holder.Base):
             if started is not None:
                 break
             time.sleep(0.1)
-        self.save(pid=os.getpid(), version=ver, commit=commit, child_pgid=self.rpc.pgid,
+        self.save(pid=os.getpid(),
+                  pid_started=self.state.get("pid_started") or holder.start_time(os.getpid()),
+                  version=ver, commit=commit, child_pgid=self.rpc.pgid,
                   child_started=started, status="starting")
         if started is None:
             # the holder's own child: killed and waited for (a group of the holder's own
@@ -1293,6 +1297,15 @@ class Holder(holder.Base):
             rpc = self.rpc
             if rpc is None or self._tools_ended:
                 return
+            if self._owner_gone:
+                with contextlib.suppress(OSError, ValueError, AssertionError):
+                    assert rpc.p.stdin is not None
+                    rpc.p.stdin.close()
+                rpc.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    rpc.p.wait(2.0)
+                self.kill_tool_groups(polite=False)
+                return
             try:
                 self.drain_rpc()
                 if self.turn and not self._tools_ended:
@@ -1337,16 +1350,18 @@ class Holder(holder.Base):
             if self._tools_ended:
                 return
             ok = self.kill_tool_groups()
-            if not (self.sweep() and ok):
+            if not (self.sweep() and ok) and self.d.is_dir():
                 self.save(tools_unverified="codex_tools_unverified")
             # a tool or late output may have tampered with the grant during polite shutdown
-            failure = self._check_turn_and_grant()
-            if failure is not None:
-                self.fail(*failure)
+            if self.d.is_dir():
+                failure = self._check_turn_and_grant()
+                if failure is not None:
+                    self.fail(*failure)
         finally:
             self._stopped = True
-            self._repost_unanswered()
-            self._flush_pending_failure()
+            if self.d.is_dir():
+                self._repost_unanswered()
+                self._flush_pending_failure()
 
 
 def _error_code(error: Any) -> str:
@@ -1378,7 +1393,28 @@ def main(_verb: str, argv: list[str]) -> int:
     if fd is None:
         return 0  # another holder holds the session
     h = Holder(d)
+    h.save(pid=os.getpid(), pid_started=holder.start_time(os.getpid()))
     signal.signal(signal.SIGTERM, lambda *_: setattr(h, "stopping", True))
+
+    def _on_owner_gone() -> None:
+        h._owner_gone = True
+        h.stopping = True
+
+    def _force_kill() -> None:
+        rpc = h.rpc
+        if rpc is not None:
+            with contextlib.suppress(OSError):
+                rpc.kill()
+        with contextlib.suppress(Exception):
+            h.kill_tool_groups(polite=False)
+        if rpc is None and d.is_dir():
+            state = holder.read_json(d / "state.json")
+            pgid = state.get("child_pgid")
+            if isinstance(pgid, int) and not isinstance(pgid, bool) and pgid > 1:
+                with contextlib.suppress(Exception):
+                    holder.reap_group(pgid, state.get("child_started"), grace=0.2, polite=False)
+
+    stop_watchdog = holder.start_test_watchdog(d, _on_owner_gone, _force_kill)
     from .. import procs, schema
 
     cluster_home = _cluster_home(d, h.spec)
@@ -1389,17 +1425,22 @@ def main(_verb: str, argv: list[str]) -> int:
                 h.run()
             except Failure as e:
                 print(f"codex-holder: {e}", file=sys.stderr)
-                h.ended(e.code, e.detail)
+                if d.is_dir():
+                    h.ended(e.code, e.detail)
             except Exception as e:  # noqa: BLE001 - recorded, then the holder ends
-                h.ended(*uncaught(e, started=h.started))
+                if d.is_dir():
+                    h.ended(*uncaught(e, started=h.started))
                 raise
             finally:
                 try:
                     h.stop()
                 finally:
-                    h.save(status="stopped")
-                    (d / "stop").unlink(missing_ok=True)
+                    if d.is_dir():
+                        with contextlib.suppress(OSError):
+                            h.save(status="stopped")
+                        (d / "stop").unlink(missing_ok=True)
     finally:
+        stop_watchdog()
         with contextlib.suppress(OSError):
             os.close(fd)
     return 0

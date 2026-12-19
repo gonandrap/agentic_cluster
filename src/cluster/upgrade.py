@@ -130,6 +130,19 @@ StopHoldersFn = Callable[[Path, float], dict[str, Any]]
 ListHoldersFn = Callable[[Path], list[dict[str, Any]]]
 
 
+def ls_remote_commit(out: str) -> str | None:
+    """The commit of the first ref `git ls-remote` lists (a branch before a tag). An annotated
+    tag's own line names the tag object, which no install records as its commit: its peeled
+    line (`refs/tags/X^{}`) names the commit"""
+    refs = [(ref, sha) for sha, _, ref in (line.partition("\t") for line in out.splitlines())
+            if _SHA.match(sha)]
+    peeled = {ref.removesuffix("^{}"): sha for ref, sha in refs if ref.endswith("^{}")}
+    for ref, sha in refs:
+        if not ref.endswith("^{}"):
+            return peeled.get(ref, sha)
+    return None
+
+
 class Runner(Protocol):
     def run(self, argv: Sequence[str], timeout: float | None = None) -> tuple[int, str, str]:
         """Run `argv`; (exit code, stdout, stderr). Never raises for a non-zero exit"""
@@ -618,14 +631,14 @@ class Upgrade:
         if _SHA.match(self.opts.to):
             return self.opts.to
         code, out, err = self.call(["git", "ls-remote", url, f"refs/heads/{self.opts.to}",
-                                    f"refs/tags/{self.opts.to}"])
+                                    f"refs/tags/{self.opts.to}",
+                                    f"refs/tags/{self.opts.to}^{{}}"])
         if code != 0:
             raise Failed("resolve", f"git ls-remote exited {code}: {err.strip()[:300]}")
-        for line in out.splitlines():
-            sha, _, _ref = line.partition("\t")
-            if _SHA.match(sha):
-                return sha
-        raise Failed("resolve", f"{self.opts.to!r} is not a branch or tag of {url}")
+        sha = ls_remote_commit(out)
+        if sha is None:
+            raise Failed("resolve", f"{self.opts.to!r} is not a branch or tag of {url}")
+        return sha
 
     # -- stopping and starting services
 
