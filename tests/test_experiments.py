@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from cluster import db, experiments, expfile, harness, machines, orders, schema
+from cluster import db, experiments, expfile, harness, machines, orders, queue, schema
 from cluster.cli import main
 from cluster.errors import VerbError
 
@@ -564,3 +564,126 @@ def test_orders_module_machines_unchanged():
     assert machines.EXPERIMENT.legal("running", "decided")
     assert not machines.EXPERIMENT.legal("decided", "cancelled")
     assert orders.PushArgs.hashed is not None
+
+
+# -- local_tests support (Deliverable 1)
+
+
+def test_local_tests_parse_push_and_queue_flag(tmp_path, cli, conn):
+    spec_path = _write_spec(
+        tmp_path,
+        _minimal_toml(extra_top='exp_id = "exp-local"\nlocal_tests = true'),
+        name="local.toml",
+    )
+    spec = expfile.load(spec_path)
+    assert spec.local_tests is True
+
+    code, res = cli("exp", "push", str(spec_path), "--base-sha", SHA1)
+    assert code == 0, res
+    assert res["local_tests"] is True
+    for arm in res["arms"]:
+        assert queue.local_tests(conn, arm["order_id"]) is True
+
+    # Idempotent replay preserves local_tests in payload
+    code, replay = cli("exp", "push", str(spec_path), "--base-sha", SHA1)
+    assert code == 0, replay
+    assert replay["duplicate"] is True
+    assert replay["local_tests"] is True
+
+    # Default (omitted local_tests) keeps queue.local_tests False and local_tests=False in payload
+    spec_off = _write_spec(
+        tmp_path, _minimal_toml(extra_top='exp_id = "exp-nolocal"'), name="nolocal.toml"
+    )
+    code, res_off = cli("exp", "push", str(spec_off), "--base-sha", SHA2)
+    assert code == 0, res_off
+    assert res_off["local_tests"] is False
+    for arm in res_off["arms"]:
+        assert queue.local_tests(conn, arm["order_id"]) is False
+
+
+def test_local_tests_validation_errors(tmp_path):
+    # local_tests = true without test_cmd (only ci_checks given)
+    raw_no_cmd = {
+        "kind": "feature", "project": "demo", "repo": "owner/demo", "default_branch": "main",
+        "title": "No Test Cmd", "brief": "x", "ci_checks": ["ci/test"], "local_tests": True,
+        "arms": {"a": {}, "b": {}},
+    }
+    with pytest.raises(expfile.ExpFileError, match="^local_tests requires test_cmd$"):
+        expfile.parse(raw_no_cmd, tmp_path)
+
+    # Non-bool local_tests values must be rejected strictly
+    for bad in ("yes", "true", 1, 0, None):
+        raw_bad = {
+            "kind": "feature", "project": "demo", "repo": "owner/demo", "default_branch": "main",
+            "title": "Bad Local", "brief": "x", "test_cmd": "pytest", "local_tests": bad,
+            "arms": {"a": {}, "b": {}},
+        }
+        with pytest.raises(expfile.ExpFileError, match="^local_tests must be true or false$"):
+            expfile.parse(raw_bad, tmp_path)
+
+
+def test_local_tests_spec_hash_backward_compatibility(tmp_path):
+    base_raw = {
+        "kind": "feature", "project": "demo", "repo": "owner/demo", "default_branch": "main",
+        "title": "Hash Compat", "brief": "same brief", "test_cmd": "uv run pytest",
+        "arms": {"a": {"vendor": "claude"}, "b": {"vendor": "claude"}},
+    }
+    spec_omitted = expfile.parse(dict(base_raw), tmp_path)
+    spec_false = expfile.parse({**base_raw, "local_tests": False}, tmp_path)
+    spec_true = expfile.parse({**base_raw, "local_tests": True}, tmp_path)
+
+    assert spec_omitted.local_tests is False
+    assert spec_false.local_tests is False
+    assert spec_true.local_tests is True
+    assert spec_omitted.spec_hash == spec_false.spec_hash
+    assert spec_true.spec_hash != spec_omitted.spec_hash
+
+
+# -- cluster exp summary CLI & usage (Deliverable 4)
+
+
+def test_exp_summary_cli_json_markdown_conflict_and_usage(tmp_path, cli, capsys):
+    # Usage documents summary and judge --permutations
+    capsys.readouterr()
+    assert main(["exp", "--help"]) == 0
+    help_out = capsys.readouterr().out
+    assert "summary [--since <window>] [--project <p>] [--json | --markdown]" in help_out
+    assert "[--permutations <k>]" in help_out
+
+    spec_path = _write_spec(tmp_path, _minimal_toml(extra_top='exp_id = "exp-sum-cli"'))
+    assert cli("exp", "push", str(spec_path), "--base-sha", SHA1)[0] == 0
+
+    code, res = cli("exp", "summary")
+    assert code == 0, res
+    assert res["ok"] is True
+    assert res["totals"]["experiments_total"] == 1
+    assert res["totals"]["experiments_held"] == 1
+    assert res["totals"]["arms_total"] == 2
+    assert len(res["profiles"]) == 2
+
+    # Text rendering
+    capsys.readouterr()
+    assert main(["exp", "summary"]) == 0
+    txt = capsys.readouterr().out
+    assert "Experiment Summary" in txt
+    assert "claude/sonnet/high" in txt
+
+    # Markdown rendering
+    capsys.readouterr()
+    assert main(["exp", "summary", "--markdown", "--project", "demo", "--since", "7d"]) == 0
+    md = capsys.readouterr().out
+    assert "# Experiment Summary" in md
+    assert "| Profile |" in md
+    assert "\\|" in md
+
+    # --json + --markdown conflict refused with bad_args (exit 2)
+    capsys.readouterr()
+    assert main(["exp", "summary", "--json", "--markdown"]) == 2
+    err = json.loads(capsys.readouterr().out)
+    assert err["ok"] is False
+    assert err["error"] == "bad_args"
+
+    # Invalid --since refused with bad_args (exit 2)
+    code, bad_since = cli("exp", "summary", "--since", "0d")
+    assert code == 2
+    assert bad_since["error"] == "bad_args"

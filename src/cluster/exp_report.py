@@ -20,7 +20,10 @@ Implements Decisions E9 and E12 (`docs/decisions/experiments.md`):
 """
 
 import json
+import re
 import sqlite3
+import statistics
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +45,9 @@ RUBRIC_DIMS = ("correctness", "completeness", "architecture", "tests", "diff_hyg
 ROLE_COLS = ("lead", "workers", "reviewers", "integrator", "client_lead")
 TOKEN_CLASSES = ("input", "cache_read", "cache_write", "output")
 TERMINAL_ORDERS = frozenset({"merged", "cancelled", "failed"})
+_SINCE_REL = re.compile(r"^([0-9]+)([hdw])$")
+_SINCE_ISO = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+_UNIT_SECONDS = {"h": 3600.0, "d": 86400.0, "w": 7 * 86400.0}
 
 
 def _load_json(raw: str | None) -> Any:
@@ -649,6 +655,316 @@ def list_scorecards(conn: sqlite3.Connection, *, project: str | None = None,
         return _run()
 
 
+# -- cross-experiment analytics (`cluster exp summary`)
+
+
+def parse_since(raw: str | None, now: float | None = None) -> float | None:
+    """Parse a `--since` window (`<int>h`, `<int>d`, `<int>w`, or `YYYY-MM-DD` UTC) into a POSIX
+    timestamp, or `None` when omitted"""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise VerbError("bad_args", detail="since must be <int>h, <int>d, <int>w, or YYYY-MM-DD")
+    s = raw.strip()
+    m = _SINCE_REL.match(s)
+    if m is not None:
+        amount = int(m.group(1))
+        if amount <= 0:
+            raise VerbError("bad_args", detail=f"invalid --since {raw!r}: duration must be > 0")
+        ref = db.now() if now is None else float(now)
+        return ref - amount * _UNIT_SECONDS[m.group(2)]
+    m_iso = _SINCE_ISO.match(s)
+    if m_iso is not None:
+        year, month, day = int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))
+        try:
+            dt = datetime(year, month, day, tzinfo=UTC)
+        except ValueError as exc:
+            raise VerbError("bad_args", detail=f"invalid --since date {raw!r}: {exc}") from exc
+        return dt.timestamp()
+    raise VerbError(
+        "bad_args",
+        detail=f"invalid --since {raw!r}: expected <int>h, <int>d, <int>w, or YYYY-MM-DD",
+    )
+
+
+def _subclusters_canonical(sc: dict[str, bool] | None) -> str:
+    if not sc:
+        return "none"
+    enabled = sorted(role for role, on in sc.items() if on)
+    return ",".join(enabled) if enabled else "none"
+
+
+def _profile_key(prof: dict[str, Any]) -> tuple[str, str | None, str | None, str | None, str]:
+    vendor = str(prof.get("vendor") or "-")
+    model = prof.get("model") or None
+    effort = prof.get("effort") or None
+    harness_label = prof.get("harness_label") or None
+    subclusters = _subclusters_canonical(prof.get("role_subclusters"))
+    return (vendor, model, effort, harness_label, subclusters)
+
+
+def _format_signature(key: tuple[str, str | None, str | None, str | None, str]) -> str:
+    vendor, model, effort, harness_label, subclusters = key
+    dash = "-"
+    return (
+        f"{vendor}/{model or dash}/{effort or dash}"
+        f" | {harness_label or dash} | sub:{subclusters}"
+    )
+
+
+def _median(vals: list[int | float], ndigits: int = 4) -> float | None:
+    if not vals:
+        return None
+    return round(float(statistics.median(vals)), ndigits)
+
+
+def _empty_summary(*, since: str | None, since_ts: float | None, project: str | None,
+                   as_of: float) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "contract": CONTRACT,
+        "since": since,
+        "since_ts": since_ts,
+        "project": project,
+        "as_of": as_of,
+        "totals": {
+            "experiments_total": 0,
+            "experiments_decided": 0,
+            "experiments_running": 0,
+            "experiments_held": 0,
+            "experiments_cancelled": 0,
+            "arms_total": 0,
+            "judgements_completed": 0,
+            "total_arm_usd": None,
+            "arms_usd_measured": 0,
+            "total_judge_usd": None,
+            "judgements_usd_measured": 0,
+        },
+        "profiles": [],
+    }
+
+
+def _build_summary_in_read(
+    conn: sqlite3.Connection,
+    *,
+    since: str | None,
+    since_ts: float | None,
+    project: str | None,
+    table: prices.Table,
+    client: dict[str, Any],
+    now: float,
+) -> dict[str, Any]:
+    if not status.has_table(conn, "experiments") or not status.has_table(
+        conn, "experiment_arms"
+    ):
+        return _empty_summary(since=since, since_ts=since_ts, project=project, as_of=now)
+
+    clauses: list[str] = []
+    params: list[Any] = []
+    if since_ts is not None:
+        clauses.append("created_at >= ?")
+        params.append(since_ts)
+    if project is not None:
+        clauses.append("project = ?")
+        params.append(project)
+    sql = "SELECT exp_id FROM experiments"
+    if clauses:
+        sql += " WHERE " + " AND ".join(clauses)
+    sql += " ORDER BY created_at DESC, exp_id"
+    exp_rows = conn.execute(sql, params).fetchall()
+
+    exp_total = 0
+    exp_decided = 0
+    exp_running = 0
+    exp_held = 0
+    exp_cancelled = 0
+    arms_total = 0
+    judgements_completed = 0
+    arm_usd_all: list[float] = []
+    judge_usd_all: list[float] = []
+
+    buckets: dict[tuple[str, str | None, str | None, str | None, str], dict[str, Any]] = {}
+
+    for r in exp_rows:
+        sc = _build_in_read(
+            conn, str(r["exp_id"]), baseline=None, table=table, client=client, now=now,
+        )
+        exp_total += 1
+        st = sc["state"]
+        if st == "decided":
+            exp_decided += 1
+        elif st in ("running", "judging"):
+            exp_running += 1
+        elif st == "held":
+            exp_held += 1
+        elif st == "cancelled":
+            exp_cancelled += 1
+
+        for j in sc["judgements"]:
+            if j["state"] == "completed":
+                judgements_completed += 1
+                j_usd = j.get("cost_usd")
+                if isinstance(j_usd, int | float) and not isinstance(j_usd, bool):
+                    judge_usd_all.append(float(j_usd))
+
+        latest_j = sc.get("latest_judgement")
+        is_decided = st == "decided"
+        winner_arm = sc.get("winner_arm")
+
+        for arm in sc["arms"]:
+            arms_total += 1
+            key = _profile_key(arm["profile"])
+            b = buckets.get(key)
+            if b is None:
+                b = {
+                    "runs": 0,
+                    "decided_runs": 0,
+                    "wins": 0,
+                    "judge_runs": 0,
+                    "judge_wins": 0,
+                    "usd": [],
+                    "working_s": [],
+                    "turns": [],
+                    "first_pass_rate": [],
+                    "internal_findings": [],
+                    "external_bugs": [],
+                    "judge_score": [],
+                }
+                buckets[key] = b
+
+            b["runs"] += 1
+            if is_decided:
+                b["decided_runs"] += 1
+                if winner_arm == arm["arm_name"]:
+                    b["wins"] += 1
+            if latest_j is not None:
+                b["judge_runs"] += 1
+                if latest_j.get("winner_arm") == arm["arm_name"]:
+                    b["judge_wins"] += 1
+
+            usd = arm["cost"]["usd_total"]
+            if isinstance(usd, int | float) and not isinstance(usd, bool):
+                arm_usd_all.append(float(usd))
+                b["usd"].append(float(usd))
+
+            ws = arm["velocity"]["working_s"]
+            if isinstance(ws, int | float) and not isinstance(ws, bool):
+                b["working_s"].append(float(ws))
+
+            turns = arm["cost"]["calls_or_turns"]
+            if (
+                isinstance(turns, int | float)
+                and not isinstance(turns, bool)
+                and (turns > 0 or "no_usage_measured" not in arm["cost"]["known_gaps"])
+            ):
+                b["turns"].append(float(turns))
+
+            fpr = arm["quality"]["first_pass_rate"]
+            if isinstance(fpr, int | float) and not isinstance(fpr, bool):
+                b["first_pass_rate"].append(float(fpr))
+
+            findings = arm["quality"]["internal_findings"]
+            if isinstance(findings, int | float) and not isinstance(findings, bool):
+                b["internal_findings"].append(int(findings))
+
+            j_view = arm.get("judge")
+            if isinstance(j_view, dict):
+                ext_bugs = (j_view.get("external_bugs") or {}).get("total")
+                if isinstance(ext_bugs, int) and not isinstance(ext_bugs, bool):
+                    b["external_bugs"].append(ext_bugs)
+                j_mean = (j_view.get("rubric") or {}).get("mean")
+                if isinstance(j_mean, int | float) and not isinstance(j_mean, bool):
+                    b["judge_score"].append(float(j_mean))
+
+    profiles: list[dict[str, Any]] = []
+    for key, b in buckets.items():
+        vendor, model, effort, harness_label, subclusters = key
+        decided_runs = b["decided_runs"]
+        wins = b["wins"]
+        judge_runs = b["judge_runs"]
+        judge_wins = b["judge_wins"]
+        profiles.append({
+            "signature": _format_signature(key),
+            "vendor": vendor,
+            "model": model,
+            "effort": effort,
+            "harness_label": harness_label,
+            "subclusters": subclusters,
+            "runs": b["runs"],
+            "decided_runs": decided_runs,
+            "wins": wins,
+            "win_rate": round(wins / decided_runs, 4) if decided_runs > 0 else None,
+            "judge_runs": judge_runs,
+            "judge_wins": judge_wins,
+            "judge_win_rate": round(judge_wins / judge_runs, 4) if judge_runs > 0 else None,
+            "median_usd": _median(b["usd"], 4),
+            "median_working_s": _median(b["working_s"], 1),
+            "median_turns": _median(b["turns"], 2),
+            "median_first_pass_rate": _median(b["first_pass_rate"], 4),
+            "median_internal_findings": _median(b["internal_findings"], 2),
+            "median_external_bugs": _median(b["external_bugs"], 2),
+            "median_judge_score": _median(b["judge_score"], 2),
+        })
+
+    profiles.sort(
+        key=lambda p: (
+            -(p["win_rate"] if p["win_rate"] is not None else -1.0),
+            -p["runs"],
+            p["signature"],
+        )
+    )
+
+    return {
+        "ok": True,
+        "contract": CONTRACT,
+        "since": since,
+        "since_ts": since_ts,
+        "project": project,
+        "as_of": now,
+        "totals": {
+            "experiments_total": exp_total,
+            "experiments_decided": exp_decided,
+            "experiments_running": exp_running,
+            "experiments_held": exp_held,
+            "experiments_cancelled": exp_cancelled,
+            "arms_total": arms_total,
+            "judgements_completed": judgements_completed,
+            "total_arm_usd": round(sum(arm_usd_all), 4) if arm_usd_all else None,
+            "arms_usd_measured": len(arm_usd_all),
+            "total_judge_usd": round(sum(judge_usd_all), 4) if judge_usd_all else None,
+            "judgements_usd_measured": len(judge_usd_all),
+        },
+        "profiles": profiles,
+    }
+
+
+def build_summary(
+    conn: sqlite3.Connection,
+    *,
+    since: str | None = None,
+    project: str | None = None,
+    home_dir: Path | None = None,
+    table: prices.Table | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Aggregate cross-experiment win rates and median operational/quality metrics grouped by
+    canonical profile + harness signature in a single `db.read()` snapshot. V4-safe."""
+    ts = db.now() if now is None else float(now)
+    since_ts = parse_since(since, now=ts)
+    price_table = prices.load(home_dir) if table is None else table
+    client = _client_state(home_dir)
+    if conn.in_transaction:
+        return _build_summary_in_read(
+            conn, since=since, since_ts=since_ts, project=project,
+            table=price_table, client=client, now=ts,
+        )
+    with db.read(conn):
+        return _build_summary_in_read(
+            conn, since=since, since_ts=since_ts, project=project,
+            table=price_table, client=client, now=ts,
+        )
+
+
 # -- formatting helpers & renderers (CLI text table and GFM Markdown)
 
 
@@ -1000,6 +1316,111 @@ def render_markdown(sc: dict[str, Any]) -> str:
             lines.append(f"> {_md_escape(latest['rationale'])}")
         lines.append("")
 
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _fmt_num(v: int | float | None) -> str:
+    if v is None:
+        return "-"
+    if float(v).is_integer():
+        return str(int(v))
+    return f"{v:.2f}".rstrip("0").rstrip(".")
+
+
+def _fmt_rate_with_counts(rate: float | None, wins: int, denom: int) -> str:
+    if rate is None:
+        return "-"
+    return f"{_fmt_pct(rate)} ({wins}/{denom})"
+
+
+def _summary_table_rows(summary: dict[str, Any]) -> tuple[list[str], list[list[str]]]:
+    headers = [
+        "Profile", "Runs", "Win Rate", "Judge Win", "Med USD", "Med Work",
+        "Med Turns", "1st-Pass", "Findings", "Ext Bugs", "Judge",
+    ]
+    rows: list[list[str]] = []
+    for p in summary["profiles"]:
+        j_score = (
+            f"{p['median_judge_score']:.2f}" if p["median_judge_score"] is not None else "-"
+        )
+        rows.append([
+            str(p["signature"]),
+            str(p["runs"]),
+            _fmt_rate_with_counts(p["win_rate"], p["wins"], p["decided_runs"]),
+            _fmt_rate_with_counts(p["judge_win_rate"], p["judge_wins"], p["judge_runs"]),
+            _fmt_usd(p["median_usd"]),
+            _fmt_dur(p["median_working_s"]),
+            _fmt_num(p["median_turns"]),
+            _fmt_pct(p["median_first_pass_rate"]),
+            _fmt_num(p["median_internal_findings"]),
+            _fmt_num(p["median_external_bugs"]),
+            j_score,
+        ])
+    return headers, rows
+
+
+def render_summary_text(summary: dict[str, Any]) -> str:
+    """Aligned CLI table for `cluster exp summary`"""
+    t = summary["totals"]
+    since_label = summary["since"] or "all"
+    proj_label = summary["project"] or "all"
+    out = [
+        f"Experiment Summary (since: {since_label}  project: {proj_label})",
+        f"  experiments: {t['experiments_total']}"
+        f" (decided={t['experiments_decided']}, running={t['experiments_running']},"
+        f" held={t['experiments_held']}, cancelled={t['experiments_cancelled']})"
+        f"  arms: {t['arms_total']}  judgements: {t['judgements_completed']}",
+        f"  arm USD: {_fmt_usd(t['total_arm_usd'])}"
+        f" ({t['arms_usd_measured']}/{t['arms_total']} measured)"
+        f"  judge USD: {_fmt_usd(t['total_judge_usd'])}"
+        f" ({t['judgements_usd_measured']}/{t['judgements_completed']} measured)",
+    ]
+    if not summary["profiles"]:
+        out.append("\nno matching experiments")
+        return "\n".join(out)
+
+    headers, rows = _summary_table_rows(summary)
+    widths = [
+        max(len(headers[i]), *(len(r[i]) for r in rows))
+        for i in range(len(headers))
+    ]
+    fmt = "  ".join(f"{{:<{w}}}" for w in widths)
+    sep = "  ".join("-" * w for w in widths)
+    out += ["", fmt.format(*headers).rstrip(), sep]
+    for r in rows:
+        out.append(fmt.format(*r).rstrip())
+    return "\n".join(out)
+
+
+def render_summary_markdown(summary: dict[str, Any]) -> str:
+    """Valid GFM Markdown table for `cluster exp summary --markdown`"""
+    t = summary["totals"]
+    since_label = summary["since"] or "all"
+    proj_label = summary["project"] or "all"
+    lines = [
+        "# Experiment Summary",
+        "",
+        f"**Since:** `{since_label}` | **Project:** `{proj_label}`"
+        f" | **Experiments:** {t['experiments_total']}"
+        f" (decided: {t['experiments_decided']}, running: {t['experiments_running']},"
+        f" held: {t['experiments_held']}, cancelled: {t['experiments_cancelled']})"
+        f" | **Arms:** {t['arms_total']} | **Judgements:** {t['judgements_completed']}",
+        "",
+        f"**Arm USD:** {_fmt_usd(t['total_arm_usd'])}"
+        f" ({t['arms_usd_measured']}/{t['arms_total']} measured)"
+        f" | **Judge USD:** {_fmt_usd(t['total_judge_usd'])}"
+        f" ({t['judgements_usd_measured']}/{t['judgements_completed']} measured)",
+        "",
+    ]
+    if not summary["profiles"]:
+        lines.append("No matching experiments.")
+        return "\n".join(lines).rstrip() + "\n"
+
+    headers, rows = _summary_table_rows(summary)
+    lines.append("| " + " | ".join(_md_escape(h) for h in headers) + " |")
+    lines.append("| " + " | ".join(["---"] * len(headers)) + " |")
+    for r in rows:
+        lines.append("| " + " | ".join(_md_escape(c) for c in r) + " |")
     return "\n".join(lines).rstrip() + "\n"
 
 #: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
