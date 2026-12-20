@@ -1603,9 +1603,20 @@ order's cleanup deletes its reopen records.
 `cluster client` uses public verbs only; `$CLUSTER_HOME/client.toml` holds `cap = 3`,
 `max_ready = 3`, `notify_cmd`, `learn_cmd` (all keys: `docs/client.md`). Every push lands `held`.
 `cluster client run` is the only releaser (`flock` on `client.lock`): each tick, per project, while
-`live_count < cap` and fewer than `max_ready` of the project's orders are `ready_for_main` (0
-disables this hold), it releases the oldest `held` order, so releases never race and PRs to `main`
-do not pile up unmerged. `ready_for_main` still is not live (2.4); the hold is the client's own. It
+`live_count < cap` and fewer than `max_ready` of the project's pending merges are `ready_for_main`
+(0 disables this hold), it releases held units in FIFO order, so releases never race and PRs to
+`main` do not pile up unmerged. `ready_for_main` still is not live (2.4); the hold is the client's
+own. For N-arm experiments (`cluster exp`, `docs/decisions/experiments.md` E6): against `max_ready`,
+each distinct non-null `experiment_id` with at least one `ready_for_main` arm counts as 1 slot
+rather than N (only one arm will ever merge), while standalone `ready_for_main` orders count 1 each;
+against `cap`, held arms sharing a non-null `experiment_id` form one FIFO release unit of size `K`
+ordered by its earliest position in `held` and are released atomically via
+`cluster exp release <exp_id> --command-id client-exp-release-<exp_id>` only when
+`live_count + K <= cap`. When `K <= cap` and `live_count + K > cap`, no arm is released, `held_why`
+records that the experiment waits for `K` free slots (`<live>/<cap> live`), and scanning stops for
+the project so later standalone orders do not leapfrog it; when `K > cap`, no arm is released,
+`held_why` records that the experiment needs `K` slots (`cap = <cap>`), and scanning continues so
+subsequent standalone orders are not permanently starved. It
 runs `notify_cmd` with one line per client event (2.3) and `learn_cmd` per `learning` (for Jarvis:
 `jarvis learn add --project <p> -- <text>`); the cluster never calls `jarvis`. The user works
 through `cluster inbox` and `cluster answer`. `client run` runs under its own service unit (`cluster client unit [--format {systemd,launchd}] [--launchd] [--json]`, systemd

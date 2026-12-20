@@ -31,6 +31,9 @@ class ContractMismatch(Exception):
 def command(verb: str, positionals: Sequence[str] = (), options: Options = ()) -> list[str]:
     opts = [f"--{name}" if value is True else f"--{name}={value}"
             for name, value in options if value is not None and value is not False]
+    if verb == "exp" and positionals:
+        return [verb, positionals[0], *opts, "--json",
+                *(["--", *positionals[1:]] if len(positionals) > 1 else [])]
     # argparse refuses a bare trailing `--` when the verb takes no positionals
     return [verb, *opts, "--json", *(["--", *positionals] if positionals else [])]
 

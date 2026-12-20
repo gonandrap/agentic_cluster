@@ -152,7 +152,7 @@ class Harness:
         self.out = io.StringIO()
         self.log = io.StringIO()
         self.state = StateFile(home / "client")
-        self.transport = InProcessTransport()
+        self.transport: Any = InProcessTransport()
 
     def client(self, **kw: Any) -> Client:
         """A fresh client process over the same state directory"""
@@ -1932,3 +1932,215 @@ def test_a_start_refused_for_good_tells_the_client_the_rule_and_that_it_is_final
     [line] = [x for x in h.lines() if x.startswith("[failed o-1]")]
     assert "start_refused" in line and "vendor_files_in_tree" in line
     assert ".claude/skills" in line and "a resume cannot clear" in line
+
+
+# -- N-arm experiments: transport exp subcommand, max_ready slot counting, atomic release
+
+
+def _push_experiment(conn, tmp_path: Path, exp_id: str, arm_names: list[str], *,
+                     project: str = "p", release: bool = False) -> list[str]:
+    from cluster import experiments, expfile
+
+    spec_path = tmp_path / f"{exp_id}.json"
+    spec_path.write_text(json.dumps({
+        "exp_id": exp_id,
+        "kind": "work_order",
+        "project": project,
+        "repo": REPO,
+        "default_branch": "main",
+        "title": f"Experiment {exp_id}",
+        "brief": f"Run experiment {exp_id}",
+        "ci_checks": ["ci"],
+        "arms": {name: {"description": f"arm {name}"} for name in arm_names},
+    }), encoding="utf-8")
+    spec = expfile.load(spec_path)
+    res = experiments.push(conn, spec, base_sha="a" * 40, release=release)
+    assert res["ok"] is True, res
+    return [a["order_id"] for a in res["arms"]]
+
+
+def test_transport_command_exp_subcommand_and_in_process_release(conn, tmp_path):
+    from cluster.thin_client.transport import command
+
+    assert command("exp", ["release", "e1"], [("command-id", "c1")]) == [
+        "exp", "release", "--command-id=c1", "--json", "--", "e1",
+    ]
+    assert command("exp", ["status"]) == ["exp", "status", "--json"]
+    assert command("exp", ["status"], [("project", "p")]) == [
+        "exp", "status", "--project=p", "--json",
+    ]
+    assert command("exp") == ["exp", "--json"]
+    # Non-exp verbs stay unchanged
+    assert command("release", ["o-1"], [("command-id", "c1")]) == [
+        "release", "--command-id=c1", "--json", "--", "o-1",
+    ]
+
+    arm_oids = _push_experiment(conn, tmp_path, "e1", ["a", "b"])
+    transport = InProcessTransport()
+    code, out = transport.call("exp", ["release", "e1"], [("command-id", "c1")])
+    assert code == 0 and out["ok"] is True and out["state"] == "running", out
+    assert [a["order_id"] for a in out["arms"]] == arm_oids
+    assert conn.execute("SELECT state FROM experiments WHERE exp_id = 'e1'").fetchone()[0] == (
+        "running"
+    )
+    for oid in arm_oids:
+        state = conn.execute("SELECT state FROM orders WHERE order_id = ?", (oid,)).fetchone()[0]
+        assert state == "starting"
+
+
+def test_three_arm_experiment_ready_for_main_counts_as_one_max_ready_slot(
+        cluster_home, clock, sup, tmp_path, conn):
+    h = Harness(cluster_home, clock, cap=3, max_ready=2)
+    arm_oids = _push_experiment(conn, tmp_path, "exp-3", ["a", "b", "c"], release=True)
+    for i, oid in enumerate(arm_oids, start=1):
+        sup.start(oid)
+        sup.ready(oid, i, f"https://github.example/{REPO}/pull/{i}")
+
+    push_orders(h, tmp_path, "s-1")
+    c = h.client()
+    c.tick()
+    # All 3 arms in ready_for_main count as 1 slot (< max_ready=2), so s-1 is released
+    assert sup.state("s-1") == "starting"
+    assert inbox(h.state, h.cfg)["releases_held"] == {}
+
+    # Once s-1 also reaches ready_for_main (1 exp slot + 1 standalone = 2 == max_ready),
+    # a second held order s-2 IS blocked by max_ready
+    sup.start("s-1")
+    sup.ready("s-1", 4, f"https://github.example/{REPO}/pull/4")
+    push_orders(h, tmp_path, "s-2")
+    c.tick()
+    assert sup.state("s-2") == "held"
+    holds = inbox(h.state, h.cfg)["releases_held"]
+    assert "p" in holds and "2 PRs" in holds["p"] and "max_ready = 2" in holds["p"]
+
+
+def test_two_arm_experiment_waits_atomically_until_slots_free_then_releases(
+        cluster_home, clock, sup, tmp_path, conn):
+    h = Harness(cluster_home, clock, cap=3, max_ready=3)
+    wrap = Wrap()
+    h.transport = wrap
+    push_orders(h, tmp_path, "live-1", "live-2")
+    c = h.client()
+    c.tick()
+    sup.start("live-1")
+    sup.start("live-2")
+
+    arm_oids = _push_experiment(conn, tmp_path, "exp-2", ["a", "b"])
+    wrap.calls.clear()
+    c.tick()
+
+    # Neither arm is released (2 live + 2 arms > cap 3)
+    assert states(sup, *arm_oids) == ["held", "held"]
+    assert conn.execute("SELECT state FROM experiments WHERE exp_id = 'exp-2'").fetchone()[0] == (
+        "held"
+    )
+    assert not any(v in ("release", "exp") for v, _, _ in wrap.calls)
+
+    tick_why = read_tick(h.state.dir)["held_why"]
+    for oid in arm_oids:
+        assert oid in tick_why
+        assert tick_why[oid]["reason"] == "cap"
+        assert tick_why[oid]["project"] == "p"
+        assert "experiment exp-2 waits for 2 free slots (2/3 live)" in tick_why[oid]["detail"]
+
+    box_held = {x["order_id"]: x for x in inbox(h.state, h.cfg)["held"]}
+    assert set(arm_oids) <= set(box_held)
+    for oid in arm_oids:
+        assert "waits for 2 free slots (2/3 live)" in box_held[oid]["detail"]
+
+    # Free one live slot (live = 1); now 1 + 2 <= 3 -> atomic exp release
+    sup.move("live-1", "running", "failed", reason="lead_lost")
+    wrap.calls.clear()
+    c.tick()
+
+    assert states(sup, *arm_oids) == ["starting", "starting"]
+    assert conn.execute("SELECT state FROM experiments WHERE exp_id = 'exp-2'").fetchone()[0] == (
+        "running"
+    )
+    exp_calls = [call for call in wrap.calls if call[0] == "exp"]
+    assert exp_calls == [
+        ("exp", ["release", "exp-2"], [("command-id", "client-exp-release-exp-2")]),
+    ]
+    assert not any(v == "release" for v, _, _ in wrap.calls)
+    tick_why_after = read_tick(h.state.dir)["held_why"]
+    for oid in arm_oids:
+        assert oid not in tick_why_after
+
+
+def test_four_arm_experiment_exceeding_cap_records_held_why_without_starving_standalone(
+        cluster_home, clock, sup, tmp_path, conn):
+    h = Harness(cluster_home, clock, cap=3, max_ready=3)
+    push_orders(h, tmp_path, "live-1", "live-2")
+    c = h.client()
+    c.tick()
+    sup.start("live-1")
+    sup.start("live-2")
+
+    arm_oids = _push_experiment(conn, tmp_path, "exp-4", ["a", "b", "c", "d"])
+    push_orders(h, tmp_path, "standalone-after")
+
+    c.tick()
+    # 4-arm experiment stays held, standalone order after it is released into the free slot
+    assert states(sup, *arm_oids) == ["held"] * 4
+    assert sup.state("standalone-after") == "starting"
+    assert conn.execute("SELECT state FROM experiments WHERE exp_id = 'exp-4'").fetchone()[0] == (
+        "held"
+    )
+
+    tick_why = read_tick(h.state.dir)["held_why"]
+    for oid in arm_oids:
+        assert oid in tick_why
+        assert tick_why[oid]["reason"] == "cap"
+        assert tick_why[oid]["project"] == "p"
+        assert "experiment exp-4 needs 4 slots (cap = 3)" in tick_why[oid]["detail"]
+    assert "standalone-after" not in tick_why
+
+    box_held = {x["order_id"]: x for x in inbox(h.state, h.cfg)["held"]}
+    assert set(arm_oids) == set(box_held)
+    for oid in arm_oids:
+        assert "experiment exp-4 needs 4 slots (cap = 3)" in box_held[oid]["detail"]
+
+
+def test_standalone_order_does_not_leapfrog_held_experiment_within_cap(
+        cluster_home, clock, sup, tmp_path, conn):
+    h = Harness(cluster_home, clock, cap=3, max_ready=3)
+    push_orders(h, tmp_path, "live-1", "live-2")
+    c = h.client()
+    c.tick()
+    sup.start("live-1")
+    sup.start("live-2")
+
+    arm_oids = _push_experiment(conn, tmp_path, "exp-fifo", ["a", "b"])
+    push_orders(h, tmp_path, "standalone-behind")
+
+    c.tick()
+    # FIFO preserved: exp-fifo has K=2 <= cap=3 and needs 2 slots (2/3 live),
+    # so standalone-behind must NOT leapfrog it even though 1 slot is free
+    assert states(sup, *arm_oids, "standalone-behind") == ["held", "held", "held"]
+    tick_why = read_tick(h.state.dir)["held_why"]
+    for oid in arm_oids:
+        assert "experiment exp-fifo waits for 2 free slots (2/3 live)" in tick_why[oid]["detail"]
+
+    # Once live drops to 1, exp-fifo releases atomically (taking live to 3);
+    # standalone-behind still waits for cap
+    sup.move("live-1", "running", "cancelled", reason="cancel")
+    c.tick()
+    assert states(sup, *arm_oids, "standalone-behind") == ["starting", "starting", "held"]
+
+
+def test_exp_release_invalid_state_or_state_changed_continues_to_next_unit(
+        cluster_home, clock, sup, tmp_path, conn):
+    h = Harness(cluster_home, clock, cap=3, max_ready=3)
+    arm_oids = _push_experiment(conn, tmp_path, "exp-race", ["a", "b"])
+    push_orders(h, tmp_path, "standalone-next")
+
+    def hook(verb, positionals, options):
+        if verb == "exp" and positionals[:2] == ["release", "exp-race"]:
+            return 1, {"ok": False, "error": "invalid_state", "contract": 1}
+        return None
+
+    h.transport = Wrap(hook)
+    c = h.client()
+    c.tick()
+    assert states(sup, *arm_oids) == ["held", "held"]
+    assert sup.state("standalone-next") == "starting"
