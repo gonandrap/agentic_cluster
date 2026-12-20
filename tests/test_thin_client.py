@@ -1932,3 +1932,97 @@ def test_a_start_refused_for_good_tells_the_client_the_rule_and_that_it_is_final
     [line] = [x for x in h.lines() if x.startswith("[failed o-1]")]
     assert "start_refused" in line and "vendor_files_in_tree" in line
     assert ".claude/skills" in line and "a resume cannot clear" in line
+
+
+# -- experiments: N arms released together, one ready slot
+
+
+EXP_SHA = "a" * 40
+
+
+def push_experiment(h: Harness, tmp_path: Path, exp_id: str, n: int) -> list[str]:
+    """`cluster exp push` an `n`-arm experiment in project `p`; its arms' order ids, in order"""
+    arms = "\n".join(f'[arms.arm{i}]\nharness_label = "default@1"\n' for i in range(n))
+    spec = tmp_path / f"{exp_id}.toml"
+    spec.write_text(f'exp_id = "{exp_id}"\nkind = "work_order"\nproject = "p"\n'
+                    f'repo = "{REPO}"\ndefault_branch = "main"\ntitle = "bakeoff {exp_id}"\n'
+                    f'brief = "do {exp_id}"\nci_checks = ["ci"]\n\n{arms}')
+    code, out = h.transport.call("exp", ["push", str(spec)], [("base-sha", EXP_SHA)])
+    assert code == 0 and out["ok"] and out["state"] == "held", out
+    return [a["order_id"] for a in sorted(out["arms"], key=lambda a: a["arm_order"])]
+
+
+def exp_state(conn, exp_id: str) -> str:
+    return conn.execute("SELECT state FROM experiments WHERE exp_id = ?",
+                        (exp_id,)).fetchone()[0]
+
+
+def test_transport_puts_the_exp_subcommand_first_and_leaves_other_verbs_alone():
+    from cluster.thin_client.transport import command
+
+    assert command("exp", ["release", "e-1"], [("command-id", "c-1")]) == [
+        "exp", "release", "--command-id=c-1", "--json", "--", "e-1"]
+    assert command("exp", ["status"]) == ["exp", "status", "--json"]
+    assert command("release", ["o-1"], [("command-id", "c-1")]) == [
+        "release", "--command-id=c-1", "--json", "--", "o-1"]
+    assert command("status") == ["status", "--json"]
+
+
+def test_ready_experiment_arms_count_one_against_max_ready(cluster_home, clock, sup, conn,
+                                                          tmp_path):
+    h = Harness(cluster_home, clock, cap=5, max_ready=2)
+    arms = push_experiment(h, tmp_path, "exp-ready", 3)
+    c = h.client()
+    c.tick()
+    assert states(sup, *arms) == ["starting"] * 3 and exp_state(conn, "exp-ready") == "running"
+    for i, oid in enumerate(arms):
+        sup.start(oid)
+        sup.ready(oid, 10 + i, f"https://github.example/{REPO}/pull/{10 + i}")
+    push_orders(h, tmp_path, "d")
+    c.tick()  # three ready arms of one experiment: one slot of max_ready = 2
+    assert sup.state("d") == "starting"
+    assert read_tick(h.state.dir)["holds"] == {}
+
+
+def test_experiment_waits_for_all_its_slots_then_releases_atomically(h, sup, conn, tmp_path):
+    push_orders(h, tmp_path, "s-1", "s-2")
+    c = h.client()
+    c.tick()
+    assert states(sup, "s-1", "s-2") == ["starting"] * 2
+    arms = push_experiment(h, tmp_path, "exp-two", 2)
+    push_orders(h, tmp_path, "s-3")
+    c.tick()  # 2 live of cap 3: one free slot, two arms: none released, s-3 does not jump it
+    assert states(sup, *arms, "s-3") == ["held"] * 3
+    assert exp_state(conn, "exp-two") == "held"
+    why = read_tick(h.state.dir)["held_why"]
+    for oid in arms:
+        assert why[oid]["reason"] == "experiment_slots"
+        assert why[oid]["detail"] == "experiment exp-two waits for 2 free slots (2/3 live)"
+    sup.start("s-1")
+    sup.move("s-1", "running", "failed", reason="lead_lost")
+    c.tick()  # 1 live: both arms at once, through `cluster exp release`
+    assert states(sup, *arms) == ["starting"] * 2 and sup.state("s-3") == "held"
+    assert exp_state(conn, "exp-two") == "running"
+    row = conn.execute("SELECT verb FROM commands WHERE command_id = ?",
+                       ("client-exp-release-exp-two",)).fetchone()
+    assert row is not None and row[0] == "exp_release"
+    assert not set(arms) & set(read_tick(h.state.dir)["held_why"])
+    c.tick()  # at the cap now; replays nothing
+    assert sup.state("s-3") == "held"
+
+
+def test_experiment_bigger_than_cap_is_explained_and_does_not_starve_others(h, sup, conn,
+                                                                           tmp_path):
+    arms = push_experiment(h, tmp_path, "exp-four", 4)
+    push_orders(h, tmp_path, "s-1")
+    c = h.client()
+    c.tick()
+    assert states(sup, *arms) == ["held"] * 4 and sup.state("s-1") == "starting"
+    tick = read_tick(h.state.dir)
+    for oid in arms:
+        assert tick["held_why"][oid]["reason"] == "experiment_cap"
+        assert "experiment exp-four needs 4 slots (cap = 3)" in tick["held_why"][oid]["detail"]
+    assert tick["holds"] == {}  # s-1 released: the project is not stuck
+    c.tick()  # only the experiment is held now: nothing else can release
+    assert "needs 4 slots (cap = 3)" in read_tick(h.state.dir)["holds"]["p"]
+    assert exp_state(conn, "exp-four") == "held"

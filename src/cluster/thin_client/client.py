@@ -20,7 +20,9 @@ Each tick, in order:
 8. Per project, while `live_count < cap` and fewer than `max_ready` PRs to the default branch
    await the user's merge, release the oldest `held` order (FIFO). From the same `status`:
    orders held at `finishing` by another order for `wait_minutes` or longer are kept for
-   `client inbox` (`waiting`) and noticed once per wait (`[waiting ...]`).
+   `client inbox` (`waiting`) and noticed once per wait (`[waiting ...]`). The held arms of one
+   experiment are one unit, released all together (`cluster exp release`) or not at all; the
+   `ready_for_main` arms of one experiment count as one PR against `max_ready`.
 9. At most every `poll_seconds`, read the client-side project lead's transcripts into usage
    per order (`leadcost`; off with `lead_cost = false`).
 
@@ -709,34 +711,29 @@ class Client:
             return
         holds: dict[str, str] = {}
         released: set[str] = set()
+        exp_why: dict[str, dict[str, Any]] = {}  # held arms an experiment unit keeps held
         for project, p in out["projects"].items():
             live = int(p["live_count"])
-            ready = sum(1 for c in p["clusters"] if c["state"] == "ready_for_main")
+            exp_of = {c["order_id"]: c.get("experiment_id") for c in p["clusters"]}
+            ready = len({c.get("experiment_id") or ("order", c["order_id"])
+                         for c in p["clusters"] if c["state"] == "ready_for_main"})
             if p["held"] and self.cfg.max_ready and ready >= self.cfg.max_ready:
                 holds[project] = (f"{ready} PRs to the default branch await your merge"
                                   f" (max_ready = {self.cfg.max_ready}); {len(p['held'])}"
                                   " held until you merge or close one")
                 continue
-            for oid in p["held"]:
-                if live >= self.cfg.cap:
-                    break
-                code, res = self.call("release", [oid],
-                                      [("command-id", f"client-release-{oid}")])
-                if res.get("ok"):
-                    live += 1
-                    released.add(oid)
-                elif res.get("error") == "state_changed":
-                    continue
-                else:
-                    self.log(f"release {oid} in {project} failed: {res.get('error')}")
-                    break
+            done = self._release_units(project, p["held"], exp_of, live, released, exp_why)
+            if done is not None:
+                holds[project] = done
         if released:  # the status read above predates these releases: read the queue again
             code, again = self.call("status")
             if again.get("ok"):
                 out = again
-        held_why = {c["order_id"]: {"project": project, **c["held_why"]}
+        held_why ={c["order_id"]: {"project": project, **(c.get("held_why") or {}),
+                                    **exp_why.get(c["order_id"], {})}
                     for project, p in out["projects"].items() for c in p["clusters"]
-                    if c.get("state") == "held" and c.get("held_why")
+                    if c.get("state") == "held"
+                    and (c.get("held_why") or c["order_id"] in exp_why)
                     and c["order_id"] not in released}
         now = self.clock()
 
@@ -761,6 +758,74 @@ class Client:
                                f" on {on}: {w.get('detail')}", oid, w["project"])
         self.tick_file.update(holds=holds, held_why=held_why, waiting=waits,
                               last_tick=self.clock())
+
+    def _release_units(self, project: str, held: list[str], exp_of: dict[str, str | None],
+                       live: int, released: set[str], exp_why: dict[str, dict[str, Any]]
+                       ) -> str | None:
+        """Release one project's held orders under the cap, FIFO by unit: a standalone order,
+        or every held arm of one experiment (`cluster exp release`, all arms or none). An
+        experiment of more held arms than the cap is skipped with a `held_why` (later units
+        still release); one that fits the cap but not the free slots stops the scan, as a
+        standalone order at the cap does. Returns a `holds` line when only experiments too
+        big for the cap are held, else None"""
+        cap = self.cfg.cap
+        units: list[tuple[str | None, list[str]]] = []
+        groups: dict[str, list[str]] = {}
+        for oid in held:
+            exp_id = exp_of.get(oid)
+            if exp_id is None:
+                units.append((None, [oid]))
+            elif exp_id in groups:
+                groups[exp_id].append(oid)
+            else:
+                groups[exp_id] = [oid]
+                units.append((exp_id, groups[exp_id]))
+        too_big: list[str] = []
+        for exp_id, arms in units:
+            if exp_id is None:
+                oid = arms[0]
+                if live >= cap:
+                    break
+                code, res = self.call("release", [oid],
+                                      [("command-id", f"client-release-{oid}")])
+                if res.get("ok"):
+                    live += 1
+                    released.add(oid)
+                elif res.get("error") == "state_changed":
+                    continue
+                else:
+                    self.log(f"release {oid} in {project} failed: {res.get('error')}")
+                    break
+                continue
+            k = len(arms)
+            if k > cap:
+                detail = (f"experiment {exp_id} needs {k} slots (cap = {cap}); raise cap or"
+                          f" run cluster exp release {exp_id}")
+                too_big.append(detail)
+                for oid in arms:
+                    exp_why[oid] = {"reason": "experiment_cap", "experiment_id": exp_id,
+                                    "slots": k, "cap": cap, "detail": detail}
+                continue
+            if live + k > cap:
+                detail = f"experiment {exp_id} waits for {k} free slots ({live}/{cap} live)"
+                for oid in arms:
+                    exp_why[oid] = {"reason": "experiment_slots", "experiment_id": exp_id,
+                                    "slots": k, "live_count": live, "cap": cap,
+                                    "detail": detail}
+                break
+            code, res = self.call("exp", ["release", exp_id],
+                                  [("command-id", f"client-exp-release-{exp_id}")])
+            if res.get("ok"):
+                live += k
+                released.update(arms)
+            elif res.get("error") in ("state_changed", "invalid_state"):
+                continue  # released already, or an arm moved on: the next status says
+            else:
+                self.log(f"exp release {exp_id} in {project} failed: {res.get('error')}")
+                break
+        if too_big and len(too_big) == len(units):
+            return "; ".join(too_big)
+        return None
 
     # -- 9. the client-side lead's usage
 

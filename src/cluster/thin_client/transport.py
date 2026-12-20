@@ -7,6 +7,8 @@ and write is a `cluster <verb> --json` call and its one printed object (design 2
 Every verb's argv is built by `command`: options as `--name=value` (so a value starting with a
 dash stays a value; True is the bare flag `--name`, False and None leave it out), then `--json`,
 then `--`, then the positionals (so an answer such as `--json` or `-h` is text, never an option).
+A verb with subcommands (`SUBCOMMAND_VERBS`: `exp`) takes its first positional, the subcommand,
+right after the verb, before the options: `exp release --command-id=X --json -- <exp_id>`.
 """
 
 import contextlib
@@ -28,11 +30,18 @@ class ContractMismatch(Exception):
     """The cluster speaks another contract (or its store is newer than its code): stop"""
 
 
+#: Verbs whose first positional is a subcommand their handler dispatches on (`cluster exp`)
+SUBCOMMAND_VERBS = frozenset({"exp"})
+
+
 def command(verb: str, positionals: Sequence[str] = (), options: Options = ()) -> list[str]:
     opts = [f"--{name}" if value is True else f"--{name}={value}"
             for name, value in options if value is not None and value is not False]
+    head = [verb]
+    if verb in SUBCOMMAND_VERBS and positionals:
+        head, positionals = [verb, positionals[0]], positionals[1:]
     # argparse refuses a bare trailing `--` when the verb takes no positionals
-    return [verb, *opts, "--json", *(["--", *positionals] if positionals else [])]
+    return [*head, *opts, "--json", *(["--", *positionals] if positionals else [])]
 
 
 def check_contract(out: dict[str, Any]) -> None:
