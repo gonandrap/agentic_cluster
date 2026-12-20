@@ -1870,3 +1870,292 @@ def test_scores_file_ignores_caller_tmpdir_env(
 
 
 
+
+
+# -- 7. multi-permutation judge panel (`--permutations <k>`, position-bias defense)
+
+
+def _panel_pass(winner: str, ranking: Sequence[str], *, idx: int = 1,
+                scores: Mapping[str, Mapping[str, int]] | None = None,
+                bugs: Mapping[str, list[dict[str, Any]]] | None = None,
+                cost: float | None = 0.25) -> dict[str, Any]:
+    arms_doc = {}
+    for arm in ranking:
+        sc = dict((scores or {}).get(arm) or {d: 3 for d in exp_judge.RUBRIC_DIMS})
+        arms_doc[arm] = {"scores": sc, "external_bugs": list((bugs or {}).get(arm) or []),
+                         "summary": ""}
+    return {
+        "judgement_id": f"j-pass{idx}", "session_id": f"s-pass{idx}", "seed": idx,
+        "label_map": {chr(ord("A") + i): a for i, a in enumerate(ranking)},
+        "winner_arm": winner, "ranking": list(ranking),
+        "scores": {"arms": arms_doc, "rationale": "r"}, "cost_usd": cost,
+        "completed_at": 100.0 + idx,
+    }
+
+
+def _flat(val: int) -> dict[str, int]:
+    return {d: val for d in exp_judge.RUBRIC_DIMS}
+
+
+def test_aggregate_panel_unanimous_has_no_position_bias():
+    passes = [_panel_pass("x", ["x", "y"], idx=i, scores={"x": _flat(5), "y": _flat(2)})
+              for i in (1, 2, 3)]
+    agg = exp_judge.aggregate_panel(passes, ["x", "y"])
+    assert agg["consensus_winner"] == "x"
+    assert agg["agreement_rate"] == 1.0
+    assert agg["winner_flip"] is False and agg["ranking_flip"] is False
+    assert agg["position_bias_detected"] is False
+    assert agg["borda_scores"] == {"x": 3, "y": 0}
+    assert agg["borda_ranking"] == ["x", "y"]
+    assert agg["mean_rubric_scores"]["x"] == {**_flat(5), "mean": 5.0}
+    assert agg["total_cost_usd"] == 0.75
+    assert [p["pass_index"] for p in agg["passes"]] == [1, 2, 3]
+    assert set(agg["passes"][0]) == {
+        "pass_index", "judgement_id", "session_id", "seed", "label_map", "winner_arm",
+        "ranking", "cost_usd", "completed_at",
+    }
+
+
+def test_aggregate_panel_two_pass_ab_flip_is_tie_with_bias():
+    scores_hi = {"a": {**_flat(4), "tests": 5}, "b": _flat(4)}
+    passes = [
+        _panel_pass("a", ["a", "b"], idx=1, scores=scores_hi),
+        _panel_pass("b", ["b", "a"], idx=2, scores=scores_hi),
+    ]
+    agg = exp_judge.aggregate_panel(passes, ["a", "b"])
+    assert agg["consensus_winner"] == "tie"
+    assert agg["agreement_rate"] == 0.5
+    assert agg["winner_flip"] is True and agg["ranking_flip"] is True
+    assert agg["position_bias_detected"] is True
+    assert agg["borda_scores"] == {"a": 1, "b": 1}
+    # Equal Borda points: higher mean rubric score breaks the tie
+    assert agg["borda_ranking"] == ["a", "b"]
+    assert agg["mean_rubric_scores"]["a"]["mean"] == 4.2
+    assert agg["mean_rubric_scores"]["b"]["mean"] == 4.0
+
+
+def test_aggregate_panel_three_arms_borda_and_tie_breaking():
+    passes = [
+        _panel_pass("x", ["x", "y", "z"], idx=1),
+        _panel_pass("y", ["y", "x", "z"], idx=2),
+        _panel_pass("x", ["x", "z", "y"], idx=3),
+    ]
+    agg = exp_judge.aggregate_panel(passes, ["z", "y", "x"])
+    assert agg["borda_scores"] == {"x": 5, "y": 3, "z": 1}
+    assert agg["borda_ranking"] == ["x", "y", "z"]
+    assert agg["consensus_winner"] == "x" and agg["agreement_rate"] == 0.6667
+    assert agg["winner_flip"] is True and agg["position_bias_detected"] is True
+
+    # Equal points & equal means -> ascending arm name; higher mean wins otherwise
+    tied = [_panel_pass("q", ["q", "p", "r"], idx=1), _panel_pass("p", ["p", "q", "r"], idx=2)]
+    assert exp_judge.aggregate_panel(tied, ["r", "q", "p"])["borda_ranking"] == ["p", "q", "r"]
+    better_q = {"p": _flat(3), "q": _flat(4), "r": _flat(3)}
+    tied_q = [_panel_pass("q", ["q", "p", "r"], idx=1, scores=better_q),
+              _panel_pass("p", ["p", "q", "r"], idx=2, scores=better_q)]
+    assert exp_judge.aggregate_panel(tied_q, ["p", "q", "r"])["borda_ranking"] == [
+        "q", "p", "r"]
+
+    # "tie" votes count in k: 2 of 3 tie votes leave no strict majority arm
+    tie_votes = [_panel_pass("p", ["p", "q"], idx=1), _panel_pass("tie", ["p", "q"], idx=2),
+                 _panel_pass("tie", ["p", "q"], idx=3)]
+    agg_t = exp_judge.aggregate_panel(tie_votes, ["p", "q"])
+    assert agg_t["consensus_winner"] == "tie"
+    assert agg_t["agreement_rate"] == 0.6667
+    assert agg_t["winner_flip"] is True and agg_t["ranking_flip"] is False
+
+
+def test_aggregate_panel_dedupes_external_bugs_across_passes():
+    p1 = _panel_pass("a", ["a", "b"], idx=1, bugs={"b": [
+        {"severity": "minor", "file": "x.py", "line": None, "description": "Nit name"},
+        {"severity": "major", "file": "app.py", "line": 2, "description": "Missing check."},
+        {"severity": "major", "file": "app.py", "line": 2, "description": "missing check"},
+    ]})
+    p2 = _panel_pass("a", ["a", "b"], idx=2, bugs={"b": [
+        {"severity": "major", "file": "app.py", "line": 2, "description": "Missing   CHECK"},
+        {"severity": "blocker", "file": "b.py", "line": 5, "description": "Crash on empty"},
+    ]})
+    agg = exp_judge.aggregate_panel([p1, p2], ["a", "b"])
+    assert agg["external_bugs"]["a"] == []
+    bugs = agg["external_bugs"]["b"]
+    assert [(b["severity"], b["file"], b["line"], b["seen_in_passes"], b["pass_fraction"])
+            for b in bugs] == [
+        ("blocker", "b.py", 5, 1, 0.5),
+        ("major", "app.py", 2, 2, 1.0),
+        ("minor", "x.py", None, 1, 0.5),
+    ]
+    assert bugs[1]["description"] == "Missing check."
+
+
+def test_aggregate_panel_null_cost_propagates():
+    passes = [_panel_pass("a", ["a", "b"], idx=1, cost=0.12345),
+              _panel_pass("a", ["a", "b"], idx=2, cost=None)]
+    assert exp_judge.aggregate_panel(passes, ["a", "b"])["total_cost_usd"] is None
+    passes[1]["cost_usd"] = 0.1
+    assert exp_judge.aggregate_panel(passes, ["a", "b"])["total_cost_usd"] == 0.2235
+
+
+def test_panel_seeds_and_label_maps():
+    assert exp_judge.panel_seeds(3, 40) == [40, 41, 42]
+    rand = exp_judge.panel_seeds(5)
+    assert len(rand) == 5 and len(set(rand)) == 5
+    for seed in range(50):
+        m1, m2 = exp_judge.panel_label_maps(["left", "right"], exp_judge.panel_seeds(2, seed))
+        assert m2["A"] == m1["B"] and m2["B"] == m1["A"]
+    for seed in range(20):
+        maps = exp_judge.panel_label_maps(["a", "b", "c"], exp_judge.panel_seeds(3, seed))
+        assert len({tuple(sorted(m.items())) for m in maps}) == 3
+        assert all(sorted(m) == ["A", "B", "C"] for m in maps)
+
+
+@pytest.mark.parametrize("bad", [0, 11, True, "2"])
+def test_run_judge_panel_rejects_bad_permutations(conn, bad):
+    with pytest.raises(VerbError) as exc:
+        exp_judge.run_judge_panel(conn, "exp-none", permutations=bad)
+    assert exc.value.error == "bad_args"
+
+
+def test_run_judge_panel_two_arms_two_passes_end_to_end(conn, tmp_path, cluster_home,
+                                                        monkeypatch):
+    bare, _, _, arm_meta = _push_experiment(
+        conn, tmp_path, cluster_home,
+        {"arm-l": {"harness_label": "h-l"}, "arm-r": {"harness_label": "h-r"}},
+        {"arm-l": {"app.py": "x = 'l'\n"}, "arm-r": {"app.py": "x = 'r'\n"}},
+        exp_id="exp-panel",
+    )
+    table = prices.load(cluster_home)
+
+    def arm_costs() -> dict[str, Any]:
+        return {
+            name: ordercost.order_cost(
+                conn, conn.execute("SELECT * FROM orders WHERE order_id = ?",
+                                   (meta["order_id"],)).fetchone(), table, {}, 300.0,
+            )["usd_total"]
+            for name, meta in arm_meta.items()
+        }
+
+    before = arm_costs()
+    fake = _FakeJudgeVendor(conn, tmp_path, submit=True)
+    monkeypatch.setattr(vendors, "get", lambda name=None: fake)
+    monkeypatch.setattr(vendors, "for_teardown", lambda row: fake)
+    monkeypatch.setattr(layout, "home_dir", lambda home=None: Path(home or cluster_home).resolve())
+
+    res = exp_judge.run_judge_panel(
+        conn, "exp-panel", permutations=2, seed=3, model="opus", effort="high",
+        repo_source=str(bare), cluster_bin="/bin/true", home=cluster_home, poll_interval=0.01,
+    )
+    assert res["ok"] is True and res["permutations"] == 2
+    p1, p2 = res["passes"]
+    assert (p1["seed"], p2["seed"]) == (3, 4)
+    assert p2["label_map"]["A"] == p1["label_map"]["B"]
+    assert p2["label_map"]["B"] == p1["label_map"]["A"]
+    # The fake judge always picks label A: reversed labels expose the position bias
+    assert p1["winner_arm"] != p2["winner_arm"]
+    assert res["consensus_winner"] == "tie" and res["position_bias_detected"] is True
+    assert res["winner_flip"] is True and res["agreement_rate"] == 0.5
+
+    rows = conn.execute(
+        "SELECT judgement_id, session_id, state, seed, label_map_json"
+        " FROM experiment_judgements WHERE exp_id = 'exp-panel' ORDER BY created_at"
+    ).fetchall()
+    assert [r["judgement_id"] for r in rows] == [p1["judgement_id"], p2["judgement_id"]]
+    assert all(r["state"] == "completed" for r in rows)
+    assert [json.loads(r["label_map_json"]) for r in rows] == [p1["label_map"], p2["label_map"]]
+    for p in (p1, p2):
+        s_row = conn.execute("SELECT order_id FROM sessions WHERE session_id = ?",
+                             (p["session_id"],)).fetchone()
+        assert s_row["order_id"] == "exp-panel"
+        assert isinstance(p["cost_usd"], float) and p["cost_usd"] > 0
+    assert conn.execute("SELECT state FROM experiments WHERE exp_id = 'exp-panel'"
+                        ).fetchone()["state"] == "running"
+    assert arm_costs() == before
+    assert res["total_cost_usd"] == round(p1["cost_usd"] + p2["cost_usd"], 4)
+    text = exp_judge.render_judge_panel(res)
+    assert "consensus winner: tie" in text and "position bias: YES" in text
+    assert "pass 2:" in text
+
+
+def test_run_judge_panel_mid_panel_failure_reports_failed_pass(conn, tmp_path, cluster_home,
+                                                               monkeypatch):
+    bare, _, _, _ = _push_experiment(
+        conn, tmp_path, cluster_home,
+        {"m1": {"harness_label": "h1"}, "m2": {"harness_label": "h2"}},
+        {"m1": {"app.py": "x = 1\n"}, "m2": {"app.py": "x = 2\n"}},
+        exp_id="exp-panel-fail",
+    )
+    fake = _FakeJudgeVendor(conn, tmp_path, submit=True)
+    orig_start = fake.start
+
+    def start_once(*args: Any, **kwargs: Any) -> str:
+        short = orig_start(*args, **kwargs)
+        fake.submit = False  # pass 2 never submits and times out
+        return short
+
+    monkeypatch.setattr(fake, "start", start_once)
+    monkeypatch.setattr(vendors, "get", lambda name=None: fake)
+    monkeypatch.setattr(vendors, "for_teardown", lambda row: fake)
+    t = [1000.0]
+
+    def advance(dt: float) -> None:
+        t[0] += max(dt, 1.0)
+
+    with pytest.raises(VerbError) as exc:
+        exp_judge.run_judge_panel(
+            conn, "exp-panel-fail", permutations=3, seed=1, timeout=2.0,
+            repo_source=str(bare), cluster_bin="/bin/true", home=cluster_home,
+            poll_interval=0.5, now_fn=lambda: t[0], sleep_fn=advance,
+        )
+    err = exc.value
+    assert err.error == "judge_failed"
+    assert err.fields["failed_pass"] == 2
+    rows = conn.execute(
+        "SELECT judgement_id, state FROM experiment_judgements"
+        " WHERE exp_id = 'exp-panel-fail' ORDER BY created_at"
+    ).fetchall()
+    assert [r["state"] for r in rows] == ["completed", "failed"]
+    assert err.fields["completed_judgement_ids"] == [rows[0]["judgement_id"]]
+    assert err.fields["judgement_id"] == rows[1]["judgement_id"]
+    assert "timed out" in err.fields["detail"]
+    assert len(fake.started) == 2
+    assert conn.execute("SELECT state FROM experiments WHERE exp_id = 'exp-panel-fail'"
+                        ).fetchone()["state"] == "running"
+
+
+def test_cluster_exp_judge_cli_permutations(conn, tmp_path, cluster_home, monkeypatch, capsys):
+    bare, _, _, _ = _push_experiment(
+        conn, tmp_path, cluster_home,
+        {"c1": {"harness_label": "h1"}, "c2": {"harness_label": "h2"}},
+        {"c1": {"app.py": "x = 1\n"}, "c2": {"app.py": "x = 2\n"}},
+        exp_id="exp-cli-perm",
+    )
+    fake = _FakeJudgeVendor(conn, tmp_path, submit=True)
+    monkeypatch.setattr(vendors, "get", lambda name=None: fake)
+    monkeypatch.setattr(vendors, "for_teardown", lambda row: fake)
+    monkeypatch.setenv("CLUSTER_REPO_SOURCE", str(bare))
+    monkeypatch.setattr("cluster.exe.resolve_cluster_bin", lambda: "/bin/true")
+
+    rc = main(["exp", "judge", "exp-cli-perm", "--permutations", "2", "--seed", "9",
+               "--timeout", "60", "--json"])
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 0, out
+    assert out["ok"] is True and out["permutations"] == 2 and len(out["passes"]) == 2
+    assert out["passes"][1]["label_map"]["A"] == out["passes"][0]["label_map"]["B"]
+    assert set(out["borda_ranking"]) == {"c1", "c2"}
+    assert "position_bias_detected" in out and "consensus_winner" in out
+
+    for bad in ("0", "11", "two"):
+        rc = main(["exp", "judge", "exp-cli-perm", "--permutations", bad, "--json"])
+        out = json.loads(capsys.readouterr().out)
+        assert rc != 0 and out["ok"] is False and out["error"] == "bad_args", (bad, out)
+    assert len(fake.started) == 2
+
+    # --permutations 1 keeps the single-judgement run_judge schema unchanged
+    rc = main(["exp", "judge", "exp-cli-perm", "--permutations", "1", "--seed", "9",
+               "--timeout", "60", "--json"])
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 0, out
+    assert "passes" not in out and out["seed"] == 9 and out["state"] == "completed"
+    assert {"judgement_id", "label_map", "winner_arm", "ranking", "scores"} <= set(out)
+
+
+def test_cluster_exp_help_lists_permutations():
+    assert "--permutations <k>" in experiments._usage()
