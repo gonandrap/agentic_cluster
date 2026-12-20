@@ -52,7 +52,7 @@ and cleanly cancel/tear down all `N - 1` losing arms.
    └─ atomically creates experiments + experiment_arms + N held orders (experiment_id, base_sha)
         │
         ▼
-3. cluster exp release <exp_id> --command-id <id>   (or Phase 2 atomic thin-client release)
+3. cluster exp release <exp_id> --command-id <id>   (or atomic thin-client release)
    └─ atomically moves all N held arms -> starting; all cut cluster/<id> from base_sha
         │
         ▼
@@ -60,11 +60,11 @@ and cleanly cancel/tear down all `N - 1` losing arms.
    (same-experiment arms never block each other via observed overlap; unrelated orders still serialize)
         │
         ▼
-5. cluster exp judge <exp_id> [--vendor claude --model opus --effort high] [--seed <n>]
+5. cluster exp judge <exp_id> [--vendor claude --model opus --effort high] [--seed <n>] [--permutations <k>]
    └─ fresh read-only blind judge at base_sha scores & ranks all N anonymized, shuffled diffs
         │
         ▼
-6. cluster exp report <exp_id> [--baseline <arm>] [--json | --markdown]   (and cluster ui)
+6. cluster exp report <exp_id> [--baseline <arm>] [--json | --markdown]   (and cluster exp summary / cluster ui)
    └─ N-column scorecard: USD, tokens, harness, autonomy, velocity, internal quality, external judge
         │
         ▼
@@ -90,6 +90,7 @@ title = "A/B Experiments Phase 1"
 brief_file = "phase1-brief.md"         # or inline `brief = "..."`
 ci_checks = []                         # optional; give ci_checks and/or test_cmd
 test_cmd = "uv run pytest"
+local_tests = false                    # optional strict bool (default false); true requires test_cmd
 ci_timeout_min = 45
 
 # Shared defaults inherited by every arm unless overridden:
@@ -121,6 +122,12 @@ harness_label = "strict-tdd@2"
 Each `[arms.<name>]` table may override any execution knob: `vendor`, `model`, `effort`,
 `bundle`, `harness_label`, `models` (`role_models`), `efforts` (`role_efforts`),
 `subclusters` (`role_subclusters`), `validation_contract`, `description`, and reserved `avenv`.
+Top-level `local_tests = true | false` (default `false`) is an optional strict boolean; setting
+`local_tests = true` requires a non-empty `test_cmd` and opts all `N` arm orders into running
+`test_cmd` locally from the first tick (`queue/<order_id>/local_tests = true`, persisted
+atomically in the `exp push` write transaction and surfaced in the push payload). To keep
+hashes backward-compatible, `local_tests` is included in `spec_hash` only when `true` (specs
+omitting it or setting `false` keep byte-identical hashes).
 
 ---
 
@@ -130,15 +137,21 @@ Each `[arms.<name>]` table may override any execution knob: `vendor`, `model`, `
 
 **E1. First-class N-arm experiments (`N >= 2`), reusing `orders.PushArgs` verbatim.**
 An experiment defines one shared requirement (`kind`, `project`, `repo`, `default_branch`,
-`title`, `brief`, `ci_checks`, `test_cmd`, `ci_timeout_min`, optional `depends_on`) and
-`N >= 2` uniquely named arms (`^[a-z0-9][a-z0-9._-]{0,31}$`). Declaration order is preserved
-in `experiment_arms.arm_order` (`0, 1, ..., N-1`), with arm `0` serving as the default delta
-baseline unless `--baseline <arm>` is passed. Every arm compiles to one standard
+`title`, `brief`, `ci_checks`, `test_cmd`, optional `local_tests`, `ci_timeout_min`, optional
+`depends_on`) and `N >= 2` uniquely named arms (`^[a-z0-9][a-z0-9._-]{0,31}$`). Declaration
+order is preserved in `experiment_arms.arm_order` (`0, 1, ..., N-1`), with arm `0` serving as
+the default delta baseline unless `--baseline <arm>` is passed. Top-level `local_tests` is an
+optional strict boolean (`true | false`, default `false`); `true` requires a non-empty
+`test_cmd`, and `local_tests` is included in `spec_hash` only when `true` so existing specs
+omitting it or setting `false` keep byte-identical hashes. Every arm compiles to one standard
 `orders.PushArgs` (`order_id = "<exp_id>--<arm_name>"`, `title = "<title> [<arm_name>]"`) and
-runs through `orders._invalid`, `orders._invalid_against_bundle`, `orders._against_store`,
-and `resolve_arm_harness` inside one `BEGIN IMMEDIATE` transaction. If any arm fails
-validation, the entire `exp push` is refused atomically (zero half-created experiments).
-Nothing in the schema, CLI, judge, scorecard, or UI hardcodes `N = 2`.
+runs through `orders.normalise()` (forwarding `local_tests`), `orders._invalid`,
+`orders._invalid_against_bundle`, `orders._against_store`, and `resolve_arm_harness` inside
+one `BEGIN IMMEDIATE` transaction so `queue/<order_id>/local_tests = true` is persisted
+atomically for all `N` arm orders in the same write transaction and `local_tests` is surfaced
+in the push payload. If any arm fails validation, the entire `exp push` is refused atomically
+(zero half-created experiments). Nothing in the schema, CLI, judge, scorecard, or UI hardcodes
+`N = 2`.
 
 **E2. `CONTRACT` stays 1; Schema v5 adds `experiments`, `experiment_arms`,
 `experiment_judgements`, `orders.experiment_id`, and `orders.base_sha`.**
@@ -546,16 +559,16 @@ Add `"experiment": "exp-"`, `"judgement": "j-"` to `ids.PREFIXES`.
 | `src/cluster/graph.py` | Pass `o.experiment_id` in `_candidates()` (v4-safe) |
 | `src/cluster/queue.py` | In `_main_pr()` / `_main_pr_text()`: pass `--draft` and prepend experiment header when `order["experiment_id"]` is non-null |
 | `src/cluster/prices.py` + `prices.toml` | Optional `cache_write_5m`/`1h` (default `0.0`), `[meta] merge = true` overlay, shipped GA Gemini & OpenAI list prices |
-| `src/cluster/expfile.py` *(new)* | Parse & validate N-arm experiment TOML/JSON spec (`brief`/`brief_file` + `[arms.<name>]` + `harness_label` + reserved `avenv` refusal) |
-| `src/cluster/experiments.py` *(new)* | `HarnessProvider` / `resolve_arm_harness()` (`bundle_hash`), `push`, `release`, `status`, `pick`, `cancel`, `exp_verb` CLI dispatcher |
-| `src/cluster/exp_report.py` *(new)* | N-arm side-by-side scorecard aggregation + CLI text / JSON / Markdown renderers + baseline deltas |
-| `src/cluster/exp_judge.py` *(new)* | Clean detached `base_sha` checkout, N-arm anonymized shuffled diff bundle + size guard (`manifest.json`), sync `reviewer`-confined runner, `submit_judgement()` |
+| `src/cluster/expfile.py` *(new)* | Parse & validate N-arm experiment TOML/JSON spec (`brief`/`brief_file` + `[arms.<name>]` + `harness_label` + strict boolean `local_tests` requiring `test_cmd`, omitted from `spec_hash` when `false` + reserved `avenv` refusal) |
+| `src/cluster/experiments.py` *(new)* | `HarnessProvider` / `resolve_arm_harness()` (`bundle_hash`), `push` (forwarding `local_tests` through `orders.normalise()` to persist `queue/<order_id>/local_tests = true` atomically for all N arms and surfacing it in the push payload), `release`, `status`, `pick`, `cancel`, `exp_verb` CLI dispatcher (including `report`, `summary`, `judge`) |
+| `src/cluster/exp_report.py` *(new)* | N-arm side-by-side scorecard aggregation (`cluster exp report`), cross-experiment analytics (`cluster exp summary --since/--project/--json/--markdown`, single v4-safe `db.read()` snapshot), CLI text / JSON / Markdown renderers + baseline deltas |
+| `src/cluster/exp_judge.py` *(new)* | Clean detached `base_sha` checkout, N-arm anonymized shuffled diff bundle + size guard (`manifest.json`), sync `reviewer`-confined runner with `--permutations <k>` (`1..10`) position-bias defense, `submit_judgement()` |
 | `src/cluster/roleverbs.py` | Add `"judge": ("reviewer",)` to `VERB_ROLES` |
 | `src/cluster/guards.py` | Add `"judge"` to `CHILD_REFUSED_VERBS`; allow judge `inputs/` in `ctx.own` |
 | `src/cluster/session_verbs.py` | Wire `cluster judge <judgement_id> --scores-file/--scores-json` |
 | `src/cluster/cli.py` | Register `exp` (Client verb) and `judge` (Worker/reviewer verb) |
 | `src/cluster/ui/snapshot.py` + `page.html` | Allowlisted N-arm `experiments` snapshot + read-only comparison table |
-| *(Phase 2)* `src/cluster/thin_client/client.py` | Atomic multi-arm release + experiment-aware `max_ready` |
+| `src/cluster/thin_client/client.py` | Atomic multi-arm release via `cluster exp release` when `live + N <= cap`, `held_why` notice when `N > cap`, and experiment-aware `max_ready` (all `ready_for_main` arms of one `experiment_id` count as 1 slot) |
 
 ---
 
@@ -644,18 +657,37 @@ Required test coverage:
 
 ### Phase 2 — Polish (Post-MVP)
 
-1. **Atomic thin-client release (`thin_client/client.py`):** Release all N held arms together
-   when `live + N <= cap`; emit `held_why` when `N > cap`; count each experiment's
-   `ready_for_main` arms as 1 slot against `max_ready`.
-2. **Multi-order / position-bias defense & cross-experiment analytics:**
-   - `cluster exp judge <exp_id> --permutations <k>` runs multiple shuffled passes to detect
-     position-bias flips across N arms.
-   - `cluster exp summary --since 30d` aggregates win rates, median USD, median `working_s`,
-     and defect rates across bakeoffs by profile/harness signature.
-3. **Real `avenv` (`agentic_venv`) provider:** Plug `AvenvHarnessProvider` into
-   `resolve_arm_harness()` once `agentic_cluster` adopts `avenv` inputs natively.
-4. **Optional per-arm pre-`ready_for_main` cold integration review:** Shares the
-   `queue.py:_finish()` L1687–1715 hook with Subclusters Phase 2 Mode B.
+1. **Atomic thin-client release & experiment `local_tests` — Implemented:**
+   - **Atomic thin-client release (`thin_client/client.py`):** Groups held orders sharing a
+     non-null `experiment_id` into one release unit of size `N`, releases all `N` arms
+     atomically via `cluster exp release` when `live + N <= cap`, emits a clear `held_why`
+     notice when `N > cap`, and counts all `ready_for_main` arms of one `experiment_id` as
+     `1` slot against `max_ready`.
+   - **`local_tests` in experiment specs (`expfile.py`, `experiments.py`):** Optional strict
+     boolean `local_tests = true | false` (default `false`); `true` requires a non-empty
+     `test_cmd`; included in `spec_hash` only when `true` so existing specs omitting it or
+     setting `false` keep byte-identical hashes; `exp push` forwards `local_tests` to
+     `orders.normalise()` so `queue/<order_id>/local_tests = true` is persisted atomically
+     for all `N` arm orders inside the same write transaction and surfaced in the push
+     payload.
+2. **Multi-order / position-bias defense & cross-experiment analytics — Implemented:**
+   - `cluster exp judge <exp_id> [--vendor <v>] [--model <m>] [--effort <e>] [--seed <n>] [--permutations <k>] [--timeout <sec>] [--json]`:
+     `--permutations <k>` (default `1`, range `1..10`) runs `k` shuffled independent passes
+     to detect position-bias flips across `N` arms.
+   - `cluster exp summary [--since <window>] [--project <p>] [--json | --markdown]`:
+     Single `db.read()` snapshot (v4-safe). `--since` accepts positive integer `<int>h`,
+     `<int>d`, `<int>w`, or ISO date `YYYY-MM-DD` (00:00:00 UTC); `--json` and `--markdown`
+     are mutually exclusive. Reports `totals` (including `arms_usd_measured / arms_total`
+     coverage and `None` when zero measured USD) and per-signature metrics grouped by
+     `<vendor>/<model>/<effort> | <harness_label> | sub:<roles|none>`: `runs`,
+     `decided_runs`, `wins`, `win_rate`, `judge_runs`, `judge_wins`, `judge_win_rate`, and
+     medians for USD, working time, turns, first-pass rate, internal findings, external bugs,
+     and judge score.
+3. **Real `avenv` (`agentic_venv`) provider *(planned / future)*:** Plug
+   `AvenvHarnessProvider` into `resolve_arm_harness()` once `agentic_cluster` adopts `avenv`
+   inputs natively.
+4. **Optional per-arm pre-`ready_for_main` cold integration review *(planned / future)*:**
+   Shares the `queue.py:_finish()` L1687–1715 hook with Subclusters Phase 2 Mode B.
 
 ---
 

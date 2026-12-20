@@ -365,3 +365,65 @@ all `work` to the cluster; the brief's first line says which, and an investigati
 deliverable: one report at `docs/investigations/<order_id>.md`, no other change. The contract has
 no budget, so neither has the file. Pushing the same file again is a duplicate; a changed file
 under the same `order_id` is refused (`order_id_reused`).
+
+## Experiments (`cluster exp`)
+
+N-arm bakeoffs (`docs/decisions/experiments.md`) run `N >= 2` competing arms from one shared
+experiment spec file (`src/cluster/expfile.py`), pinned to a single `base_sha`. The thin client
+groups held orders sharing a non-null `experiment_id` into one release unit of size `N`, releases
+all `N` arms atomically via `cluster exp release` when `live + N <= cap` (emitting a `held_why`
+notice when `N > cap`), and counts all `ready_for_main` arms of one `experiment_id` as `1` slot
+against `max_ready`.
+
+```bash
+cluster exp push bakeoff.toml [--base-sha <sha>] [--release] [--json]
+cluster exp release <exp_id> --command-id <id> [--json]
+cluster exp status [<exp_id>] [--project <p>] [--json]
+cluster exp report <exp_id> [--baseline <arm>] [--json | --markdown]
+cluster exp summary [--since <window>] [--project <p>] [--json | --markdown]
+cluster exp judge <exp_id> [--vendor <v>] [--model <m>] [--effort <e>] [--seed <n>] [--permutations <k>] [--timeout <sec>] [--json]
+cluster exp pick <exp_id> --arm <name> --command-id <id> [--force] [--json]
+cluster exp cancel <exp_id> --command-id <id> [--json]
+```
+
+**Experiment spec `local_tests` (`expfile.py`).** Experiment spec files (`.toml` or `.json`) accept
+the optional top-level strict boolean `local_tests = true | false` (default `false`):
+
+- Setting `local_tests = true` requires a non-empty `test_cmd` (otherwise refused `bad_args`).
+- During `cluster exp push`, `local_tests` is forwarded through `orders.normalise()` so
+  `queue/<order_id>/local_tests = true` is persisted atomically for all `N` arm orders inside the
+  same write transaction, and `local_tests` is surfaced in the push output payload.
+- To preserve backward-compatible hashes, `local_tests` is included in `spec_hash` only when
+  `true` (specs omitting it or setting `false` keep byte-identical hashes).
+
+**Blind cold judging (`cluster exp judge`).** Runs a synchronous, read-only blind judge in an
+isolated `base_sha` checkout over anonymized, shuffled diffs of all `N` arms:
+
+```bash
+cluster exp judge <exp_id> [--vendor <v>] [--model <m>] [--effort <e>] [--seed <n>] [--permutations <k>] [--timeout <sec>] [--json]
+```
+
+- `--permutations <k>` (default `1`, allowed range `1..10`) runs `k` shuffled independent passes
+  for multi-order position-bias defense, detecting position-bias flips across the `N` arms.
+- `--seed <n>` fixes the shuffle order deterministically; `--vendor`, `--model`, `--effort`, and
+  `--timeout` configure the judge session (cost is isolated under `order_id = exp_id`, never
+  counted against arm spend).
+
+**Cross-experiment analytics (`cluster exp summary`).** Aggregates outcomes and operational
+medians across experiments in a single v4-safe `db.read()` snapshot:
+
+```bash
+cluster exp summary [--since <window>] [--project <p>] [--json | --markdown]
+```
+
+- `--since <window>` filters by experiment `created_at` using positive integer `<int>h`,
+  `<int>d`, `<int>w`, or an ISO date `YYYY-MM-DD` (interpreted at `00:00:00 UTC`).
+- `--project <p>` narrows to a single project.
+- `--json` and `--markdown` are mutually exclusive (passing both is refused `bad_args`).
+- Output includes **totals** (experiment counts by state, `arms_total`, USD coverage as
+  `arms_usd_measured / arms_total`, `total_arm_usd`, `judgements_completed`, and
+  `total_judge_usd`, reporting `None` / `-` when zero USD is measured) and a **profile/harness
+  signature table** grouped by `<vendor>/<model>/<effort> | <harness_label> | sub:<roles|none>`,
+  reporting `runs`, `decided_runs`, `wins`, `win_rate`, `judge_runs`, `judge_wins`,
+  `judge_win_rate`, and medians for USD, working time (`working_s`), turns, first-pass rate,
+  internal findings, external bugs, and judge score.

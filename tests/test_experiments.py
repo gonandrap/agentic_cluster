@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from cluster import db, experiments, expfile, harness, machines, orders, schema
+from cluster import db, experiments, expfile, harness, machines, orders, queue, schema
 from cluster.cli import main
 from cluster.errors import VerbError
 
@@ -564,3 +564,163 @@ def test_orders_module_machines_unchanged():
     assert machines.EXPERIMENT.legal("running", "decided")
     assert not machines.EXPERIMENT.legal("decided", "cancelled")
     assert orders.PushArgs.hashed is not None
+
+
+# -- local_tests support in experiment specs
+
+
+def test_local_tests_enabled_sets_queue_flag_for_all_arms_and_surfaces_in_push(
+    tmp_path, cli, conn
+):
+    spec_path = _write_spec(
+        tmp_path,
+        _minimal_toml(extra_top='exp_id = "exp-local-on"\nlocal_tests = true'),
+        name="local-on.toml",
+    )
+    spec = expfile.load(spec_path)
+    assert spec.local_tests is True
+
+    code, res = cli("exp", "push", str(spec_path), "--base-sha", SHA1)
+    assert code == 0, res
+    assert res["local_tests"] is True
+    for arm in res["arms"]:
+        assert queue.local_tests(conn, arm["order_id"]) is True
+
+    # Idempotent replay also surfaces local_tests
+    code2, replay = cli("exp", "push", str(spec_path), "--base-sha", SHA1)
+    assert code2 == 0, replay
+    assert replay["duplicate"] is True
+    assert replay["local_tests"] is True
+
+    # Default (omitted local_tests) stays False for every arm order
+    spec_off = _write_spec(
+        tmp_path,
+        _minimal_toml(extra_top='exp_id = "exp-local-off"'),
+        name="local-off.toml",
+    )
+    code3, res_off = cli("exp", "push", str(spec_off), "--base-sha", SHA2)
+    assert code3 == 0, res_off
+    assert res_off["local_tests"] is False
+    for arm in res_off["arms"]:
+        assert queue.local_tests(conn, arm["order_id"]) is False
+
+
+def test_local_tests_validation_errors(tmp_path):
+    # local_tests = true without test_cmd (even when ci_checks is given) -> ExpFileError
+    raw_no_cmd = {
+        "kind": "feature",
+        "project": "demo",
+        "repo": "owner/demo",
+        "default_branch": "main",
+        "title": "No Test Cmd",
+        "brief": "hello",
+        "ci_checks": ["ci/test"],
+        "local_tests": True,
+        "arms": {"a": {}, "b": {}},
+    }
+    with pytest.raises(expfile.ExpFileError, match="local_tests requires test_cmd"):
+        expfile.parse(raw_no_cmd, tmp_path)
+
+    # Non-bool values rejected strictly
+    for bad in ("yes", 1, None, ["true"]):
+        raw_bad = {
+            "kind": "feature",
+            "project": "demo",
+            "repo": "owner/demo",
+            "default_branch": "main",
+            "title": "Bad Local Tests",
+            "brief": "hello",
+            "test_cmd": "pytest",
+            "local_tests": bad,
+            "arms": {"a": {}, "b": {}},
+        }
+        with pytest.raises(expfile.ExpFileError, match="local_tests must be true or false"):
+            expfile.parse(raw_bad, tmp_path)
+
+
+def test_local_tests_spec_hash_backward_compatibility(tmp_path):
+    base_raw = {
+        "kind": "feature",
+        "project": "demo",
+        "repo": "owner/demo",
+        "default_branch": "main",
+        "title": "Hash Compat",
+        "brief": "Keep hashes stable.",
+        "test_cmd": "uv run pytest",
+        "arms": {"a": {}, "b": {}},
+    }
+    spec_omitted = expfile.parse(base_raw, tmp_path)
+    spec_false = expfile.parse({**base_raw, "local_tests": False}, tmp_path)
+    spec_true = expfile.parse({**base_raw, "local_tests": True}, tmp_path)
+
+    assert spec_omitted.local_tests is False
+    assert spec_false.local_tests is False
+    assert spec_true.local_tests is True
+    assert spec_omitted.spec_hash == spec_false.spec_hash
+    assert spec_true.spec_hash != spec_omitted.spec_hash
+
+
+# -- exp summary CLI and help output
+
+
+def test_exp_help_mentions_summary_and_permutations(capsys):
+    capsys.readouterr()
+    assert main(["exp", "--help"]) == 0
+    out = capsys.readouterr().out
+    assert "summary [--since <window>] [--project <p>] [--json | --markdown]" in out
+    assert "--permutations <k>" in out
+
+
+def test_exp_summary_cli_modes_filters_and_conflicts(tmp_path, cli, conn, capsys):
+    spec_p = _write_spec(
+        tmp_path,
+        _minimal_toml(extra_top='exp_id = "exp-sum-cli"'),
+        name="sum-cli.toml",
+    )
+    assert cli("exp", "push", str(spec_p), "--base-sha", SHA1)[0] == 0
+
+    # --json mode
+    code, res = cli("exp", "summary", "--since", "30d", "--project", "demo")
+    assert code == 0, res
+    assert res["ok"] is True
+    assert res["since"] == "30d"
+    assert res["project"] == "demo"
+    assert res["totals"]["experiments_total"] == 1
+    assert res["totals"]["arms_total"] == 2
+    assert len(res["profiles"]) == 2
+
+    # --project filter excluding demo
+    code_other, res_other = cli("exp", "summary", "--project", "other-proj")
+    assert code_other == 0, res_other
+    assert res_other["totals"]["experiments_total"] == 0
+    assert res_other["profiles"] == []
+
+    # text mode
+    capsys.readouterr()
+    assert main(["exp", "summary"]) == 0
+    txt = capsys.readouterr().out
+    assert "Experiment Summary" in txt
+    assert "claude/sonnet/high | default@1 | sub:none" in txt
+    assert "claude/sonnet/high | default@1+sub | sub:worker" in txt
+
+    # --markdown mode
+    capsys.readouterr()
+    assert main(["exp", "summary", "--markdown"]) == 0
+    md = capsys.readouterr().out
+    assert "# Experiment Summary" in md
+    assert "| Profile | Runs | Win Rate |" in md
+    assert "\\|" in md  # escaped pipe inside signature cell
+
+    # --json + --markdown conflict -> bad_args (exit 2)
+    capsys.readouterr()
+    rc = main(["exp", "summary", "--json", "--markdown"])
+    assert rc == 2
+    err = json.loads(capsys.readouterr().out)
+    assert err["ok"] is False
+    assert err["error"] == "bad_args"
+
+    # invalid --since -> bad_args (exit 2)
+    code_bad, bad_res = cli("exp", "summary", "--since", "0d")
+    assert code_bad == 2
+    assert bad_res["ok"] is False
+    assert bad_res["error"] == "bad_args"
