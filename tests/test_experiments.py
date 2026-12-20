@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from cluster import db, experiments, expfile, harness, machines, orders, schema
+from cluster import db, experiments, expfile, harness, machines, orders, queue, schema
 from cluster.cli import main
 from cluster.errors import VerbError
 
@@ -273,6 +273,107 @@ harness_label = "alt-strict"
     assert snap1["bundle_hash"] == h2.bundle_hash
     assert snap1["bundle_name"] == "alt"
     assert snap1["bundle_version"] == "1"
+
+
+# -- local_tests in experiment specs
+
+
+def test_local_tests_parses_and_marks_every_arm_order(tmp_path, cli, conn):
+    spec_path = _write_spec(tmp_path, _minimal_toml(
+        extra_top='exp_id = "exp-local"\nlocal_tests = true'))
+    spec = expfile.load(spec_path)
+    assert spec.local_tests is True
+
+    code, res = cli("exp", "push", str(spec_path), "--base-sha", SHA1)
+    assert code == 0, res
+    assert res["local_tests"] is True
+    order_ids = [a["order_id"] for a in res["arms"]]
+    assert order_ids == ["exp-local--baseline", "exp-local--subcluster"]
+    for oid in order_ids:
+        assert queue.local_tests(conn, oid) is True
+
+    # Without local_tests the arm orders are not marked, and the payload says false
+    plain = expfile.load(_write_spec(tmp_path, _minimal_toml(extra_top='exp_id = "exp-plain"'),
+                                     name="plain.toml"))
+    assert plain.local_tests is False
+    res2 = experiments.push(conn, plain, base_sha=SHA1)
+    assert res2["local_tests"] is False
+    for arm in res2["arms"]:
+        assert queue.local_tests(conn, arm["order_id"]) is False
+
+
+def test_local_tests_refusals(tmp_path):
+    no_cmd = _minimal_toml(extra_top="local_tests = true").replace(
+        'test_cmd = "uv run pytest"', 'ci_checks = ["ci/test"]')
+    with pytest.raises(expfile.ExpFileError, match="local_tests requires test_cmd"):
+        expfile.load(_write_spec(tmp_path, no_cmd, name="nocmd.toml"))
+    with pytest.raises(expfile.ExpFileError, match="local_tests must be true or false"):
+        expfile.load(_write_spec(tmp_path, _minimal_toml(extra_top='local_tests = "yes"'),
+                                 name="yes.toml"))
+
+
+def test_local_tests_spec_hash_only_changes_when_true(tmp_path):
+    base = {
+        "exp_id": "exp-hash", "kind": "feature", "project": "demo", "repo": "owner/demo",
+        "default_branch": "main", "title": "Hash", "brief": "hello", "test_cmd": "pytest",
+        "arms": {"a": {}, "b": {}},
+    }
+    omitted = expfile.parse(dict(base), tmp_path).spec_hash
+    false = expfile.parse({**base, "local_tests": False}, tmp_path).spec_hash
+    true = expfile.parse({**base, "local_tests": True}, tmp_path).spec_hash
+    assert omitted == false
+    assert true != omitted
+
+
+# -- cluster exp summary (CLI)
+
+
+def test_exp_summary_cli_json_markdown_text_and_conflict(tmp_path, cli, conn, capsys):
+    spec_path = _write_spec(tmp_path, _minimal_toml(extra_top='exp_id = "exp-sum"'))
+    assert cli("exp", "push", str(spec_path), "--base-sha", SHA1)[0] == 0
+    with db.write(conn):
+        conn.execute("UPDATE experiments SET state = 'decided', winner_arm = 'subcluster'"
+                     " WHERE exp_id = 'exp-sum'")
+
+    code, res = cli("exp", "summary", "--project", "demo")
+    assert code == 0, res
+    assert res["ok"] is True and res["project"] == "demo" and res["since"] is None
+    assert res["totals"]["experiments_total"] == 1
+    assert res["totals"]["experiments_decided"] == 1
+    assert res["totals"]["arms_total"] == 2
+    sigs = {p["signature"]: p for p in res["profiles"]}
+    sub = sigs["claude/sonnet/high | default@1+sub | sub:worker"]
+    assert (sub["runs"], sub["wins"], sub["win_rate"]) == (1, 1, 1.0)
+    base = sigs["claude/sonnet/high | default@1 | sub:none"]
+    assert (base["runs"], base["wins"], base["win_rate"]) == (1, 0, 0.0)
+    assert [p["signature"] for p in res["profiles"]][0] == sub["signature"]
+
+    code, other = cli("exp", "summary", "--project", "nope", "--since", "30d")
+    assert code == 0 and other["totals"]["experiments_total"] == 0
+    assert other["profiles"] == [] and other["since"] == "30d"
+
+    code, bad = cli("exp", "summary", "--since", "0d")
+    assert code != 0 and bad["error"] == "bad_args"
+
+    capsys.readouterr()
+    assert main(["exp", "summary"]) == 0
+    txt = capsys.readouterr().out
+    assert "Experiment summary" in txt and "sub:worker" in txt and "100.0%" in txt
+
+    capsys.readouterr()
+    assert main(["exp", "summary", "--markdown"]) == 0
+    md = capsys.readouterr().out
+    assert "# Experiment summary" in md
+    assert "| profile | runs |" in md
+
+    capsys.readouterr()
+    assert main(["exp", "summary", "--json", "--markdown"]) == 2
+    out = json.loads(capsys.readouterr().out.strip())
+    assert out["error"] == "bad_args"
+
+    capsys.readouterr()
+    assert main(["exp", "--help"]) == 0
+    assert "summary [--since <window>]" in capsys.readouterr().out
 
 
 # -- atomic push & rollback, base_sha resolution, release

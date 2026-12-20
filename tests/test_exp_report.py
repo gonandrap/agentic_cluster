@@ -1,7 +1,9 @@
 """Tests for N-arm side-by-side scorecard (`exp_report` / `cluster exp report`)"""
 
+import datetime
 import json
 import sqlite3
+import statistics
 from typing import Any
 
 import pytest
@@ -488,4 +490,287 @@ def test_2arm_missing_values_and_v4_fallback(tmp_path, conn):
     with pytest.raises(VerbError) as exc:
         exp_report.build_scorecard(v4, "exp-empty")
     assert exc.value.error == "unknown_experiment"
+    v4.close()
+
+
+# -- cross-experiment summary (`cluster exp summary`)
+
+SUMMARY_NOW = datetime.datetime(2026, 12, 19, 12, 0, tzinfo=datetime.UTC).timestamp()
+DAY = 86400.0
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("24h", SUMMARY_NOW - DAY),
+    ("7d", SUMMARY_NOW - 7 * DAY),
+    ("30d", SUMMARY_NOW - 30 * DAY),
+    ("2w", SUMMARY_NOW - 14 * DAY),
+    ("2026-12-01", datetime.datetime(2026, 12, 1, tzinfo=datetime.UTC).timestamp()),
+    (None, None),
+])
+def test_parse_since_valid(raw, expected):
+    assert exp_report.parse_since(raw, SUMMARY_NOW) == expected
+
+
+@pytest.mark.parametrize("raw", ["0d", "-5d", "foo", "2026-13-40", "7", "5m", ""])
+def test_parse_since_invalid(raw):
+    with pytest.raises(VerbError) as exc:
+        exp_report.parse_since(raw, SUMMARY_NOW)
+    assert exc.value.error == "bad_args"
+    assert "detail" in exc.value.fields
+
+
+SUM_BASE = {"vendor": "claude", "model": "claude-sonnet-4-6", "effort": "high",
+            "harness_label": "default@1", "subclusters": {"worker": False}}
+SUM_SUB = {"vendor": "claude", "model": "claude-sonnet-4-6", "effort": "high",
+           "harness_label": "default@1+sub",
+           "subclusters": {"integrator": True, "worker": True, "lead": False}}
+SUM_AGY = {"vendor": "agy", "model": "gemini-2.5-pro", "effort": "high",
+           "harness_label": "agy-g25p", "subclusters": {"worker": True}}
+SIG_BASE = "claude/claude-sonnet-4-6/high | default@1 | sub:none"
+SIG_SUB = "claude/claude-sonnet-4-6/high | default@1+sub | sub:worker,integrator"
+SIG_AGY = "agy/gemini-2.5-pro/high | agy-g25p | sub:worker"
+
+
+def _push_summary_exp(conn: sqlite3.Connection, tmp_path, exp_id: str, project: str,
+                      arms: dict[str, dict[str, Any]], created: float, state: str,
+                      winner: str | None = None) -> None:
+    spec = expfile.parse({
+        "exp_id": exp_id, "kind": "feature", "project": project, "repo": "owner/demo",
+        "default_branch": "main", "title": f"Summary {exp_id}", "brief": "Do it.",
+        "test_cmd": "pytest", "arms": arms,
+    }, tmp_path)
+    experiments.push(conn, spec, base_sha=SHA1, now=created)
+    with db.write(conn):
+        conn.execute("UPDATE experiments SET state = ?, winner_arm = ? WHERE exp_id = ?",
+                     (state, winner, exp_id))
+
+
+def _rubric(mean_parts: tuple[int, int, int, int, int]) -> dict[str, int]:
+    return dict(zip(exp_report.RUBRIC_DIMS, mean_parts, strict=True))
+
+
+def _seed_summary_store(conn: sqlite3.Connection, tmp_path) -> None:
+    """Four experiments: decided (judged), decided (unjudged), running (judged), cancelled
+    (another project), mixing two vendors, three harness labels and three subcluster sets"""
+    t_a = SUMMARY_NOW - 20 * DAY  # 2026-11-29: before 2026-12-01 and outside 7d
+    t_b = SUMMARY_NOW - 5 * DAY
+    t_c = SUMMARY_NOW - 3600.0
+    t_d = SUMMARY_NOW - 2 * 3600.0
+    _push_summary_exp(conn, tmp_path, "sum-a", "demo", {"base": SUM_BASE, "sub": SUM_SUB},
+                      t_a, "decided", "sub")
+    _push_summary_exp(conn, tmp_path, "sum-b", "demo", {"base": SUM_BASE, "sub": SUM_SUB},
+                      t_b, "decided", "base")
+    _push_summary_exp(conn, tmp_path, "sum-c", "demo", {"base": SUM_BASE, "agy-arm": SUM_AGY},
+                      t_c, "running")
+    _push_summary_exp(conn, tmp_path, "sum-d", "other", {"base": SUM_BASE, "sub": SUM_SUB},
+                      t_d, "cancelled")
+
+    _seed_arm_data(
+        conn, exp_id="sum-a", arm_name="base", order_id="sum-a--base", vendor="claude",
+        model="claude-sonnet-4-6", t0=t_a, work_s=300.0, main_pr=201, synced_main_sha=SHA1,
+        inp=200_000, out=50_000, cr=800_000, cw=100_000, calls=20, findings=[3, 0],
+    )
+    _seed_arm_data(
+        conn, exp_id="sum-a", arm_name="sub", order_id="sum-a--sub", vendor="claude",
+        model="claude-sonnet-4-6", t0=t_a, work_s=180.0, main_pr=202, synced_main_sha=SHA1,
+        inp=100_000, out=30_000, cr=900_000, cw=50_000, calls=12, findings=[0],
+    )
+    _seed_arm_data(
+        conn, exp_id="sum-c", arm_name="agy-arm", order_id="sum-c--agy-arm", vendor="agy",
+        model="gemini-2.5-pro", t0=t_c, work_s=240.0, main_pr=203, synced_main_sha=SHA1,
+        inp=400_000, out=80_000, cr=600_000, calls=8, findings=[1, 0],
+    )
+    _seed_judgement(
+        conn, "sum-a", "j-sum-a", ranking=["sub", "base"],
+        scores_by_arm={
+            "sub": {"scores": _rubric((5, 5, 5, 5, 4)), "external_bugs": []},
+            "base": {"scores": _rubric((4, 3, 4, 3, 3)), "external_bugs": [
+                {"severity": "blocker", "file": "b.py", "line": 1, "description": "x"},
+                {"severity": "major", "file": "b.py", "line": 2, "description": "y"},
+            ]},
+        },
+        rationale="sub wins", judge_session_id="s-judge-a", now=t_a + 1000.0,
+    )
+    _seed_judgement(
+        conn, "sum-c", "j-sum-c", ranking=["agy-arm", "base"],
+        scores_by_arm={
+            "agy-arm": {"scores": _rubric((5, 4, 4, 4, 4)), "external_bugs": [
+                {"severity": "minor", "file": "a.py", "line": 3, "description": "z"},
+            ]},
+            "base": {"scores": _rubric((4, 4, 4, 4, 4)), "external_bugs": []},
+        },
+        rationale="agy wins", judge_session_id="s-judge-c", now=t_c + 100.0,
+    )
+
+
+def _arm_metric(cards: list[dict[str, Any]], pairs: list[tuple[str, str]], fn: Any) -> list[Any]:
+    by = {(c["exp_id"], a["arm_name"]): a for c in cards for a in c["arms"]}
+    return [fn(by[p]) for p in pairs]
+
+
+def _expected_median(values: list[Any]) -> Any:
+    obs = [v for v in values if v is not None]
+    if not obs:
+        return None
+    m = statistics.median(obs)
+    return round(m, 4) if isinstance(m, float) else m
+
+
+def test_summary_win_rates_medians_filters_and_renderers(tmp_path, conn, cli, capsys):
+    _seed_summary_store(conn, tmp_path)
+    table = prices.load()
+    s = exp_report.build_summary(conn, table=table, now=SUMMARY_NOW)
+    assert s["ok"] is True and s["since"] is None and s["since_ts"] is None
+    assert s["project"] is None and s["as_of"] == SUMMARY_NOW
+
+    t = s["totals"]
+    assert (t["experiments_total"], t["experiments_decided"], t["experiments_running"],
+            t["experiments_held"], t["experiments_cancelled"]) == (4, 2, 1, 0, 1)
+    assert t["arms_total"] == 8
+    assert t["judgements_completed"] == 2
+    assert t["arms_usd_measured"] == 3
+
+    cards = [exp_report.build_scorecard(conn, e, table=table, now=SUMMARY_NOW)
+             for e in ("sum-a", "sum-b", "sum-c", "sum-d")]
+    arm_usd = [a["cost"]["usd_total"] for c in cards for a in c["arms"]
+               if a["cost"]["usd_total"] is not None]
+    assert len(arm_usd) == 3
+    assert t["total_arm_usd"] == round(sum(arm_usd), 4)
+    judge_usd = [j["cost_usd"] for c in cards for j in c["judgements"]]
+    assert all(v is not None and v > 0 for v in judge_usd) and len(judge_usd) == 2
+    assert t["total_judge_usd"] == round(sum(judge_usd), 4)
+
+    # Sorted by win rate (None last), then runs, then signature
+    assert [p["signature"] for p in s["profiles"]] == [SIG_BASE, SIG_SUB, SIG_AGY]
+    base, sub, agy = s["profiles"]
+
+    assert (base["vendor"], base["model"], base["effort"], base["harness_label"],
+            base["subclusters"]) == ("claude", "claude-sonnet-4-6", "high", "default@1", "none")
+    assert (base["runs"], base["decided_runs"], base["wins"], base["win_rate"]) == (4, 2, 1, 0.5)
+    assert (base["judge_runs"], base["judge_wins"], base["judge_win_rate"]) == (2, 0, 0.0)
+    assert (sub["runs"], sub["decided_runs"], sub["wins"], sub["win_rate"]) == (3, 2, 1, 0.5)
+    assert (sub["judge_runs"], sub["judge_wins"], sub["judge_win_rate"]) == (1, 1, 1.0)
+    assert sub["subclusters"] == "worker,integrator"
+    assert (agy["runs"], agy["decided_runs"], agy["wins"], agy["win_rate"]) == (1, 0, 0, None)
+    assert (agy["judge_runs"], agy["judge_wins"], agy["judge_win_rate"]) == (1, 1, 1.0)
+
+    # Judge medians: exact (base: means 3.4 and 4.0, bugs 2 and 0)
+    assert base["median_judge_score"] == 3.7
+    assert base["median_external_bugs"] == 1
+    assert sub["median_judge_score"] == 4.8 and sub["median_external_bugs"] == 0
+    assert agy["median_judge_score"] == 4.2 and agy["median_external_bugs"] == 1
+
+    # USD medians: only the measured (seeded) arm of each profile counts
+    base_pairs = [("sum-a", "base"), ("sum-b", "base"), ("sum-c", "base"), ("sum-d", "base")]
+    sub_pairs = [("sum-a", "sub"), ("sum-b", "sub"), ("sum-d", "sub")]
+    usd_of = _arm_metric(cards, [("sum-a", "base"), ("sum-a", "sub"), ("sum-c", "agy-arm")],
+                         lambda a: a["cost"]["usd_total"])
+    assert base["median_usd"] == round(usd_of[0], 4)
+    assert sub["median_usd"] == round(usd_of[1], 4)
+    assert agy["median_usd"] == round(usd_of[2], 4)
+    # Remaining medians equal the median of the scorecard's own per-arm observations
+    for prof, pairs in ((base, base_pairs), (sub, sub_pairs)):
+        for key, fn in (
+            ("median_working_s", lambda a: a["velocity"]["working_s"]),
+            ("median_turns", lambda a: a["cost"]["calls_or_turns"]),
+            ("median_first_pass_rate", lambda a: a["quality"]["first_pass_rate"]),
+            ("median_internal_findings", lambda a: a["quality"]["internal_findings"]),
+        ):
+            assert prof[key] == _expected_median(_arm_metric(cards, pairs, fn)), key
+    assert sub["median_first_pass_rate"] == 1.0
+    assert agy["median_internal_findings"] == 1
+
+    # --since: 7d drops sum-a (20 days old); the ISO date 2026-12-01 drops it too
+    for since in ("7d", "2026-12-01"):
+        s7 = exp_report.build_summary(conn, since=since, table=table, now=SUMMARY_NOW)
+        assert s7["since"] == since and s7["since_ts"] is not None
+        assert s7["totals"]["experiments_total"] == 3
+        sigs = {p["signature"]: p for p in s7["profiles"]}
+        assert (sigs[SIG_BASE]["runs"], sigs[SIG_BASE]["win_rate"]) == (3, 1.0)
+        assert (sigs[SIG_SUB]["runs"], sigs[SIG_SUB]["win_rate"]) == (2, 0.0)
+        assert sigs[SIG_SUB]["judge_runs"] == 0 and sigs[SIG_SUB]["judge_win_rate"] is None
+        assert sigs[SIG_SUB]["median_usd"] is None
+        assert s7["totals"]["judgements_completed"] == 1
+    s24 = exp_report.build_summary(conn, since="24h", table=table, now=SUMMARY_NOW)
+    assert s24["totals"]["experiments_total"] == 2  # sum-c, sum-d
+    assert s24["totals"]["experiments_cancelled"] == 1
+
+    # --project
+    sp = exp_report.build_summary(conn, project="other", table=table, now=SUMMARY_NOW)
+    assert sp["project"] == "other"
+    assert sp["totals"]["experiments_total"] == 1 and sp["totals"]["arms_total"] == 2
+    assert sp["totals"]["total_arm_usd"] is None and sp["totals"]["total_judge_usd"] is None
+    assert sp["totals"]["arms_usd_measured"] == 0
+    assert [p["signature"] for p in sp["profiles"]] == [SIG_BASE, SIG_SUB]
+    assert all(p["win_rate"] is None and p["median_usd"] is None for p in sp["profiles"])
+    combo = exp_report.build_summary(conn, project="demo", since="24h", table=table,
+                                     now=SUMMARY_NOW)
+    assert combo["totals"]["experiments_total"] == 1  # sum-c only
+
+    with pytest.raises(VerbError) as exc:
+        exp_report.build_summary(conn, since="0d", table=table, now=SUMMARY_NOW)
+    assert exc.value.error == "bad_args"
+
+    # Text renderer: aligned rows, '-' for None, $ for USD, % for rates, durations
+    txt = exp_report.render_summary_text(s)
+    lines = txt.splitlines()
+    assert "Experiment summary (since: all time  project: all)" in lines[0]
+    assert "experiments: 4 (decided 2, running 1, held 0, cancelled 1)" in txt
+    assert "(3/8 measured)" in txt
+    header = next(ln for ln in lines if ln.startswith("profile"))
+    rows = [ln for ln in lines if ln.startswith(("claude/", "agy/"))]
+    assert len(rows) == 3
+    col = header.index("win%")
+    assert rows[0][col:].startswith("50.0%")
+    assert rows[2][col:].startswith("-")
+    assert rows[0].index("| default@1 |") > 0
+    assert "$" in rows[0] and "100.0%" in rows[1]
+    assert exp_report._fmt_dur(base["median_working_s"]) in rows[0]
+    empty_txt = exp_report.render_summary_text(sp | {"profiles": []})
+    assert "(no experiment arms match)" in empty_txt
+
+    # Markdown renderer: valid GFM table with escaped pipes inside the signature
+    md = exp_report.render_summary_markdown(s)
+    assert md.startswith("# Experiment summary\n")
+    table_lines = [ln for ln in md.splitlines() if ln.startswith("|")]
+    assert table_lines[0].startswith("| profile | runs | decided | wins | win% |")
+    assert set(table_lines[1].replace("|", "").split()) == {"---"}
+    ncols = table_lines[0].count(" | ") + 1
+    assert len(table_lines) == 2 + 3
+    for ln in table_lines[2:]:
+        assert ln.replace("\\|", "").count(" | ") + 1 == ncols
+    assert "`claude/claude-sonnet-4-6/high \\| default@1 \\| sub:none`" in md
+
+    # CLI: --json, --markdown, text and the conflict refusal
+    code, out = cli("exp", "summary", "--project", "demo")
+    assert code == 0
+    assert out["totals"]["experiments_total"] == 3
+    assert {p["signature"] for p in out["profiles"]} == {SIG_BASE, SIG_SUB, SIG_AGY}
+    capsys.readouterr()
+    assert main(["exp", "summary", "--markdown", "--project", "demo"]) == 0
+    assert "| profile | runs |" in capsys.readouterr().out
+    capsys.readouterr()
+    assert main(["exp", "summary", "--markdown", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["error"] == "bad_args"
+
+
+def test_summary_v4_store_is_empty_and_grounded():
+    v4 = sqlite3.connect(":memory:", isolation_level=None)
+    v4.row_factory = sqlite3.Row
+    for ver in (1, 2, 3, 4):
+        for stmt in schema.MIGRATIONS[ver]:
+            v4.execute(stmt)
+    v4.execute("INSERT INTO meta (key, value) VALUES ('schema_version', '4')")
+    s = exp_report.build_summary(v4, since="30d", project="demo", table=prices.load(),
+                                 now=SUMMARY_NOW)
+    assert s["ok"] is True and s["profiles"] == []
+    assert s["since_ts"] == SUMMARY_NOW - 30 * DAY
+    assert s["totals"] == {
+        "experiments_total": 0, "experiments_decided": 0, "experiments_running": 0,
+        "experiments_held": 0, "experiments_cancelled": 0, "arms_total": 0,
+        "judgements_completed": 0, "total_arm_usd": None, "total_judge_usd": None,
+        "arms_usd_measured": 0,
+    }
+    assert "(no experiment arms match)" in exp_report.render_summary_text(s)
+    assert "_No experiment arms match._" in exp_report.render_summary_markdown(s)
     v4.close()
