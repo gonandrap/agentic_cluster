@@ -27,7 +27,8 @@ GROUPS: dict[str, dict[str, str]] = {
         "report": "review telemetry of one order: per PR, per round",
         "doctor": "read-only: schema, indexes, version, loop ticks",
         "inbox": "client-owned questions, ready, failed, held and paused orders",
-        "exp": "push | release | status | report | judge | pick | cancel (N-arm experiments)",
+        "exp": "push | release | status | report | summary | judge | pick | cancel"
+               " (N-arm experiments)",
     },
     "Lead verbs (2.2)": {
         "task": "new | send | cancel | reopen",

@@ -1,6 +1,7 @@
 """Tests for N-arm side-by-side scorecard (`exp_report` / `cluster exp report`)"""
 
 import json
+import re
 import sqlite3
 from typing import Any
 
@@ -489,3 +490,276 @@ def test_2arm_missing_values_and_v4_fallback(tmp_path, conn):
         exp_report.build_scorecard(v4, "exp-empty")
     assert exc.value.error == "unknown_experiment"
     v4.close()
+
+
+# -- cross-experiment summary (`cluster exp summary`)
+
+DAY = 86400.0
+NOW = 1_800_000_000.0
+
+
+@pytest.mark.parametrize(("raw", "cutoff"), [
+    (None, None),
+    ("24h", NOW - DAY),
+    ("7d", NOW - 7 * DAY),
+    ("30d", NOW - 30 * DAY),
+    ("2w", NOW - 14 * DAY),
+    ("4w", NOW - 28 * DAY),
+    ("2026-12-01", 1_796_083_200.0),
+    ("0001-01-01", -62_135_596_800.0),
+])
+def test_parse_since(raw, cutoff):
+    assert exp_report.parse_since(raw, NOW) == cutoff
+
+
+@pytest.mark.parametrize("raw", [
+    "0d", "0h", "-5d", "+5d", "foo", "", " ", "7", "d", "7 d", " 7d", "7d\n", "1.5d", "7m", "7D",
+    "\u0667d", "2026-13-40", "2026-02-30", "0000-01-01", "2026-1-1", "20261201",
+    "2026-12-01T00:00", "99999999d", "999999999w",
+    pytest.param("9" * 400 + "d", id="400-digits"),
+    pytest.param("9" * 5000 + "h", id="5000-digits"),
+])
+def test_parse_since_refuses_everything_else(raw):
+    with pytest.raises(VerbError) as exc:
+        exp_report.parse_since(raw, NOW)
+    assert exc.value.error == "bad_args"
+    assert "--since" in exc.value.fields["detail"] and len(exc.value.fields["detail"]) < 300
+
+
+BASE = {"vendor": "claude", "model": "claude-opus-4-6", "effort": "high", "harness_label": "base@1"}
+AGY = {"vendor": "agy", "model": "gemini-2.5-pro", "effort": "high", "harness_label": "base@1"}
+# the same enabled roles, declared in two orders and with and without a role switched off
+TDD = {**BASE, "harness_label": "tdd@2", "subclusters": {"integrator": True, "worker": True}}
+TDD_2 = {**BASE, "harness_label": "tdd@2",
+         "subclusters": {"worker": True, "lead": False, "integrator": True}}
+CODEX = {"vendor": "codex"}
+
+BASE_SIG = "claude/claude-opus-4-6/high | base@1 | sub:none"
+AGY_SIG = "agy/gemini-2.5-pro/high | base@1 | sub:none"
+TDD_SIG = "claude/claude-opus-4-6/high | tdd@2 | sub:worker,integrator"
+CODEX_SIG = "codex/-/- | default@1 | sub:none"
+
+
+def _push(conn, tmp_path, exp_id: str, arms: dict[str, Any], *, at: float,
+          project: str = "demo", state: str = "held", winner: str | None = None) -> None:
+    spec = expfile.parse({
+        "exp_id": exp_id, "kind": "feature", "project": project, "repo": "owner/demo",
+        "default_branch": "main", "title": exp_id, "brief": "Build it.", "test_cmd": "pytest",
+        "arms": arms,
+    }, tmp_path)
+    experiments.push(conn, spec, base_sha=SHA1, now=at)
+    with db.write(conn):
+        conn.execute("UPDATE experiments SET state = ?, winner_arm = ? WHERE exp_id = ?",
+                     (state, winner, exp_id))
+
+
+def _seed(conn, exp_id: str, arm: str, vendor: str, model: str, at: float, work_s: float,
+          pr: int, *, calls: int, inp: int, findings: list[int] | None) -> None:
+    _seed_arm_data(
+        conn, exp_id=exp_id, arm_name=arm, order_id=f"{exp_id}--{arm}", vendor=vendor,
+        model=model, t0=at, work_s=work_s, main_pr=pr, synced_main_sha=SHA1, inp=inp, out=0,
+        cr=0, calls=calls, findings=findings,
+    )
+
+
+def _scores(value: int, bugs: int) -> dict[str, Any]:
+    return {
+        "scores": dict.fromkeys(exp_report.RUBRIC_DIMS, value),
+        "external_bugs": [{"severity": "minor", "file": "a.py", "line": 1, "description": "x"}]
+        * bugs,
+    }
+
+
+@pytest.fixture
+def bakeoffs(conn, tmp_path):
+    """Four experiments: two decided, one running, one cancelled before any arm was released"""
+    opus, gem = "claude-opus-4-6", "gemini-2.5-pro"
+    _push(conn, tmp_path, "e1", {"a1": BASE, "b1": AGY}, at=1000.0, state="decided", winner="a1")
+    _seed(conn, "e1", "a1", "claude", opus, 1000.0, 100.0, 11, calls=10, inp=300_000,
+          findings=[2, 0])
+    _seed(conn, "e1", "b1", "agy", gem, 1000.0, 400.0, 12, calls=6, inp=800_000, findings=[0])
+    _seed_judgement(conn, "e1", "j-1", ["b1", "a1"], {"b1": _scores(5, 0), "a1": _scores(3, 2)},
+                    "b1", judge_session_id="s-j1")
+
+    _push(conn, tmp_path, "e2", {"a2": BASE, "t2": TDD}, at=2000.0, state="decided", winner="t2")
+    _seed(conn, "e2", "a2", "claude", opus, 2000.0, 300.0, 21, calls=20, inp=600_000,
+          findings=[0])
+    _seed(conn, "e2", "t2", "claude", opus, 2000.0, 200.0, 22, calls=30, inp=900_000,
+          findings=[1, 0])
+    _seed_judgement(conn, "e2", "j-2", ["t2", "a2"], {"t2": _scores(5, 1), "a2": _scores(4, 4)},
+                    "t2", judge_session_id="s-j2")
+    with db.write(conn):  # a later failed judgement does not replace the completed one
+        conn.execute(
+            "INSERT INTO experiment_judgements (judgement_id, exp_id, judge_vendor, seed,"
+            " label_map_json, state, error, created_at) VALUES ('j-2b', 'e2', 'claude', 1, '{}',"
+            " 'failed', 'timeout', 9000.0)")
+
+    # running: a3 has worked but was not reviewed; t3 and c3 were never released
+    _push(conn, tmp_path, "e3", {"a3": BASE, "t3": TDD_2, "c3": CODEX}, at=3000.0,
+          state="running")
+    _seed(conn, "e3", "a3", "claude", opus, 3000.0, 800.0, 31, calls=60, inp=1_200_000,
+          findings=None)
+
+    _push(conn, tmp_path, "e4", {"a4": BASE, "b4": AGY}, at=4000.0, project="other",
+          state="cancelled")
+    return conn
+
+
+def _by_signature(summary: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    out = {p["signature"]: p for p in summary["profiles"]}
+    assert len(out) == len(summary["profiles"])
+    return out
+
+
+def test_summary_rates_medians_and_totals(bakeoffs):
+    table = prices.load()
+    res = exp_report.build_summary(bakeoffs, table=table, now=10_000.0)
+    assert (res["ok"], res["contract"], res["as_of"]) == (True, 1, 10_000.0)
+    assert (res["since"], res["since_ts"], res["project"]) == (None, None, None)
+    # win rate, then runs, then signature; no decided run sorts last
+    assert [p["signature"] for p in res["profiles"]] == [TDD_SIG, BASE_SIG, AGY_SIG, CODEX_SIG]
+    rows = _by_signature(res)
+
+    cards = {a["arm_name"]: a for exp_id in ("e1", "e2", "e3", "e4")
+             for a in exp_report.build_scorecard(bakeoffs, exp_id, table=table,
+                                                 now=10_000.0)["arms"]}
+    usd = {name: a["cost"]["usd_total"] for name, a in cards.items()}
+    # $5 per 1M input tokens for Opus 4.6; $1.25 for Gemini 2.5 Pro
+    assert {k: v for k, v in usd.items() if v is not None} == {
+        "a1": 1.5, "b1": 1.0, "a2": 3.0, "t2": 4.5, "a3": 6.0}
+
+    base = rows[BASE_SIG]
+    assert (base["vendor"], base["model"], base["effort"], base["harness_label"],
+            base["subclusters"]) == ("claude", "claude-opus-4-6", "high", "base@1", "none")
+    assert (base["runs"], base["decided_runs"], base["wins"], base["win_rate"]) == (4, 2, 1, 0.5)
+    assert (base["judge_runs"], base["judge_wins"], base["judge_win_rate"]) == (2, 0, 0.0)
+    assert (base["usd_measured_runs"], base["median_usd"]) == (3, 3.0)
+    # the scorecard shows zeros for a4, which was never released: none is an observation
+    a4 = cards["a4"]
+    assert (a4["velocity"]["working_s"], a4["cost"]["calls_or_turns"],
+            a4["quality"]["internal_findings"]) == (0.0, 0, 0)
+    assert base["median_working_s"] == 330.0  # 130, 330, 830
+    assert base["median_turns"] == 20 and base["usage_unit"] == "api_calls"  # 10, 20, 60
+    assert base["median_first_pass_rate"] == 0.5  # 0.0, 1.0; a3 was never reviewed
+    assert base["median_internal_findings"] == 1.0  # 2, 0
+    assert base["median_external_bugs"] == 3.0  # 2, 4
+    assert base["median_judge_score"] == 3.5  # 3, 4
+
+    tdd = rows[TDD_SIG]  # one group, whatever order the roles were stored in
+    assert (tdd["runs"], tdd["decided_runs"], tdd["wins"], tdd["win_rate"]) == (2, 1, 1, 1.0)
+    assert (tdd["judge_runs"], tdd["judge_wins"], tdd["judge_win_rate"]) == (1, 1, 1.0)
+    assert (tdd["median_usd"], tdd["median_working_s"], tdd["median_turns"]) == (4.5, 230.0, 30)
+
+    agy = rows[AGY_SIG]
+    assert (agy["runs"], agy["decided_runs"], agy["win_rate"]) == (2, 1, 0.0)
+    assert (agy["judge_win_rate"], agy["usage_unit"], agy["median_turns"]) == (1.0, "turns", 6)
+
+    codex = rows[CODEX_SIG]
+    assert (codex["runs"], codex["model"], codex["effort"]) == (1, None, None)
+    for key in ("win_rate", "judge_win_rate", *(k for k in codex if k.startswith("median_"))):
+        assert codex[key] is None, key
+
+    judge_usd = [j["cost_usd"] for e in ("e1", "e2")
+                 for j in exp_report.build_scorecard(bakeoffs, e, table=table)["judgements"]]
+    assert res["totals"] == {
+        "experiments_total": 4, "experiments_decided": 2, "experiments_running": 1,
+        "experiments_held": 0, "experiments_cancelled": 1,
+        "arms_total": 9, "arms_usd_measured": 5, "total_arm_usd": 16.0,
+        "judgements_total": 3, "judgements_completed": 2, "judgements_usd_measured": 2,
+        "total_judge_usd": round(sum(v for v in judge_usd if v is not None), 4),
+    }
+
+
+def test_enabled_roles_have_one_fixed_order():
+    roles = ["integrator", "reviewer", "lead", "worker"]
+    for stored in (roles, roles[::-1]):
+        assert exp_report._enabled_roles(dict.fromkeys(stored, True)) == (
+            "lead,worker,reviewer,integrator")
+    assert exp_report._enabled_roles({"worker": False}) == "none"
+    assert exp_report._enabled_roles({}) == "none"
+
+
+def test_summary_rounds_rates_and_counts_judging_and_ties(bakeoffs):
+    with db.write(bakeoffs):
+        bakeoffs.execute("UPDATE experiments SET state = 'decided', winner_arm = 'c3'"
+                         " WHERE exp_id = 'e3'")
+        bakeoffs.execute("UPDATE experiments SET state = 'judging' WHERE exp_id = 'e4'")
+        bakeoffs.execute("UPDATE experiment_judgements SET winner_arm = 'tie'"
+                         " WHERE judgement_id = 'j-1'")
+    res = exp_report.build_summary(bakeoffs, now=10_000.0)
+    rows = _by_signature(res)
+    assert rows[BASE_SIG]["win_rate"] == 0.3333  # 1 of 3
+    assert (rows[AGY_SIG]["judge_runs"], rows[AGY_SIG]["judge_win_rate"]) == (1, 0.0)
+    assert res["totals"]["experiments_running"] == 1  # e4, judging
+    assert res["totals"]["experiments_cancelled"] == 0
+
+
+def test_summary_filters_by_since_and_project(bakeoffs):
+    now = 3000.0 + DAY
+    res = exp_report.build_summary(bakeoffs, since="24h", now=now)
+    assert (res["since"], res["since_ts"]) == ("24h", 3000.0)
+    assert res["totals"]["experiments_total"] == 2  # e3, created exactly then, and e4
+    res = exp_report.build_summary(bakeoffs, since="24h", project="demo", now=now)
+    assert (res["totals"]["experiments_total"], res["totals"]["arms_total"]) == (1, 3)
+    res = exp_report.build_summary(bakeoffs, project="other", now=now)
+    assert [p["signature"] for p in res["profiles"]] == [AGY_SIG, BASE_SIG]  # ties: by signature
+    assert res["totals"]["total_arm_usd"] is None and res["totals"]["total_judge_usd"] is None
+    assert res["totals"]["arms_usd_measured"] == 0
+    res = exp_report.build_summary(bakeoffs, since="1970-01-03", now=now)
+    assert res["totals"]["experiments_total"] == 0 and res["profiles"] == []
+
+
+def test_summary_renderers(bakeoffs):
+    res = exp_report.build_summary(bakeoffs, now=10_000.0)
+    text = exp_report.render_summary_text(res)
+    lines = text.splitlines()
+    head = next(i for i, line in enumerate(lines) if line.startswith("Signature"))
+    row = {line.split("  ")[0]: line for line in lines[head + 2:head + 6]}
+    assert set(row) == {TDD_SIG, BASE_SIG, AGY_SIG, CODEX_SIG}
+    # aligned: every column starts where its header does
+    for name in exp_report.SUMMARY_HEADERS[1:]:
+        at = lines[head].index(f"  {name}") + 2
+        assert all(line[at - 1] == " " and line[at] != " " for line in row.values())
+    for cell in ("1/2", "50.0%", "0/2", "0.0%", "$3.00 (3/4)", "5m30s", "20 api_calls", "3.50"):
+        assert f"  {cell}" in row[BASE_SIG]
+    assert row[CODEX_SIG].split()[-1] == "-" and "None" not in text
+    assert "$16.00 (5/9 arms measured)" in text
+    assert "(2/3 judgements measured)" in text
+
+    md = exp_report.render_summary_markdown(res)
+    table = [line for line in md.splitlines() if line.startswith("|")]
+    assert len(table) == 2 + 4 and "None" not in md
+    # unescaped pipes delimit the same number of cells in every row
+    assert {len(re.findall(r"(?<!\\)\|", line)) for line in table} == {
+        len(exp_report.SUMMARY_HEADERS) + 1}
+    assert BASE_SIG.replace("|", "\\|") in md
+    assert "$3.00 (3/4)" in md and "$16.00 (5/9 arms measured)" in md
+
+    # full coverage is not annotated, nor is none at all
+    assert exp_report._fmt_covered_usd(1.5, 2, 2) == "$1.50"
+    assert exp_report._fmt_covered_usd(None, 0, 2) == "-"
+
+
+def test_summary_reads_its_own_snapshot_or_the_callers(bakeoffs):
+    with db.read(bakeoffs):
+        assert exp_report.build_summary(bakeoffs, now=10_000.0)["totals"]["arms_total"] == 9
+        assert bakeoffs.in_transaction
+    exp_report.build_summary(bakeoffs, now=10_000.0)
+    assert not bakeoffs.in_transaction
+
+
+def test_summary_of_a_v4_store_is_empty_and_well_formed(conn):
+    v4 = sqlite3.connect(":memory:", isolation_level=None)
+    v4.row_factory = sqlite3.Row
+    for ver in (1, 2, 3, 4):
+        for stmt in schema.MIGRATIONS[ver]:
+            v4.execute(stmt)
+    res = exp_report.build_summary(v4, since="7d", now=NOW)
+    v4.close()
+    # the same object as an empty v5 store's
+    assert res == exp_report.build_summary(conn, since="7d", now=NOW)
+    assert res["ok"] is True and res["profiles"] == []
+    assert res["totals"]["total_arm_usd"] is None and res["totals"]["total_judge_usd"] is None
+    assert all(v == 0 for k, v in res["totals"].items() if not k.startswith("total_"))
+    assert "no experiment arms" in exp_report.render_summary_text(res)
+    assert "| Signature |" in exp_report.render_summary_markdown(res)
