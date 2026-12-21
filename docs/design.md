@@ -254,7 +254,9 @@ asker_role, escalated_by, answered_by, answered_by_role, answered_at, asker_deli
 was sent, or the question predates it). Additive: a paused cluster (`paused`, or a pause held in place) carries `pause: {reason, since,
 held_in_place, lifted_by (cluster | resume), until, detail}` (never on an ended order), a `held` one `held_why: {reason (cap |
 max_ready | release_pending), since, position, live_count, cap, ready_for_main, max_ready,
-depends_on_unmet, detail, config_source}`, the cap and `max_ready` those the client loop published, else `client.toml`'s (docs/client.md). `edges` are the project's active edges whose dependent's order has not ended (as the UI's
+depends_on_unmet, detail, config_source}` (`ready_for_main` counts an experiment's ready arms once; a
+held arm explains its whole experiment, section 4: under `cap`, `detail` says `experiment <exp_id> needs
+<K> slots (cap = <cap>)` or `experiment <exp_id> waits for <K> free slots (<live>/<cap> live)`), the cap and `max_ready` those the client loop published, else `client.toml`'s (docs/client.md). `edges` are the project's active edges whose dependent's order has not ended (as the UI's
 graph): a merged, cancelled or failed order's edges stay in the store as history, not shown. Each
 edge is `{edge_id, kind, from_type, from, to_type, to, paths}` plus, additive, `level` (`task` |
 `order`) and `blocking` (it holds its dependent now, as the UI graph's). A cluster in `finishing`
@@ -1605,7 +1607,14 @@ order's cleanup deletes its reopen records.
 `cluster client run` is the only releaser (`flock` on `client.lock`): each tick, per project, while
 `live_count < cap` and fewer than `max_ready` of the project's orders are `ready_for_main` (0
 disables this hold), it releases the oldest `held` order, so releases never race and PRs to `main`
-do not pile up unmerged. `ready_for_main` still is not live (2.4); the hold is the client's own. It
+do not pile up unmerged. An N-arm experiment (orders sharing one `experiment_id`) is one release
+unit, queued at its earliest held arm: its K held arms start together through one `cluster exp
+release` when `live_count + K <= cap`, never one by one. When fewer than K slots are free it waits
+and nothing behind it is released, so its slots are not taken; when K > `cap` it can never fit, so
+it is passed over and later units go on (raise `cap`, or run `cluster exp release`). If the
+experiment was already released or an arm was moved by hand (`invalid_state`), the loop goes on to
+the next unit. Its arms at `ready_for_main` count as one toward `max_ready`: the owner merges only
+one of them. `ready_for_main` still is not live (2.4); the hold is the client's own. It
 runs `notify_cmd` with one line per client event (2.3) and `learn_cmd` per `learning` (for Jarvis:
 `jarvis learn add --project <p> -- <text>`); the cluster never calls `jarvis`. The user works
 through `cluster inbox` and `cluster answer`. `client run` runs under its own service unit (`cluster client unit [--format {systemd,launchd}] [--launchd] [--json]`, systemd

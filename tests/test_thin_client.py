@@ -1932,3 +1932,164 @@ def test_a_start_refused_for_good_tells_the_client_the_rule_and_that_it_is_final
     [line] = [x for x in h.lines() if x.startswith("[failed o-1]")]
     assert "start_refused" in line and "vendor_files_in_tree" in line
     assert ".claude/skills" in line and "a resume cannot clear" in line
+
+
+# -- experiments: arms released together, one `max_ready` slot per experiment
+
+
+def push_arms(h: Harness, tmp_path: Path, conn, exp_id: str, *oids: str):
+    """N held orders that are the arms of one held experiment, as `exp push` leaves them"""
+    push_orders(h, tmp_path, *oids)
+    with db.write(conn):
+        conn.execute(
+            "INSERT INTO experiments (exp_id, project, repo, default_branch, title, brief,"
+            " base_sha, state, spec_hash, created_at, updated_at)"
+            " VALUES (?, 'p', ?, 'main', 't', 'b', ?, 'held', 'h', 1, 1)", (exp_id, REPO, "a" * 40))
+        for i, oid in enumerate(oids):
+            conn.execute(
+                "INSERT INTO experiment_arms (exp_id, arm_name, arm_order, order_id,"
+                " harness_spec_json, profile_json, created_at)"
+                " VALUES (?, ?, ?, ?, '{}', '{}', 1)", (exp_id, oid, i, oid))
+            conn.execute("UPDATE orders SET experiment_id = ? WHERE order_id = ?", (exp_id, oid))
+
+
+def put_state(conn, state: str, *oids: str):
+    with db.write(conn):
+        for oid in oids:
+            conn.execute("UPDATE orders SET state = ? WHERE order_id = ?", (state, oid))
+
+
+def release_calls(h: Harness) -> list[list[str]]:
+    """The releases a client over `h` asked for, in order: `[verb, *positionals]`"""
+    assert isinstance(h.transport, Wrap)
+    return [[verb, *args] for verb, args, _ in h.transport.calls if verb in ("release", "exp")]
+
+
+@pytest.fixture
+def hx(h) -> Harness:
+    h.transport = Wrap()
+    return h
+
+
+def test_ready_arms_of_one_experiment_take_one_max_ready_slot(cluster_home, clock, sup, tmp_path,
+                                                              conn):
+    h = Harness(cluster_home, clock, cap=3, max_ready=2)
+    push_arms(h, tmp_path, conn, "exp-1", "a", "b", "c")
+    put_state(conn, "ready_for_main", "a", "b", "c")
+    push_orders(h, tmp_path, "s-1", "s-2", "s-3")
+    put_state(conn, "ready_for_main", "s-1")  # the second slot: now the hold applies
+    h.client().tick()
+    assert states(sup, "s-2", "s-3") == ["held", "held"]
+    assert read_tick(h.state.dir)["holds"]["p"].startswith("2 PRs to the default branch")
+    put_state(conn, "merged", "s-1")
+    h.client().tick()
+    assert states(sup, "s-2", "s-3") == ["starting", "starting"]
+
+
+def test_an_experiment_waits_for_all_its_slots_and_nothing_leapfrogs(hx, sup, tmp_path, conn):
+    push_orders(hx, tmp_path, "l-1", "l-2")
+    put_state(conn, "running", "l-1", "l-2")
+    push_arms(hx, tmp_path, conn, "exp-1", "a", "b")
+    push_orders(hx, tmp_path, "s-1")
+    hx.client().tick()
+    assert states(sup, "a", "b", "s-1") == ["held"] * 3 and release_calls(hx) == []
+    why = read_tick(hx.state.dir)["held_why"]
+    for i, oid in enumerate(("a", "b")):
+        assert why[oid]["detail"] == "experiment exp-1 waits for 2 free slots (2/3 live)"
+        assert (why[oid]["reason"], why[oid]["project"], why[oid]["position"]) == (
+            "cap", "p", i + 1)
+        assert why[oid]["since"] is not None
+    assert why["s-1"]["reason"] == "cap"
+
+    put_state(conn, "merged", "l-2")
+    hx.client().tick()
+    assert states(sup, "a", "b", "s-1") == ["starting", "starting", "held"]
+    assert release_calls(hx) == [["exp", "release", "exp-1"]]
+    assert isinstance(hx.transport, Wrap)
+    [options] = [o for verb, _, o in hx.transport.calls if verb == "exp"]
+    assert options == [("command-id", "client-exp-release-exp-1")]
+    assert conn.execute("SELECT state FROM experiments").fetchone()[0] == "running"
+    assert set(read_tick(hx.state.dir)["held_why"]) == {"s-1"}
+
+
+def test_a_waiting_experiments_reason_survives_the_status_read_after_a_release(hx, sup, tmp_path,
+                                                                               conn):
+    push_orders(hx, tmp_path, "l-1", "s-1")
+    put_state(conn, "running", "l-1")
+    push_arms(hx, tmp_path, conn, "exp-1", "a", "b")
+    hx.client().tick()
+    assert states(sup, "s-1", "a", "b") == ["starting", "held", "held"]
+    why = read_tick(hx.state.dir)["held_why"]
+    assert set(why) == {"a", "b"}
+    assert why["a"]["detail"] == "experiment exp-1 waits for 2 free slots (2/3 live)"
+    assert why["a"]["position"] == 1  # the queue as it is after the release
+
+
+def test_an_experiment_wider_than_the_cap_is_passed_over(hx, sup, tmp_path, conn):
+    push_arms(hx, tmp_path, conn, "exp-1", "a", "b", "c", "d")
+    push_orders(hx, tmp_path, "s-1")
+    hx.client().tick()
+    assert states(sup, "a", "b", "c", "d", "s-1") == ["held"] * 4 + ["starting"]
+    assert release_calls(hx) == [["release", "s-1"]]
+    tick = read_tick(hx.state.dir)
+    assert {oid: (w["reason"], w["detail"]) for oid, w in tick["held_why"].items()} == {
+        oid: ("cap", "experiment exp-1 needs 4 slots (cap = 3)") for oid in "abcd"}
+    assert tick["holds"] == {}
+    hx.client().tick()  # nothing else to release: the project's hold says it too
+    assert inbox(hx.state, hx.cfg)["releases_held"] == {
+        "p": "experiment exp-1 needs 4 slots (cap = 3)"}
+
+
+def test_an_experiment_that_cannot_be_released_does_not_block_the_next_unit(hx, sup, tmp_path,
+                                                                            conn):
+    push_arms(hx, tmp_path, conn, "exp-1", "a", "b", "c")
+    put_state(conn, "cancelled", "b")  # moved by hand: `exp release` refuses the rest
+    push_orders(hx, tmp_path, "s-1")
+    c = hx.client()
+    for _ in range(2):  # the refusal is stored under the command id: the replay is the same
+        c.tick()
+        assert states(sup, "a", "b", "c", "s-1") == ["held", "cancelled", "held", "starting"]
+    assert release_calls(hx) == [["exp", "release", "exp-1"], ["release", "s-1"],
+                                 ["exp", "release", "exp-1"]]
+    assert "failed" not in hx.log.getvalue()
+
+
+@pytest.mark.parametrize("error, next_released", [("state_changed", True), ("busy", False)])
+def test_exp_release_errors_are_handled_as_a_standalone_orders(h, sup, tmp_path, conn, error,
+                                                               next_released):
+    push_arms(h, tmp_path, conn, "exp-1", "a", "b")
+    push_orders(h, tmp_path, "s-1")
+    h.transport = Wrap(lambda verb, positionals, options: (
+        (1, {"ok": False, "error": error, "contract": 1}) if verb == "exp" else None))
+    h.client().tick()
+    assert states(sup, "a", "b") == ["held", "held"]
+    assert (sup.state("s-1") == "starting") is next_released
+    assert ("exp release exp-1 in p failed: busy" in h.log.getvalue()) is not next_released
+
+
+def test_interleaved_arms_go_at_their_earliest_position(hx, sup, tmp_path, conn):
+    push_arms(hx, tmp_path, conn, "exp-1", "a", "b")
+    push_orders(hx, tmp_path, "s-1", "s-2")
+    with db.write(conn):
+        for at, oid in enumerate(("s-1", "a", "s-2", "b")):
+            conn.execute("UPDATE orders SET created_at = ? WHERE order_id = ?", (at, oid))
+    assert hx.transport.call("status")[1]["projects"]["p"]["held"] == ["s-1", "a", "s-2", "b"]
+    hx.client().tick()
+    assert release_calls(hx) == [["release", "s-1"], ["exp", "release", "exp-1"]]
+    assert states(sup, "s-1", "a", "s-2", "b") == ["starting", "starting", "held", "starting"]
+
+
+def test_a_subcommand_goes_before_the_options_on_every_transport(h, sup, tmp_path, conn):
+    from cluster.thin_client.transport import SubprocessTransport, command
+
+    options = [("command-id", "c-1")]
+    assert command("exp", ["release", "exp-1"], options) == [
+        "exp", "release", "--command-id=c-1", "--json", "--", "exp-1"]
+    assert command("exp", ["status"]) == ["exp", "status", "--json"]
+    assert command("release", ["o-1"], options) == [
+        "release", "--command-id=c-1", "--json", "--", "o-1"]
+    push_arms(h, tmp_path, conn, "exp-1", "a", "b")
+    code, out = SubprocessTransport().call("exp", ["release", "exp-1"], options)
+    assert (code, out["ok"]) == (0, True) and states(sup, "a", "b") == ["starting"] * 2
+    code, out = InProcessTransport().call("exp", ["release", "exp-1"], options)  # a replay
+    assert (code, out["ok"]) == (0, True)

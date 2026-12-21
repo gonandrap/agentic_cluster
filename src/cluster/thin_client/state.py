@@ -41,9 +41,10 @@ lives in the small `client/tick.json` instead (`TickFile`), never in this file.
 `client/tick.json` (`TickFile`), rewritten by the loop each tick:
 
     last_tick  when the loop last ticked (Unix time); `cluster status` and both inboxes read it
-    holds      {project: reason}: why releases wait beyond the cap (`max_ready`)
+    holds      {project: reason}: why releases wait beyond the cap (`max_ready`, or an
+               experiment with more arms than the cap)
     held_why   {order_id: {project, reason, since, detail, ...}}: why each held order waited
-               at the last tick (from `status`)
+               at the last tick (from `status`; an experiment's arms as the loop decided)
     waiting    {order_id: {project, title, reason, since, waited_s, on, edges, detail}}: orders
                held at `finishing` by another order for `wait_minutes` or longer at the last
                tick (from `status`'s `waiting`)

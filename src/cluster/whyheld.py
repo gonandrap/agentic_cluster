@@ -18,7 +18,10 @@
   loop ever run on this home, `cluster release` does). The cap and `max_ready` are those the
   running loop published in `client/state.json` (`config_source: client_loop`), else
   `client.toml`'s, else the defaults (`config_note` says why; the cluster itself never
-  releases). An unmet `depends_on` is listed too; it does not hold the release, it holds the
+  releases). An experiment's held arms are released together or not at all, and its ready arms
+  count once against `max_ready` (`thin_client.release_units`, the loop's own rules): an arm
+  whose experiment needs more slots than the cap, or than are free, says so under `cap`. An
+  unmet `depends_on` is listed too; it does not hold the release, it holds the
   order's PR to main.
 - `client_loop()`: the thin client's last tick (`client/tick.json` `last_tick`, or an older
   loop's in `client/state.json`, whichever is later): `loop` is
@@ -144,33 +147,51 @@ def client_loop(now: float | None = None) -> dict[str, Any]:
 def held_why(held: list[sqlite3.Row], live: int, ready: int, cap: int, max_ready: int,
              unmet: dict[str, list[str]], loop: dict[str, Any] | None = None
              ) -> dict[str, dict[str, Any]]:
-    """Why each held order (oldest first, as the client releases them) still waits"""
+    """Why each held order (oldest first, as the client releases them) still waits. `ready`
+    counts `max_ready` slots: an experiment's ready arms are one"""
+    from .status import experiment_id_of
+    from .thin_client import release_units
+
     config = (loop or {}).get("config") or {}
+    # per order, its release unit and the slots the units ahead of it take first (an experiment
+    # too wide for the cap takes none: the loop passes it over)
+    place: dict[str, tuple[release_units.Unit, int]] = {}
+    taken = 0
+    for unit in release_units.units((o["order_id"], experiment_id_of(o)) for o in held):
+        place.update(dict.fromkeys(unit.order_ids, (unit, taken)))
+        if unit.exp_id is None or len(unit.order_ids) <= cap:
+            taken += len(unit.order_ids)
     out: dict[str, dict[str, Any]] = {}
     for i, o in enumerate(held):
         oid = o["order_id"]
+        unit, ahead = place[oid]
+        exp_id, slots = unit.exp_id, len(unit.order_ids)
         if max_ready and ready >= max_ready:
             reason = "max_ready"
             detail = (f"{ready} PRs to the default branch await the owner's merge (max_ready ="
                       f" {max_ready}); releases in this project wait until one is merged or"
                       " closed")
-        elif live + i >= cap:
+        elif exp_id is not None and slots > cap:
             reason = "cap"
-            detail = (f"project cap reached: {live} live of cap {cap}"
-                      + (f", {i} held ahead of it" if i else ""))
+            detail = release_units.too_wide(exp_id, slots, cap)
+        elif live + ahead + slots > cap:
+            reason = "cap"
+            detail = (release_units.waits(exp_id, slots, live, cap) if exp_id is not None
+                      else f"project cap reached: {live} live of cap {cap}")
+            if ahead:
+                detail += f", {ahead} held ahead of it"
         else:
             reason = "release_pending"
             if loop is not None and loop.get("loop") == "never_run":
+                verb = f"release {oid}" if exp_id is None else f"exp release {exp_id}"
                 detail = (f"under the cap; no client loop has run on this home: release with"
-                          f" `cluster release {oid}`")
+                          f" `cluster {verb}`")
             else:
                 detail = "under the cap: the client loop releases it at its next tick"
                 if loop is not None and loop.get("down"):
                     detail += f"; but {loop['detail']}"
         deps = unmet.get(oid) or []
-        if deps:
-            detail += (f"; depends_on not merged yet: {', '.join(deps)} (its PR to main waits"
-                       " for them)")
+        detail += release_units.unmet_note(deps)
         out[oid] = {"reason": reason, "since": o["created_at"], "position": i + 1,
                     "live_count": live, "cap": cap, "ready_for_main": ready,
                     "max_ready": max_ready, "depends_on_unmet": deps, "detail": detail,
@@ -182,14 +203,16 @@ def held_why(held: list[sqlite3.Row], live: int, ready: int, cap: int, max_ready
 def project_held(conn: sqlite3.Connection, project: str,
                  loop: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
     """`held_why` for one project from the store and the settings `client_loop` found"""
-    from .status import LIVE
+    from .status import LIVE, experiment_id_of
+    from .thin_client.release_units import ready_slots
 
     marks = ", ".join("?" for _ in LIVE)
     live = conn.execute(f"SELECT COUNT(*) FROM orders WHERE project = ? AND state IN ({marks})",
                         (project, *LIVE)).fetchone()[0]
-    ready = conn.execute("SELECT COUNT(*) FROM orders WHERE project = ? AND"
-                         " state = 'ready_for_main'", (project,)).fetchone()[0]
-    held = conn.execute("SELECT order_id, created_at, depends_on FROM orders WHERE project = ?"
+    # `SELECT *`: a store from before schema 5 has no `experiment_id` to name
+    ready = ready_slots(experiment_id_of(o) for o in conn.execute(
+        "SELECT * FROM orders WHERE project = ? AND state = 'ready_for_main'", (project,)))
+    held = conn.execute("SELECT * FROM orders WHERE project = ?"
                         " AND state = 'held' ORDER BY created_at, rowid", (project,)).fetchall()
     unmet: dict[str, list[str]] = {}
     for o in held:
@@ -203,7 +226,7 @@ def project_held(conn: sqlite3.Connection, project: str,
     if loop is None:
         loop = client_loop()
     config = loop["config"]
-    return held_why(held, int(live), int(ready), config["cap"], config["max_ready"], unmet,
+    return held_why(held, int(live), ready, config["cap"], config["max_ready"], unmet,
                     loop)
 
 #: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
