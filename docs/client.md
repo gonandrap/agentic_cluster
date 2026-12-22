@@ -365,3 +365,41 @@ all `work` to the cluster; the brief's first line says which, and an investigati
 deliverable: one report at `docs/investigations/<order_id>.md`, no other change. The contract has
 no budget, so neither has the file. Pushing the same file again is a duplicate; a changed file
 under the same `order_id` is refused (`order_id_reused`).
+
+## N-arm experiments (`cluster exp`)
+
+Parallel `N >= 2` bakeoffs share one experiment spec file (`.toml` or `.json`, `expfile.py`;
+see `docs/decisions/experiments.md`) with `[arms.<name>]` overrides and are managed via
+`cluster exp`:
+
+```bash
+cluster exp push bakeoff.toml [--base-sha <sha>] [--release] [--json]
+cluster exp release <exp_id> --command-id <id> [--json]
+cluster exp status [<exp_id>] [--project <p>] [--json]
+cluster exp report <exp_id> [--baseline <arm>] [--json | --markdown]
+cluster exp summary [--since <window>] [--project <p>] [--json | --markdown]
+cluster exp judge <exp_id> [--vendor <v>] [--model <m>] [--effort <e>] \
+                  [--seed <n>] [--permutations <k>] [--timeout <sec>] [--json]
+cluster exp pick <exp_id> --arm <name> --command-id <id> [--force] [--json]
+cluster exp cancel <exp_id> --command-id <id> [--json]
+```
+
+- **`local_tests` in experiment spec files.** Top-level `local_tests = true` (strict boolean,
+  default `false`) opts every arm order into running `test_cmd` on the supervisor's machine,
+  atomically recording `queue/<order_id>/local_tests = true` for all `N` arms inside the same
+  `cluster exp push` transaction. Setting `local_tests = true` without a non-empty `test_cmd` is
+  refused (`local_tests requires test_cmd`); non-boolean values are refused
+  (`local_tests must be true or false`). `local_tests` is hashed into `spec_hash` only when
+  `true`, so specs omitting it or setting `local_tests = false` keep identical hashes.
+- **Position-bias defense (`cluster exp judge --permutations <k>`).** Passing
+  `--permutations <k>` runs `k` independently shuffled blind cold-judge passes over the
+  anonymized arm diffs to detect order-dependent flips and verify ranking consistency across
+  permutations.
+- **Cross-experiment analytics (`cluster exp summary`).** Aggregates win rates, blind-judge win
+  rates, and medians (`median_usd`, `median_working_s`, `median_turns`,
+  `median_first_pass_rate`, `median_internal_findings`, `median_external_bugs`,
+  `median_judge_score`) across experiments grouped by canonical profile + harness signature
+  (`vendor/model/effort | harness_label | sub:<roles>`). `--since` accepts positive relative
+  windows (`<n>h`, `<n>d`, `<n>w`, e.g. `24h`, `7d`, `30d`, `4w`) or an ISO date (`YYYY-MM-DD`,
+  interpreted as `00:00:00 UTC`); `--project <p>` narrows to one project; `--json` and
+  `--markdown` select JSON or GFM Markdown output (mutually exclusive).
