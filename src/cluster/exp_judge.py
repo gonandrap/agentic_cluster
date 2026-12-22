@@ -2025,8 +2025,6 @@ def run_judge_panel(
     if isinstance(timeout, bool) or not isinstance(timeout, int | float) or timeout <= 0:
         raise VerbError("bad_args", detail="timeout must be a positive number of seconds")
 
-    clock = db.now if now_fn is None else now_fn
-
     with db.read(conn):
         if not status.has_table(conn, "experiments") or not status.has_table(
             conn, "experiment_judgements"
@@ -2076,15 +2074,16 @@ def run_judge_panel(
                 sleep_fn=sleep_fn,
             )
         except VerbError as exc:
+            if exc.error == "busy":
+                raise
             if (
                 pass_idx == 1
                 and exc.error in (
-                    "bad_args", "bad_bundle", "unknown_vendor",
-                    "unknown_experiment", "invalid_state",
+                    "bad_args", "bad_bundle", "unknown_vendor", "cli_missing",
+                    "unknown_experiment", "invalid_state", "state_changed",
                 )
             ):
                 raise
-            _restore_experiment_running(conn, exp_id, clock())
             detail = str(exc.fields.get("detail") or exc)
             extra: dict[str, Any] = {}
             if "judgement_id" in exc.fields:
@@ -2097,8 +2096,17 @@ def run_judge_panel(
                 detail=detail,
                 **extra,
             ) from exc
+        except sqlite3.OperationalError as exc:
+            if db.is_busy(exc):
+                raise
+            raise VerbError(
+                "judge_failed",
+                exp_id=exp_id,
+                failed_pass=pass_idx,
+                completed_judgement_ids=list(completed_ids),
+                detail=f"{type(exc).__name__}: {exc}",
+            ) from exc
         except Exception as exc:
-            _restore_experiment_running(conn, exp_id, clock())
             raise VerbError(
                 "judge_failed",
                 exp_id=exp_id,

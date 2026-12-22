@@ -2398,5 +2398,94 @@ def test_cluster_exp_judge_cli_permutations_and_bad_args(
         assert rc_bad == 2 and out_bad["error"] == "bad_args", (bad, rc_bad, out_bad)
 
 
+def test_run_judge_panel_preserves_concurrent_judging_lock_and_busy_and_state_changed(
+    conn, tmp_path, cluster_home, monkeypatch
+):
+    """Regression: run_judge_panel must never clobber a concurrent judge's `judging` state,
+    must propagate `errors.Busy` unchanged (exit 3), and must propagate pass-1 `StateChanged`."""
+    from cluster import boundary
+    from cluster.errors import Busy, StateChanged
+
+    bare, _, _, _ = _push_experiment(
+        conn, tmp_path, cluster_home,
+        {"arm-1": {"harness_label": "h1"}, "arm-2": {"harness_label": "h2"}},
+        {"arm-1": {"app.py": "x = 1\n"}, "arm-2": {"app.py": "x = 2\n"}},
+        exp_id="exp-panel-race",
+    )
+
+    # 1. Pass 1 TOCTOU race in move_experiment -> re-raises StateChanged and preserves `judging`
+    orig_run_judge = exp_judge.run_judge
+
+    def race_pass1(*args, **kwargs):
+        with db.write(conn):
+            conn.execute("UPDATE experiments SET state = 'judging' WHERE exp_id = 'exp-panel-race'")
+        raise StateChanged("judging")
+
+    monkeypatch.setattr(exp_judge, "run_judge", race_pass1)
+    with pytest.raises(StateChanged) as exc_sc:
+        exp_judge.run_judge_panel(conn, "exp-panel-race", permutations=2, seed=1)
+    assert exc_sc.value.error == "state_changed"
+    assert conn.execute(
+        "SELECT state FROM experiments WHERE exp_id = 'exp-panel-race'"
+    ).fetchone()["state"] == "judging"
+
+    # Reset experiment back to running
+    with db.write(conn):
+        conn.execute("UPDATE experiments SET state = 'running' WHERE exp_id = 'exp-panel-race'")
+
+    # 2. Pass 2 sees concurrent judge holding `judging` -> raises judge_failed WITHOUT clobbering
+    #    the other judge's `judging` state back to `running`
+    calls = [0]
+
+    def pass1_ok_then_concurrent_lock(*args, **kwargs):
+        calls[0] += 1
+        if calls[0] == 1:
+            return _synthetic_pass(
+                1, winner="arm-1", ranking=["arm-1", "arm-2"],
+                arm_scores={"arm-1": _uniform_scores(5), "arm-2": _uniform_scores(4)},
+            )
+        with db.write(conn):
+            conn.execute("UPDATE experiments SET state = 'judging' WHERE exp_id = 'exp-panel-race'")
+        raise VerbError(
+            "invalid_state", exp_id="exp-panel-race", state="judging", accepts=["running"]
+        )
+
+    monkeypatch.setattr(exp_judge, "run_judge", pass1_ok_then_concurrent_lock)
+    with pytest.raises(VerbError) as exc_lock:
+        exp_judge.run_judge_panel(conn, "exp-panel-race", permutations=2, seed=1)
+    assert exc_lock.value.error == "judge_failed"
+    assert exc_lock.value.fields["failed_pass"] == 2
+    assert exc_lock.value.fields["completed_judgement_ids"] == ["j-pass0001"]
+    assert conn.execute(
+        "SELECT state FROM experiments WHERE exp_id = 'exp-panel-race'"
+    ).fetchone()["state"] == "judging"
+
+    # Reset experiment back to running
+    with db.write(conn):
+        conn.execute("UPDATE experiments SET state = 'running' WHERE exp_id = 'exp-panel-race'")
+
+    # 3. errors.Busy on pass 2 propagates unchanged so CLI boundary exits with code 3 (BUSY)
+    busy_calls = [0]
+
+    def pass1_ok_then_busy(*args, **kwargs):
+        busy_calls[0] += 1
+        if busy_calls[0] == 1:
+            return _synthetic_pass(
+                1, winner="arm-1", ranking=["arm-1", "arm-2"],
+                arm_scores={"arm-1": _uniform_scores(5), "arm-2": _uniform_scores(4)},
+            )
+        raise Busy(2.5, "database is locked")
+
+    monkeypatch.setattr(exp_judge, "run_judge", pass1_ok_then_busy)
+    with pytest.raises(Busy) as exc_busy:
+        exp_judge.run_judge_panel(conn, "exp-panel-race", permutations=2, seed=1)
+    assert exc_busy.value.error == "busy"
+    assert boundary.code_for(exc_busy.value.payload()) == boundary.BUSY
+
+    monkeypatch.setattr(exp_judge, "run_judge", orig_run_judge)
+    assert bare.exists()
+
+
+
 
 
