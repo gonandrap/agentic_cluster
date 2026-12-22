@@ -34,7 +34,7 @@ SHARED_ARM_KEYS = frozenset({
 })
 TOP_KEYS = frozenset({
     "exp_id", "kind", "project", "repo", "default_branch", "title",
-    "brief", "brief_file", "ci_checks", "test_cmd", "ci_timeout_min",
+    "brief", "brief_file", "ci_checks", "test_cmd", "local_tests", "ci_timeout_min",
     "depends_on", "arms",
 }) | SHARED_ARM_KEYS
 ARM_KEYS = SHARED_ARM_KEYS | frozenset({"harness_label", "description"})
@@ -107,6 +107,7 @@ class ExperimentSpec:
     depends_on: list[str] = field(default_factory=list)
     ci_checks: list[str] = field(default_factory=list)
     test_cmd: str | None = None
+    local_tests: bool = False
     ci_timeout_min: int | None = None
     spec_hash: str = ""
 
@@ -262,6 +263,11 @@ def parse(raw: dict[str, Any], base_dir: Path, content: bytes = b"") -> Experime
     test_cmd = _str(raw, "test_cmd")
     if not ci_checks and not test_cmd:
         raise ExpFileError("give ci_checks or test_cmd: the cluster merges only on green CI")
+    local_tests = raw.get("local_tests", False)
+    if not isinstance(local_tests, bool):
+        raise ExpFileError("local_tests must be true or false")
+    if local_tests and not test_cmd:
+        raise ExpFileError("local_tests requires test_cmd")
     ci_timeout_min = _int(raw, "ci_timeout_min")
     depends_on = _strs(raw, "depends_on")
 
@@ -347,6 +353,8 @@ def parse(raw: dict[str, Any], base_dir: Path, content: bytes = b"") -> Experime
         "ci_timeout_min": ci_timeout_min,
         "arms": [a.canonical() for a in arms],
     }
+    if local_tests:
+        canonical_body["local_tests"] = True
     spec_hash = _canonical_hash(canonical_body)
 
     seed = hashlib.sha256(content).hexdigest()[:8] if content else spec_hash[:8]
@@ -374,6 +382,7 @@ def parse(raw: dict[str, Any], base_dir: Path, content: bytes = b"") -> Experime
         depends_on=depends_on,
         ci_checks=ci_checks,
         test_cmd=test_cmd,
+        local_tests=local_tests,
         ci_timeout_min=ci_timeout_min,
         spec_hash=spec_hash,
     )
