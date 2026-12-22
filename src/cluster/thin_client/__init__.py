@@ -231,8 +231,11 @@ def inbox(state: StateFile, cfg: config_mod.Config | None = None, project: str |
                               and keep(x.get("project"), x.get("order_id"))]}
     if loop["down"]:
         out["loop_down"] = loop["detail"]
-    if cfg.max_ready and len(ready) >= cfg.max_ready:
-        out["warning"] = (f"{len(ready)} PRs await your merge (max_ready = {cfg.max_ready});"
+    ready_exp_ids = {(o.get("project"), str(o["experiment_id"]))
+                     for _, _, o in ready if o.get("experiment_id")}
+    ready_slots = sum(1 for _, _, o in ready if not o.get("experiment_id")) + len(ready_exp_ids)
+    if cfg.max_ready and ready_slots >= cfg.max_ready:
+        out["warning"] = (f"{ready_slots} PRs await your merge (max_ready = {cfg.max_ready});"
                           " further held orders are not released until you merge or close one")
     if data.get("halted"):
         out["halted"] = data["halted"]
