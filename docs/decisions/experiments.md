@@ -90,6 +90,7 @@ title = "A/B Experiments Phase 1"
 brief_file = "phase1-brief.md"         # or inline `brief = "..."`
 ci_checks = []                         # optional; give ci_checks and/or test_cmd
 test_cmd = "uv run pytest"
+local_tests = true                     # optional bool (default false); requires test_cmd
 ci_timeout_min = 45
 
 # Shared defaults inherited by every arm unless overridden:
@@ -644,14 +645,21 @@ Required test coverage:
 
 ### Phase 2 — Polish (Post-MVP)
 
-1. **Atomic thin-client release (`thin_client/client.py`):** Release all N held arms together
-   when `live + N <= cap`; emit `held_why` when `N > cap`; count each experiment's
+1. **Atomic thin-client release (`thin_client/client.py`) — Implemented:** Groups held orders
+   sharing `experiment_id` into one release unit of size `N`, releases all `N` arms atomically
+   when `live + N <= cap`, emits `held_why` when `N > cap`, and counts each experiment's
    `ready_for_main` arms as 1 slot against `max_ready`.
-2. **Multi-order / position-bias defense & cross-experiment analytics:**
-   - `cluster exp judge <exp_id> --permutations <k>` runs multiple shuffled passes to detect
-     position-bias flips across N arms.
-   - `cluster exp summary --since 30d` aggregates win rates, median USD, median `working_s`,
-     and defect rates across bakeoffs by profile/harness signature.
+2. **Multi-order / position-bias defense & cross-experiment analytics — Implemented:**
+   - `cluster exp judge <exp_id> --permutations <k>` runs `k` shuffled blind-judge passes to
+     detect position-bias flips across N arms.
+   - `cluster exp summary [--since <window>] [--project <p>] [--json | --markdown]` aggregates
+     win rates, judge win rates, median USD, median `working_s`, median turns, first-pass rate,
+     internal findings, external bugs, and judge scores across bakeoffs grouped by canonical
+     profile/harness signature (`<vendor>/<model>/<effort> | <harness_label> | sub:<roles|none>`).
+     `--since` accepts relative windows (`<N>h`, `<N>d`, `<N>w`) or UTC ISO dates (`YYYY-MM-DD`).
+   - `local_tests = true` in `expfile.py` (parity with `orderfile.py`): strict boolean requiring
+     non-empty `test_cmd`; sets `queue/<order_id>/local_tests` atomically for all `N` arm orders
+     inside `cluster exp push`, while keeping `spec_hash` byte-identical when omitted or `false`.
 3. **Real `avenv` (`agentic_venv`) provider:** Plug `AvenvHarnessProvider` into
    `resolve_arm_harness()` once `agentic_cluster` adopts `avenv` inputs natively.
 4. **Optional per-arm pre-`ready_for_main` cold integration review:** Shares the
