@@ -2373,5 +2373,105 @@ def test_cluster_exp_judge_cli_permutations_and_bad_args(
         assert exc_k.value.error == "bad_args"
 
 
+def test_run_judge_panel_does_not_clobber_concurrent_judging_lock(
+    conn, tmp_path, cluster_home, monkeypatch
+):
+    """Regression: if another process concurrently acquires `judging` between passes,
+    `run_judge_panel` must NOT restore `experiments.state` back to `running`."""
+    bare, _, _, _ = _push_experiment(
+        conn, tmp_path, cluster_home,
+        {"a1": {"harness_label": "h1"}, "a2": {"harness_label": "h2"}},
+        {"a1": {"app.py": "x = 1\n"}, "a2": {"app.py": "x = 2\n"}},
+        exp_id="exp-panel-lock",
+    )
+    real_run_judge = exp_judge.run_judge
+    call_count = 0
+
+    def run_judge_with_concurrent_steal(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            res = real_run_judge(*args, **kwargs)
+            # Another process concurrently acquires `judging` before pass 2 starts
+            with db.write(conn):
+                conn.execute(
+                    "UPDATE experiments SET state = 'judging' WHERE exp_id = 'exp-panel-lock'"
+                )
+            return res
+        return real_run_judge(*args, **kwargs)
+
+    fake = _FakeJudgeVendor(conn, tmp_path, submit=True)
+    monkeypatch.setattr(vendors, "get", lambda name=None: fake)
+    monkeypatch.setattr(vendors, "for_teardown", lambda row: fake)
+    monkeypatch.setattr(layout, "home_dir", lambda home=None: Path(home or cluster_home).resolve())
+    monkeypatch.setattr(exp_judge, "run_judge", run_judge_with_concurrent_steal)
+
+    with pytest.raises(VerbError) as exc:
+        exp_judge.run_judge_panel(
+            conn, "exp-panel-lock", permutations=2, seed=10, repo_source=str(bare),
+            cluster_bin="/bin/true", home=cluster_home, poll_interval=0.01,
+        )
+    assert exc.value.error == "judge_failed"
+    assert exc.value.fields["failed_pass"] == 2
+    assert len(exc.value.fields["completed_judgement_ids"]) == 1
+    # The other process's active `judging` lock MUST remain intact
+    assert conn.execute(
+        "SELECT state FROM experiments WHERE exp_id = 'exp-panel-lock'"
+    ).fetchone()["state"] == "judging"
+
+
+def test_run_judge_panel_preserves_boundary_errors_and_exit_codes(
+    conn, tmp_path, cluster_home, monkeypatch, capsys
+):
+    """Regression: `run_judge_panel` preserves pass-1 preflight errors (`unknown_vendor`,
+    `cli_missing`), DB `Busy` (exit 3), and non-VerbError crashes (exit 4) per `boundary.py`."""
+    from cluster.errors import Busy
+
+    bare, _, _, _ = _push_experiment(
+        conn, tmp_path, cluster_home,
+        {"a1": {"harness_label": "h1"}, "a2": {"harness_label": "h2"}},
+        {"a1": {"app.py": "x = 1\n"}, "a2": {"app.py": "x = 2\n"}},
+        exp_id="exp-panel-err",
+    )
+    monkeypatch.setenv("CLUSTER_REPO_SOURCE", str(bare))
+    monkeypatch.setattr("cluster.exe.resolve_cluster_bin", lambda: "/bin/true")
+
+    # 1. --vendor bogus -> unknown_vendor (exit 1), matching --permutations 1
+    rc_v = main(["exp", "judge", "exp-panel-err", "--vendor", "bogus",
+                 "--permutations", "2", "--json"])
+    out_v = json.loads(capsys.readouterr().out)
+    assert rc_v == 1 and out_v["error"] == "unknown_vendor", out_v
+
+    # 2. CliMissing on pass 1 -> cli_missing (exit 1), matching --permutations 1
+    class _MissingCliVendor(_FakeJudgeVendor):
+        def available(self, env):
+            return False
+
+    missing_v = _MissingCliVendor(conn, tmp_path, submit=False)
+    monkeypatch.setattr(vendors, "get", lambda name=None: missing_v)
+    rc_c = main(["exp", "judge", "exp-panel-err", "--permutations", "2", "--json"])
+    out_c = json.loads(capsys.readouterr().out)
+    assert rc_c == 1 and out_c["error"] == "cli_missing", out_c
+
+    # 3. db.Busy during pass -> propagates as Busy (exit 3)
+    def raise_busy(*args, **kwargs):
+        raise Busy(5.0, "database is locked")
+
+    monkeypatch.setattr(exp_judge, "run_judge", raise_busy)
+    rc_b = main(["exp", "judge", "exp-panel-err", "--permutations", "2", "--json"])
+    out_b = json.loads(capsys.readouterr().out)
+    assert rc_b == 3 and out_b["error"] == "busy", out_b
+
+    # 4. Non-VerbError crash -> propagates as internal (exit 4), never wrapped as judge_failed
+    def raise_crash(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(exp_judge, "run_judge", raise_crash)
+    rc_i = main(["exp", "judge", "exp-panel-err", "--permutations", "2", "--json"])
+    out_i = json.loads(capsys.readouterr().out)
+    assert rc_i == 4 and out_i["error"] == "internal", out_i
+
+
+
 
 

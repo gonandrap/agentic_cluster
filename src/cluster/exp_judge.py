@@ -54,7 +54,7 @@ from . import (
     telemetry,
     vendors,
 )
-from .errors import StateChanged, VerbError
+from .errors import Busy, StateChanged, VerbError
 from .identity import Caller
 
 #: Inline diff size guard (Decision E10): keep prompt lean when exceeded
@@ -2017,8 +2017,6 @@ def run_judge_panel(
     if seed is not None and not _is_strict_int(seed):
         raise VerbError("bad_args", detail="seed must be an integer")
 
-    clock = db.now if now_fn is None else now_fn
-
     with db.read(conn):
         if not status.has_table(conn, "experiments") or not status.has_table(
             conn, "experiment_judgements"
@@ -2067,12 +2065,9 @@ def run_judge_panel(
                 sleep_fn=sleep_fn,
             )
         except VerbError as exc:
-            _restore_experiment_running(conn, exp_id, clock())
-            if (
-                pass_idx == 1
-                and not completed_judgement_ids
-                and exc.error in ("bad_args", "bad_bundle", "unknown_experiment", "invalid_state")
-            ):
+            if isinstance(exc, Busy) or exc.error in ("busy", "bad_args", "schema_too_new"):
+                raise
+            if pass_idx == 1 and not completed_judgement_ids and exc.error != "judge_failed":
                 raise
             extra: dict[str, Any] = {}
             if exc.fields.get("judgement_id") is not None:
@@ -2089,19 +2084,6 @@ def run_judge_panel(
                 detail=f"pass {pass_idx}/{permutations} failed: {detail}",
                 **extra,
             ) from None
-        except Exception as exc:  # noqa: BLE001
-            _restore_experiment_running(conn, exp_id, clock())
-            raise VerbError(
-                "judge_failed",
-                exp_id=exp_id,
-                permutations=permutations,
-                failed_pass=pass_idx,
-                completed_judgement_ids=list(completed_judgement_ids),
-                detail=f"pass {pass_idx}/{permutations} failed: {type(exc).__name__}: {exc}",
-            ) from None
-        except BaseException:
-            _restore_experiment_running(conn, exp_id, clock())
-            raise
 
         raw_passes.append(pass_result)
         completed_judgement_ids.append(str(pass_result["judgement_id"]))
