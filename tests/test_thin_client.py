@@ -23,7 +23,7 @@ from cluster.thin_client.client import Backoff, Client
 from cluster.thin_client.judge import AskUser
 from cluster.thin_client.notify import DefaultNotifier
 from cluster.thin_client.state import StateFile, read_tick
-from cluster.thin_client.transport import GhCli, InProcessTransport
+from cluster.thin_client.transport import GhCli, InProcessTransport, Transport
 
 REPO = "acme/app"
 EXAMPLES = Path(__file__).parent.parent / "examples" / "orders"
@@ -152,7 +152,7 @@ class Harness:
         self.out = io.StringIO()
         self.log = io.StringIO()
         self.state = StateFile(home / "client")
-        self.transport = InProcessTransport()
+        self.transport: Transport = InProcessTransport()
 
     def client(self, **kw: Any) -> Client:
         """A fresh client process over the same state directory"""
@@ -1932,3 +1932,256 @@ def test_a_start_refused_for_good_tells_the_client_the_rule_and_that_it_is_final
     [line] = [x for x in h.lines() if x.startswith("[failed o-1]")]
     assert "start_refused" in line and "vendor_files_in_tree" in line
     assert ".claude/skills" in line and "a resume cannot clear" in line
+
+
+# -- N-arm experiments: atomic release, FIFO cap & experiment-aware max_ready
+
+
+def push_experiment(conn, cluster_home: Path, tmp_path: Path, exp_id: str,
+                    arm_names: list[str], *, project: str = "p",
+                    release: bool = False) -> list[str]:
+    from cluster import experiments, expfile
+
+    raw = {
+        "exp_id": exp_id,
+        "kind": "work_order",
+        "project": project,
+        "repo": REPO,
+        "default_branch": "main",
+        "title": f"exp {exp_id}",
+        "brief": f"run experiment {exp_id}",
+        "ci_checks": ["ci"],
+        "arms": {name: {} for name in arm_names},
+    }
+    path = tmp_path / f"{exp_id}.json"
+    path.write_text(json.dumps(raw))
+    spec = expfile.load(path)
+    out = experiments.push(conn, spec, base_sha="a" * 40, release=release,
+                           cluster_home=cluster_home)
+    assert out["ok"], out
+    return [a["order_id"] for a in out["arms"]]
+
+
+def test_transport_command_exp_subcommand_and_inprocess_release(conn, cluster_home, tmp_path):
+    from cluster.thin_client.transport import command
+
+    assert command("exp", ["release", "exp-1"],
+                   [("command-id", "client-exp-release-exp-1")]) == [
+        "exp", "release", "--command-id=client-exp-release-exp-1", "--json", "--", "exp-1"]
+    assert command("exp", ["status"]) == ["exp", "status", "--json"]
+    assert command("exp") == ["exp", "--json"]
+    assert command("release", ["o-1"], [("command-id", "c-1")]) == [
+        "release", "--command-id=c-1", "--json", "--", "o-1"]
+
+    arm_oids = push_experiment(conn, cluster_home, tmp_path, "exp-e2e", ["a", "b"])
+    code, res = InProcessTransport().call(
+        "exp", ["release", "exp-e2e"], [("command-id", "client-exp-release-exp-e2e")])
+    assert code == 0 and res["ok"] is True and res["state"] == "running", res
+    assert [a["order_id"] for a in res["arms"]] == arm_oids
+    assert conn.execute(
+        "SELECT state FROM experiments WHERE exp_id = 'exp-e2e'").fetchone()[0] == "running"
+    for oid in arm_oids:
+        assert conn.execute(
+            "SELECT state FROM orders WHERE order_id = ?", (oid,)).fetchone()[0] == "starting"
+
+
+def test_three_arm_experiment_ready_counts_as_one_slot_against_max_ready(
+        cluster_home, clock, sup, tmp_path, conn):
+    h = Harness(cluster_home, clock, cap=3, max_ready=2)
+    arm_oids = push_experiment(conn, cluster_home, tmp_path, "exp-3ready",
+                               ["a", "b", "c"], release=True)
+    for i, oid in enumerate(arm_oids, start=1):
+        sup.start(oid)
+        sup.ready(oid, i, f"https://github.example/{REPO}/pull/{i}", head=f"sha{i}")
+    # 3 ready_for_main arms of one experiment = 1 slot (< max_ready = 2): must NOT block o-next
+    push_orders(h, tmp_path, "o-next")
+    c = h.client()
+    c.tick()
+    assert sup.state("o-next") == "starting"
+    assert read_tick(h.state.dir)["holds"] == {}
+    box = inbox(h.state, h.cfg)
+    assert box["releases_held"] == {}
+    assert "warning" not in box
+
+    # Once o-next also reaches ready_for_main, ready slots = 2 (1 exp + 1 standalone) == max_ready
+    sup.start("o-next")
+    sup.ready("o-next", 99, f"https://github.example/{REPO}/pull/99", head="sha99")
+    push_orders(h, tmp_path, "o-blocked")
+    c.tick()
+    assert sup.state("o-blocked") == "held"
+    assert "max_ready = 2" in read_tick(h.state.dir)["holds"]["p"]
+    box2 = inbox(h.state, h.cfg)
+    assert "2 PRs await your merge (max_ready = 2)" in box2["warning"]
+    assert "max_ready = 2" in box2["releases_held"]["p"]
+
+
+def test_cap_held_order_with_experiment_ready_below_max_ready_reports_cap_not_max_ready(
+        cluster_home, clock, sup, tmp_path, conn, cli):
+    h = Harness(cluster_home, clock, cap=3, max_ready=2)
+    ready_arms = push_experiment(conn, cluster_home, tmp_path, "exp-3ready",
+                                 ["a", "b", "c"], release=True)
+    for i, oid in enumerate(ready_arms, start=1):
+        sup.start(oid)
+        sup.ready(oid, i, f"https://github.example/{REPO}/pull/{i}", head=f"sha{i}")
+
+    # Fill cap = 3 with live standalone orders, then queue s-held
+    push_orders(h, tmp_path, "live-1", "live-2", "live-3")
+    c = h.client()
+    c.tick()
+    for oid in ("live-1", "live-2", "live-3"):
+        sup.start(oid)
+    push_orders(h, tmp_path, "s-held")
+    c.tick()
+
+    assert sup.state("s-held") == "held"
+    tick = read_tick(h.state.dir)
+    assert tick["holds"] == {}
+    assert tick["held_why"]["s-held"]["reason"] == "cap"
+    assert tick["held_why"]["s-held"]["ready_for_main"] == 1
+
+    # cluster status and cluster inbox agree with tick.json (reason=cap, ready_for_main=1)
+    code, st = cli("status")
+    assert code == 0
+    s_held_cluster = next(
+        x for x in st["projects"]["p"]["clusters"] if x["order_id"] == "s-held"
+    )
+    assert s_held_cluster["held_why"]["reason"] == "cap"
+    assert s_held_cluster["held_why"]["ready_for_main"] == 1
+
+    code, c_inbox = cli("inbox")
+    assert code == 0
+    assert [(x["order_id"], x["reason"]) for x in c_inbox["held"]] == [("s-held", "cap")]
+
+    # client inbox agrees too: no max_ready warning, held reason is cap
+    box = inbox(h.state, h.cfg)
+    assert box["releases_held"] == {}
+    assert "warning" not in box
+    assert [(x["order_id"], x["reason"]) for x in box["held"]] == [("s-held", "cap")]
+
+    # Also verify a standalone order queued behind a cap-waiting 2-arm experiment (live=2, cap=3)
+    sup.move("live-3", "running", "failed", reason="lead_lost")
+    sup.move("s-held", "held", "cancelled", reason="cancel")
+    wait_arms = push_experiment(conn, cluster_home, tmp_path, "exp-2wait", ["x", "y"])
+    push_orders(h, tmp_path, "s-behind")
+    c.tick()
+    tick2 = read_tick(h.state.dir)
+    assert tick2["holds"] == {}
+    for oid in wait_arms:
+        assert tick2["held_why"][oid]["reason"] == "cap"
+        assert "experiment exp-2wait waits for 2 free slots (2/3 live)" in (
+            tick2["held_why"][oid]["detail"]
+        )
+    assert tick2["held_why"]["s-behind"]["reason"] == "cap"
+    code, c_inbox2 = cli("inbox")
+    assert code == 0
+    by_oid = {x["order_id"]: x for x in c_inbox2["held"]}
+    assert by_oid["s-behind"]["reason"] == "cap"
+    for oid in wait_arms:
+        assert by_oid[oid]["reason"] == "cap"
+    box2 = inbox(h.state, h.cfg)
+    assert "warning" not in box2
+    assert {x["order_id"]: x["reason"] for x in box2["held"]} == {
+        wait_arms[0]: "cap",
+        wait_arms[1]: "cap",
+        "s-behind": "cap",
+    }
+
+
+def test_two_arm_experiment_waits_for_free_slots_preserves_fifo_then_releases_atomically(
+        cluster_home, clock, sup, tmp_path, conn):
+    h = Harness(cluster_home, clock, cap=3, max_ready=5)
+    push_orders(h, tmp_path, "live-1", "live-2")
+    c = h.client()
+    c.tick()
+    sup.start("live-1")
+    sup.start("live-2")
+    assert states(sup, "live-1", "live-2") == ["running", "running"]
+
+    # Push a 2-arm experiment followed by a standalone order while live = 2, cap = 3
+    arm_oids = push_experiment(conn, cluster_home, tmp_path, "exp-2arm", ["a", "b"])
+    push_orders(h, tmp_path, "s-after")
+
+    calls: list[tuple[str, list[str], list[tuple[str, Any]]]] = []
+
+    def spy(verb, positionals, options):
+        calls.append((verb, list(positionals), list(options)))
+        return None
+
+    h.transport = Wrap(spy)
+    c = h.client()
+    c.tick()
+
+    # Neither arm partially released, and s-after MUST NOT leapfrog exp-2arm
+    assert states(sup, *arm_oids, "s-after") == ["held", "held", "held"]
+    assert not any(v in ("release", "exp") for v, _, _ in calls)
+    tick = read_tick(h.state.dir)
+    for oid in arm_oids:
+        why = tick["held_why"][oid]
+        assert why["project"] == "p"
+        assert why["reason"] == "cap"
+        assert "experiment exp-2arm waits for 2 free slots (2/3 live)" in why["detail"]
+    box = inbox(h.state, h.cfg)
+    by_oid = {row["order_id"]: row for row in box["held"]}
+    for oid in arm_oids:
+        assert "experiment exp-2arm waits for 2 free slots (2/3 live)" in by_oid[oid]["detail"]
+
+    # Once live drops from 2 -> 1, both arms release atomically via `cluster exp release`
+    sup.move("live-1", "running", "failed", reason="lead_lost")
+    calls.clear()
+    c.tick()
+    assert states(sup, *arm_oids, "s-after") == ["starting", "starting", "held"]
+    assert conn.execute(
+        "SELECT state FROM experiments WHERE exp_id = 'exp-2arm'").fetchone()[0] == "running"
+    exp_calls = [(v, pos, opts) for v, pos, opts in calls if v == "exp"]
+    assert exp_calls == [("exp", ["release", "exp-2arm"],
+                          [("command-id", "client-exp-release-exp-2arm")])]
+    # s-after stayed held because live is now 3 == cap
+    tick_after = read_tick(h.state.dir)
+    assert all(oid not in tick_after["held_why"] for oid in arm_oids)
+    assert tick_after["held_why"]["s-after"]["reason"] == "cap"
+
+
+def test_four_arm_experiment_over_cap_records_held_why_and_does_not_starve_standalone(
+        cluster_home, clock, sup, tmp_path, conn):
+    h = Harness(cluster_home, clock, cap=3, max_ready=5)
+    arm_oids = push_experiment(conn, cluster_home, tmp_path, "exp-4arm",
+                               ["a", "b", "c", "d"])
+    push_orders(h, tmp_path, "s-after")
+    c = h.client()
+    c.tick()
+
+    # All 4 arms stay held; s-after is NOT starved and releases immediately
+    assert states(sup, *arm_oids, "s-after") == ["held", "held", "held", "held", "starting"]
+    assert conn.execute(
+        "SELECT state FROM experiments WHERE exp_id = 'exp-4arm'").fetchone()[0] == "held"
+    # Even though status was re-read after s-after released, exp-4arm held_why is preserved
+    tick = read_tick(h.state.dir)
+    for oid in arm_oids:
+        why = tick["held_why"][oid]
+        assert why["project"] == "p"
+        assert why["reason"] == "cap"
+        assert "experiment exp-4arm needs 4 slots (cap = 3)" in why["detail"]
+
+    # Next tick (nothing else held or releasable): holds[project] also surfaces the cap shortfall
+    c.tick()
+    tick2 = read_tick(h.state.dir)
+    assert "experiment exp-4arm needs 4 slots (cap = 3)" in tick2["holds"]["p"]
+    box = inbox(h.state, h.cfg)
+    assert "experiment exp-4arm needs 4 slots (cap = 3)" in box["releases_held"]["p"]
+    by_oid = {row["order_id"]: row for row in box["held"]}
+    for oid in arm_oids:
+        assert "experiment exp-4arm needs 4 slots (cap = 3)" in by_oid[oid]["detail"]
+
+
+def test_exp_release_invalid_state_handled_cleanly_without_blocking_later_orders(
+        cluster_home, clock, sup, tmp_path, conn):
+    h = Harness(cluster_home, clock, cap=3, max_ready=5)
+    arm_oids = push_experiment(conn, cluster_home, tmp_path, "exp-partial", ["a", "b"])
+    push_orders(h, tmp_path, "s-after")
+    # Simulate one arm already cancelled outside the loop so `exp release` returns invalid_state
+    sup.move(arm_oids[0], "held", "cancelled", reason="cancel")
+    c = h.client()
+    c.tick()
+    # The remaining held arm is not released, and s-after is not blocked
+    assert sup.state(arm_oids[1]) == "held"
+    assert sup.state("s-after") == "starting"
