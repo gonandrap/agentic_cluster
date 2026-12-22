@@ -1603,9 +1603,17 @@ order's cleanup deletes its reopen records.
 `cluster client` uses public verbs only; `$CLUSTER_HOME/client.toml` holds `cap = 3`,
 `max_ready = 3`, `notify_cmd`, `learn_cmd` (all keys: `docs/client.md`). Every push lands `held`.
 `cluster client run` is the only releaser (`flock` on `client.lock`): each tick, per project, while
-`live_count < cap` and fewer than `max_ready` of the project's orders are `ready_for_main` (0
-disables this hold), it releases the oldest `held` order, so releases never race and PRs to `main`
-do not pile up unmerged. `ready_for_main` still is not live (2.4); the hold is the client's own. It
+`live_count < cap` and fewer than `max_ready` ready slots await merge (0 disables this hold; each
+standalone `ready_for_main` order counts as 1 slot, and each distinct `experiment_id` with at least
+one `ready_for_main` arm counts as 1 slot), it releases the oldest `held` unit in FIFO order, so
+releases never race and PRs to `main` do not pile up unmerged. Held arms sharing a non-null
+`experiment_id` are grouped into one atomic release unit of size `K` ordered by its earliest held
+position: if `K > cap`, the experiment is skipped with an explicit `held_why` entry (`experiment
+<exp_id> needs <K> slots (cap = <cap>)`) so later standalone orders are not starved; if `K <= cap`
+and `live_count + K > cap`, it waits without partial release (`experiment <exp_id> waits for <K>
+free slots (<live>/<cap> live)`) and preserves FIFO; when `live_count + K <= cap`, all `K` arms are
+released atomically via `cluster exp release <exp_id>`. `ready_for_main` still is not live (2.4);
+the hold is the client's own. It
 runs `notify_cmd` with one line per client event (2.3) and `learn_cmd` per `learning` (for Jarvis:
 `jarvis learn add --project <p> -- <text>`); the cluster never calls `jarvis`. The user works
 through `cluster inbox` and `cluster answer`. `client run` runs under its own service unit (`cluster client unit [--format {systemd,launchd}] [--launchd] [--json]`, systemd

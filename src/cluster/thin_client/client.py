@@ -699,37 +699,91 @@ class Client:
     # -- 8. releases
 
     def release(self) -> None:
-        """Release under the cap; then record why each order still held waits (`held_why`,
-        from `status`) and this tick's time (`last_tick`, for `client inbox` and `cluster
-        inbox` to tell a loop that is down) in `tick.json`; `state.json` only gets the
-        `[waiting ...]` notices, once per wait"""
+        """Release under the cap (standalone orders one by one; held arms sharing a non-null
+        `experiment_id` atomically as one unit, with each experiment counting as 1 slot
+        against `max_ready`); then record why each order still held waits (`held_why`, from
+        `status` merged with client-side experiment holds) and this tick's time (`last_tick`,
+        for `client inbox` and `cluster inbox` to tell a loop that is down) in `tick.json`;
+        `state.json` only gets the `[waiting ...]` notices, once per wait"""
         code, out = self.call("status")
         if not out.get("ok"):
             self.log(f"status failed ({code}): {out.get('error')}")
             return
         holds: dict[str, str] = {}
         released: set[str] = set()
+        exp_held_why: dict[str, dict[str, Any]] = {}
         for project, p in out["projects"].items():
             live = int(p["live_count"])
-            ready = sum(1 for c in p["clusters"] if c["state"] == "ready_for_main")
+            ready = _ready_slots(p["clusters"])
             if p["held"] and self.cfg.max_ready and ready >= self.cfg.max_ready:
                 holds[project] = (f"{ready} PRs to the default branch await your merge"
                                   f" (max_ready = {self.cfg.max_ready}); {len(p['held'])}"
                                   " held until you merge or close one")
                 continue
-            for oid in p["held"]:
-                if live >= self.cfg.cap:
+            project_released = False
+            impossible_holds: list[str] = []
+            for exp_id, oids in _held_units(p["held"], p["clusters"]):
+                if exp_id is None:
+                    oid = oids[0]
+                    if live >= self.cfg.cap:
+                        break
+                    code, res = self.call("release", [oid],
+                                          [("command-id", f"client-release-{oid}")])
+                    if res.get("ok"):
+                        live += 1
+                        released.add(oid)
+                        project_released = True
+                    elif res.get("error") == "state_changed":
+                        continue
+                    else:
+                        self.log(f"release {oid} in {project} failed: {res.get('error')}")
+                        break
+                    continue
+                k = len(oids)
+                if k > self.cfg.cap:
+                    detail = f"experiment {exp_id} needs {k} slots (cap = {self.cfg.cap})"
+                    impossible_holds.append(detail)
+                    for oid in oids:
+                        exp_held_why[oid] = {
+                            "project": project,
+                            "reason": "cap",
+                            "detail": detail,
+                            "experiment_id": exp_id,
+                            "slots_needed": k,
+                            "cap": self.cfg.cap,
+                            "ready_for_main": ready,
+                            "max_ready": self.cfg.max_ready,
+                        }
+                    continue
+                if live + k > self.cfg.cap:
+                    detail = (f"experiment {exp_id} waits for {k} free slots"
+                              f" ({live}/{self.cfg.cap} live)")
+                    for oid in oids:
+                        exp_held_why[oid] = {
+                            "project": project,
+                            "reason": "cap",
+                            "detail": detail,
+                            "experiment_id": exp_id,
+                            "slots_needed": k,
+                            "live_count": live,
+                            "cap": self.cfg.cap,
+                            "ready_for_main": ready,
+                            "max_ready": self.cfg.max_ready,
+                        }
                     break
-                code, res = self.call("release", [oid],
-                                      [("command-id", f"client-release-{oid}")])
+                code, res = self.call("exp", ["release", exp_id],
+                                      [("command-id", f"client-exp-release-{exp_id}")])
                 if res.get("ok"):
-                    live += 1
-                    released.add(oid)
-                elif res.get("error") == "state_changed":
+                    live += k
+                    released.update(oids)
+                    project_released = True
+                elif res.get("error") in ("state_changed", "invalid_state"):
                     continue
                 else:
-                    self.log(f"release {oid} in {project} failed: {res.get('error')}")
+                    self.log(f"exp release {exp_id} in {project} failed: {res.get('error')}")
                     break
+            if impossible_holds and not project_released and project not in holds:
+                holds[project] = "; ".join(impossible_holds)
         if released:  # the status read above predates these releases: read the queue again
             code, again = self.call("status")
             if again.get("ok"):
@@ -738,6 +792,14 @@ class Client:
                     for project, p in out["projects"].items() for c in p["clusters"]
                     if c.get("state") == "held" and c.get("held_why")
                     and c["order_id"] not in released}
+        still_held = {c["order_id"]
+                      for p in out["projects"].values() for c in p["clusters"]
+                      if c.get("state") == "held"}
+        for oid, entry in exp_held_why.items():
+            if oid in released or oid not in still_held:
+                continue
+            base = held_why.get(oid)
+            held_why[oid] = {**base, **entry} if base is not None else entry
         now = self.clock()
 
         def waited(w: dict[str, Any]) -> float:  # paused time is not waiting on others
@@ -921,6 +983,45 @@ def deliver(state: StateFile, call: Call, qid: str, clock: Callable[[], float],
             rec["error"] = out.get("error")
             log(f"answer {qid} not delivered yet: {out.get('error')}")
     return out
+
+
+def _ready_slots(clusters: Sequence[dict[str, Any]]) -> int:
+    """Count `ready_for_main` slots against `max_ready`: each non-experiment `ready_for_main`
+    order counts 1, and each distinct non-null `experiment_id` with at least one
+    `ready_for_main` arm counts 1"""
+    standalone = 0
+    experiments: set[str] = set()
+    for c in clusters:
+        if c.get("state") != "ready_for_main":
+            continue
+        exp_id = c.get("experiment_id")
+        if exp_id:
+            experiments.add(str(exp_id))
+        else:
+            standalone += 1
+    return standalone + len(experiments)
+
+
+def _held_units(held: Sequence[str],
+                clusters: Sequence[dict[str, Any]]) -> list[tuple[str | None, list[str]]]:
+    """Group held order IDs by non-null `experiment_id`, preserving FIFO order by each
+    unit's earliest position in `held`: `(None, [oid])` for a standalone order, or
+    `(exp_id, [oid, ...])` for all held arms sharing one experiment"""
+    exp_by_oid = {c["order_id"]: (str(c["experiment_id"]) if c.get("experiment_id") else None)
+                  for c in clusters}
+    units: list[tuple[str | None, list[str]]] = []
+    groups: dict[str, list[str]] = {}
+    for oid in held:
+        exp_id = exp_by_oid.get(oid)
+        if exp_id is None:
+            units.append((None, [oid]))
+        elif exp_id in groups:
+            groups[exp_id].append(oid)
+        else:
+            arms = [oid]
+            groups[exp_id] = arms
+            units.append((exp_id, arms))
+    return units
 
 
 def state_dir(base: Path) -> Path:
