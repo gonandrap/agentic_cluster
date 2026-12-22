@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from cluster import db, experiments, expfile, harness, machines, orders, schema
+from cluster import db, experiments, expfile, harness, machines, orders, queue, schema
 from cluster.cli import main
 from cluster.errors import VerbError
 
@@ -564,3 +564,86 @@ def test_orders_module_machines_unchanged():
     assert machines.EXPERIMENT.legal("running", "decided")
     assert not machines.EXPERIMENT.legal("decided", "cancelled")
     assert orders.PushArgs.hashed is not None
+
+
+# -- Deliverable 1: local_tests in experiment specs
+
+
+def test_local_tests_parsing_validation_and_spec_hash(tmp_path):
+    base_raw = {
+        "kind": "feature",
+        "project": "demo",
+        "repo": "owner/demo",
+        "default_branch": "main",
+        "title": "Local Tests Hash",
+        "brief": "Check spec_hash stability.",
+        "test_cmd": "uv run pytest",
+        "arms": {"a": {}, "b": {}},
+    }
+    spec_omitted = expfile.parse(dict(base_raw), tmp_path)
+    spec_false = expfile.parse({**base_raw, "local_tests": False}, tmp_path)
+    spec_true = expfile.parse({**base_raw, "local_tests": True}, tmp_path)
+
+    assert spec_omitted.local_tests is False
+    assert spec_false.local_tests is False
+    assert spec_true.local_tests is True
+    assert spec_omitted.spec_hash == spec_false.spec_hash
+    assert spec_true.spec_hash != spec_omitted.spec_hash
+
+    # local_tests = true without test_cmd fails even when ci_checks is given
+    no_cmd_raw = {
+        "kind": "feature",
+        "project": "demo",
+        "repo": "owner/demo",
+        "default_branch": "main",
+        "title": "Missing Test Cmd",
+        "brief": "No test_cmd.",
+        "ci_checks": ["ci/test"],
+        "local_tests": True,
+        "arms": {"a": {}, "b": {}},
+    }
+    with pytest.raises(expfile.ExpFileError, match="local_tests requires test_cmd"):
+        expfile.parse(no_cmd_raw, tmp_path)
+
+    # Non-bool local_tests values are strictly rejected
+    for bad in ("yes", "true", 1, 0, None, ["true"]):
+        with pytest.raises(expfile.ExpFileError, match="local_tests must be true or false"):
+            expfile.parse({**base_raw, "local_tests": bad}, tmp_path)
+
+
+def test_local_tests_enabled_atomically_on_exp_push(tmp_path, cli, conn):
+    p_true = _write_spec(
+        tmp_path,
+        _minimal_toml(extra_top='exp_id = "exp-lt-on"\nlocal_tests = true'),
+        name="lt-on.toml",
+    )
+    code, res = cli("exp", "push", str(p_true), "--base-sha", SHA1)
+    assert code == 0, res
+    assert res["local_tests"] is True
+    for arm in res["arms"]:
+        assert queue.local_tests(conn, arm["order_id"]) is True
+
+    # Duplicate replay keeps local_tests consistent
+    code, replay = cli("exp", "push", str(p_true), "--base-sha", SHA1)
+    assert code == 0 and replay["duplicate"] is True
+    assert replay["local_tests"] is True
+
+    # Default / local_tests = false leaves queue.local_tests disabled
+    p_false = _write_spec(
+        tmp_path,
+        _minimal_toml(extra_top='exp_id = "exp-lt-off"\nlocal_tests = false'),
+        name="lt-off.toml",
+    )
+    code, res_off = cli("exp", "push", str(p_false), "--base-sha", SHA1)
+    assert code == 0, res_off
+    assert res_off["local_tests"] is False
+    for arm in res_off["arms"]:
+        assert queue.local_tests(conn, arm["order_id"]) is False
+
+
+def test_exp_help_lists_summary_and_judge_permutations(capsys):
+    capsys.readouterr()
+    assert main(["exp", "--help"]) == 0
+    out = capsys.readouterr().out
+    assert "summary [--since <window>] [--project <p>] [--json | --markdown]" in out
+    assert "--permutations <k>" in out
