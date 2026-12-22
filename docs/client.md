@@ -365,3 +365,26 @@ all `work` to the cluster; the brief's first line says which, and an investigati
 deliverable: one report at `docs/investigations/<order_id>.md`, no other change. The contract has
 no budget, so neither has the file. Pushing the same file again is a duplicate; a changed file
 under the same `order_id` is refused (`order_id_reused`).
+
+## Experiments (`cluster exp`)
+
+N-arm bakeoffs (`docs/decisions/experiments.md`) share an experiment spec file (TOML or JSON,
+parsed by `expfile.py`) with the same core keys as an order file plus `N >= 2` `[arms.<name>]`
+tables.
+
+- **`local_tests` in experiment specs:** Top-level `local_tests = true` (default `false`) opts
+  every arm order into supervisor-run `test_cmd` atomically on `cluster exp push` (storing
+  `queue/<order_id>/local_tests` in the same write transaction). It must be a boolean and
+  requires a non-empty `test_cmd`; omitting it or setting `local_tests = false` leaves
+  `spec_hash` unchanged.
+- **Position-bias multi-pass judging:** `cluster exp judge <exp_id> [--vendor <v>] [--model <m>]
+  [--effort <e>] [--seed <n>] [--permutations <k>] [--timeout <sec>] [--json]` runs a blind cold
+  judge over anonymized, shuffled diffs; `--permutations <k>` runs `k` distinct shuffled passes
+  to detect position-bias flips across the `N` arms.
+- **Cross-experiment analytics:** `cluster exp summary [--since <window>] [--project <p>]
+  [--json | --markdown]` aggregates win rates, judge win rates, median USD, median `working_s`,
+  median turns, first-pass rate, internal findings, external bugs, and judge scores across
+  matching experiments grouped by canonical profile/harness signature
+  (`<vendor>/<model>/<effort> | <harness_label> | sub:<roles|none>`). `--since` accepts
+  relative durations (`<N>h`, `<N>d`, `<N>w`, e.g. `24h`, `7d`, `30d`, `4w`) or a UTC ISO date
+  (`YYYY-MM-DD`). `--json` and `--markdown` are mutually exclusive.
