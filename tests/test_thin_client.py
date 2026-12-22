@@ -1999,6 +1999,9 @@ def test_three_arm_experiment_ready_counts_as_one_slot_against_max_ready(
     c.tick()
     assert sup.state("o-next") == "starting"
     assert read_tick(h.state.dir)["holds"] == {}
+    box = inbox(h.state, h.cfg)
+    assert box["releases_held"] == {}
+    assert "warning" not in box
 
     # Once o-next also reaches ready_for_main, ready slots = 2 (1 exp + 1 standalone) == max_ready
     sup.start("o-next")
@@ -2007,6 +2010,81 @@ def test_three_arm_experiment_ready_counts_as_one_slot_against_max_ready(
     c.tick()
     assert sup.state("o-blocked") == "held"
     assert "max_ready = 2" in read_tick(h.state.dir)["holds"]["p"]
+    box2 = inbox(h.state, h.cfg)
+    assert "2 PRs await your merge (max_ready = 2)" in box2["warning"]
+    assert "max_ready = 2" in box2["releases_held"]["p"]
+
+
+def test_cap_held_order_with_experiment_ready_below_max_ready_reports_cap_not_max_ready(
+        cluster_home, clock, sup, tmp_path, conn, cli):
+    h = Harness(cluster_home, clock, cap=3, max_ready=2)
+    ready_arms = push_experiment(conn, cluster_home, tmp_path, "exp-3ready",
+                                 ["a", "b", "c"], release=True)
+    for i, oid in enumerate(ready_arms, start=1):
+        sup.start(oid)
+        sup.ready(oid, i, f"https://github.example/{REPO}/pull/{i}", head=f"sha{i}")
+
+    # Fill cap = 3 with live standalone orders, then queue s-held
+    push_orders(h, tmp_path, "live-1", "live-2", "live-3")
+    c = h.client()
+    c.tick()
+    for oid in ("live-1", "live-2", "live-3"):
+        sup.start(oid)
+    push_orders(h, tmp_path, "s-held")
+    c.tick()
+
+    assert sup.state("s-held") == "held"
+    tick = read_tick(h.state.dir)
+    assert tick["holds"] == {}
+    assert tick["held_why"]["s-held"]["reason"] == "cap"
+    assert tick["held_why"]["s-held"]["ready_for_main"] == 1
+
+    # cluster status and cluster inbox agree with tick.json (reason=cap, ready_for_main=1)
+    code, st = cli("status")
+    assert code == 0
+    s_held_cluster = next(
+        x for x in st["projects"]["p"]["clusters"] if x["order_id"] == "s-held"
+    )
+    assert s_held_cluster["held_why"]["reason"] == "cap"
+    assert s_held_cluster["held_why"]["ready_for_main"] == 1
+
+    code, c_inbox = cli("inbox")
+    assert code == 0
+    assert [(x["order_id"], x["reason"]) for x in c_inbox["held"]] == [("s-held", "cap")]
+
+    # client inbox agrees too: no max_ready warning, held reason is cap
+    box = inbox(h.state, h.cfg)
+    assert box["releases_held"] == {}
+    assert "warning" not in box
+    assert [(x["order_id"], x["reason"]) for x in box["held"]] == [("s-held", "cap")]
+
+    # Also verify a standalone order queued behind a cap-waiting 2-arm experiment (live=2, cap=3)
+    sup.move("live-3", "running", "failed", reason="lead_lost")
+    sup.move("s-held", "held", "cancelled", reason="cancel")
+    wait_arms = push_experiment(conn, cluster_home, tmp_path, "exp-2wait", ["x", "y"])
+    push_orders(h, tmp_path, "s-behind")
+    c.tick()
+    tick2 = read_tick(h.state.dir)
+    assert tick2["holds"] == {}
+    for oid in wait_arms:
+        assert tick2["held_why"][oid]["reason"] == "cap"
+        assert "experiment exp-2wait waits for 2 free slots (2/3 live)" in (
+            tick2["held_why"][oid]["detail"]
+        )
+    assert tick2["held_why"]["s-behind"]["reason"] == "cap"
+    code, c_inbox2 = cli("inbox")
+    assert code == 0
+    by_oid = {x["order_id"]: x for x in c_inbox2["held"]}
+    assert by_oid["s-behind"]["reason"] == "cap"
+    for oid in wait_arms:
+        assert by_oid[oid]["reason"] == "cap"
+    box2 = inbox(h.state, h.cfg)
+    assert "warning" not in box2
+    assert {x["order_id"]: x["reason"] for x in box2["held"]} == {
+        wait_arms[0]: "cap",
+        wait_arms[1]: "cap",
+        "s-behind": "cap",
+    }
 
 
 def test_two_arm_experiment_waits_for_free_slots_preserves_fifo_then_releases_atomically(

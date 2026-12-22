@@ -252,6 +252,11 @@ class Client:
         if t == "accepted" and oid:
             order = self._order(data, e)
             order["state"] = order["state"] or "held"
+        elif t == "experiment_created" and e.get("exp_id"):
+            exp_id = str(e["exp_id"])
+            for arm_oid in e.get("orders") or []:
+                order = data["orders"].setdefault(arm_oid, new_order(project))
+                order["experiment_id"] = exp_id
         elif t == "question" and e.get("owner") == "client":
             self._intake(data, e, str(e.get("text", "")))
         elif t == "escalated" and e.get("to_owner") == "client":
@@ -809,9 +814,15 @@ class Client:
                  for project, p in out["projects"].items() for c in p["clusters"]
                  if isinstance(c.get("waiting"), dict) and c["waiting"].get("since") is not None
                  and waited(c["waiting"]) >= self.cfg.wait_minutes * 60}
+        exp_ids = {c["order_id"]: str(c["experiment_id"])
+                   for p in out["projects"].values() for c in p["clusters"]
+                   if c.get("experiment_id")}
         with self.state.transaction() as data:
             for key in MOVED_TO_TICK:  # an older loop's copies: `tick.json` has them now
                 data.pop(key, None)
+            for oid, exp_id in exp_ids.items():
+                if oid in data["orders"] and data["orders"][oid].get("experiment_id") != exp_id:
+                    data["orders"][oid]["experiment_id"] = exp_id
             for oid, w in waits.items():  # once per wait: its key is the wait's start
                 on = ", ".join(
                     f"{x.get('order_id')}"
