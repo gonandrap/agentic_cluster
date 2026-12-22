@@ -28,11 +28,20 @@ class ContractMismatch(Exception):
     """The cluster speaks another contract (or its store is newer than its code): stop"""
 
 
+#: Verbs whose first positional is a subcommand (`cluster exp release ...`), which must precede
+#: options and `--json` for the subcommand parser
+SUBCOMMAND_VERBS = frozenset({"exp"})
+
+
 def command(verb: str, positionals: Sequence[str] = (), options: Options = ()) -> list[str]:
     opts = [f"--{name}" if value is True else f"--{name}={value}"
             for name, value in options if value is not None and value is not False]
+    head = [verb]
+    rest = list(positionals)
+    if verb in SUBCOMMAND_VERBS and rest:
+        head.append(rest.pop(0))
     # argparse refuses a bare trailing `--` when the verb takes no positionals
-    return [verb, *opts, "--json", *(["--", *positionals] if positionals else [])]
+    return [*head, *opts, "--json", *(["--", *rest] if rest else [])]
 
 
 def check_contract(out: dict[str, Any]) -> None:
