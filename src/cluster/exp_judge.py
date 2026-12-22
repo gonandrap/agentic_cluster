@@ -15,6 +15,7 @@ Implements Decisions E3, E10, E11, and E12 (`docs/decisions/experiments.md`):
 import argparse
 import errno
 import json
+import math
 import os
 import posixpath
 import random
@@ -65,6 +66,9 @@ _TMP_ROOTS = ("/tmp", "/var/tmp", "/dev/shm")
 
 RUBRIC_DIMS = ("correctness", "completeness", "architecture", "tests", "diff_hygiene")
 BUG_SEVERITIES = ("blocker", "major", "minor")
+_BUG_SEVERITY_RANK = {sev: idx for idx, sev in enumerate(BUG_SEVERITIES)}
+MAX_PERMUTATIONS = 10
+_PERMUTATION_RETRY_CAP = 32
 DEFAULT_TIMEOUT_S = 900.0
 POLL_INTERVAL_S = 0.5
 IDLE_GRACE_S = 5.0
@@ -1349,6 +1353,7 @@ def run_judge(
     model: str | None = None,
     effort: str | None = None,
     seed: int | None = None,
+    label_map: Mapping[str, str] | None = None,
     timeout: float = DEFAULT_TIMEOUT_S,
     bundle_ref: str | None = None,
     repo_source: str | None = None,
@@ -1425,7 +1430,27 @@ def run_judge(
             raise VerbError("invalid_state", exp_id=exp_id,
                             detail="experiment has fewer than 2 arms")
 
-    resolved_seed, label_map = shuffle_arms([str(a["arm_name"]) for a in arms], seed=seed)
+    arm_names = [str(a["arm_name"]) for a in arms]
+    if label_map is None:
+        resolved_seed, resolved_label_map = shuffle_arms(arm_names, seed=seed)
+    else:
+        expected_labels = arm_labels(len(arm_names))
+        if (
+            set(label_map.keys()) != set(expected_labels)
+            or set(label_map.values()) != set(arm_names)
+            or len(label_map) != len(arm_names)
+        ):
+            raise VerbError(
+                "bad_args",
+                detail="label_map must be a bijection between arm labels and experiment arm names",
+            )
+        if seed is None:
+            resolved_seed = secrets.randbelow(2**31)
+        elif not _is_strict_int(seed):
+            raise VerbError("bad_args", detail="seed must be an integer")
+        else:
+            resolved_seed = seed
+        resolved_label_map = {lbl: str(label_map[lbl]) for lbl in expected_labels}
     judgement_id = ids.new_id("judgement")
     judge_cid = ids.new_id("cluster")
     session_id = ids.new_id("session")
@@ -1437,7 +1462,7 @@ def run_judge(
             " judge_model, judge_effort, seed, label_map_json, state, created_at)"
             " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
             (judgement_id, exp_id, session_id, vendor_name, judge_model, judge_effort,
-             resolved_seed, json.dumps(label_map, sort_keys=True), start_ts),
+             resolved_seed, json.dumps(resolved_label_map, sort_keys=True), start_ts),
         )
         machines.move_experiment(
             conn, exp_id, "running", "judging", reason="judge",
@@ -1453,7 +1478,7 @@ def run_judge(
 
     try:
         workspace = prepare_judge_workspace(
-            conn, exp, arms, label_map, judgement_id,
+            conn, exp, arms, resolved_label_map, judgement_id,
             bundle=bundle, repo_source=repo_source, home=ch,
         )
         prompt_text = build_judge_prompt(judgement_id, workspace)
@@ -1695,6 +1720,406 @@ def run_judge(
     }
 
 
+# -- multi-permutation judge panel & position-bias aggregation (Phase 2 item 2a)
+
+
+def _normalize_bug_description(description: str) -> str:
+    return " ".join(description.strip().lower().split())
+
+
+def _plan_panel_passes(
+    arm_names: Sequence[str],
+    permutations: int,
+    seed: int | None,
+) -> list[tuple[int, dict[str, str]]]:
+    """Plan `(pass_seed, label_map)` pairs for `permutations` shuffled judge passes.
+
+    - If `seed` is not None, pass seeds are `[seed + i for i in range(permutations)]`.
+    - Otherwise, generates `permutations` distinct CSPRNG ints.
+    - When `len(arm_names) == 2` and `permutations == 2`, guarantees pass 2 uses the reversed
+      arm order relative to pass 1 regardless of seed.
+    - For `N > 2` or `k > 2`, avoids duplicate label mappings when possible up to a small
+      retry cap.
+    """
+    if not _is_strict_int(permutations) or not (1 <= permutations <= MAX_PERMUTATIONS):
+        raise VerbError(
+            "bad_args",
+            detail=f"permutations must be an integer between 1 and {MAX_PERMUTATIONS}",
+        )
+    if seed is not None and not _is_strict_int(seed):
+        raise VerbError("bad_args", detail="seed must be an integer")
+
+    labels = arm_labels(len(arm_names))
+    if seed is not None:
+        pass_seeds = [seed + i for i in range(permutations)]
+    else:
+        pass_seeds = []
+        seen_seeds: set[int] = set()
+        while len(pass_seeds) < permutations:
+            cand = secrets.randbelow(2**31)
+            if cand not in seen_seeds:
+                seen_seeds.add(cand)
+                pass_seeds.append(cand)
+
+    if len(arm_names) == 2 and permutations == 2:
+        _, map1 = shuffle_arms(arm_names, seed=pass_seeds[0])
+        map2 = {labels[0]: map1[labels[1]], labels[1]: map1[labels[0]]}
+        return [(pass_seeds[0], map1), (pass_seeds[1], map2)]
+
+    max_distinct = (
+        math.factorial(len(arm_names)) if len(arm_names) <= MAX_PERMUTATIONS else permutations
+    )
+    seen_orders: set[tuple[str, ...]] = set()
+    plans: list[tuple[int, dict[str, str]]] = []
+    for p_seed in pass_seeds:
+        rng = random.Random(p_seed)
+        order = list(arm_names)
+        rng.shuffle(order)
+        if tuple(order) in seen_orders and len(seen_orders) < max_distinct:
+            for _ in range(_PERMUTATION_RETRY_CAP):
+                candidate = list(arm_names)
+                rng.shuffle(candidate)
+                if tuple(candidate) not in seen_orders:
+                    order = candidate
+                    break
+        seen_orders.add(tuple(order))
+        plans.append((p_seed, dict(zip(labels, order, strict=True))))
+    return plans
+
+
+def aggregate_panel(
+    passes: Sequence[Mapping[str, Any]],
+    arm_names: Sequence[str],
+) -> dict[str, Any]:
+    """Deterministically aggregate `k >= 1` completed blind-judge passes into a panel verdict
+    with position-bias detection, Borda ranking, mean rubric scores, and deduplicated bugs."""
+    if not passes:
+        raise VerbError("bad_args", detail="aggregate_panel requires at least one pass")
+    arms_list = list(arm_names)
+    n_arms = len(arms_list)
+    if n_arms < 2:
+        raise VerbError("bad_args", detail="aggregate_panel requires at least 2 arms")
+
+    k = len(passes)
+    winner_counts: dict[str, int] = {}
+    winner_set: set[str] = set()
+    ranking_set: set[tuple[str, ...]] = set()
+    for p in passes:
+        w = str(p["winner_arm"])
+        winner_counts[w] = winner_counts.get(w, 0) + 1
+        winner_set.add(w)
+        ranking_set.add(tuple(str(a) for a in p["ranking"]))
+
+    consensus_winner = "tie"
+    for w, cnt in winner_counts.items():
+        if w != "tie" and cnt > k / 2:
+            consensus_winner = w
+            break
+
+    winner_flip = len(winner_set) > 1
+    ranking_flip = len(ranking_set) > 1
+    position_bias_detected = winner_flip or ranking_flip
+
+    max_winner_count = (
+        winner_counts[consensus_winner]
+        if consensus_winner != "tie"
+        else max(winner_counts.values())
+    )
+    agreement_rate = round(max_winner_count / k, 4)
+
+    # Mean rubric scores per arm (all 5 RUBRIC_DIMS + overall "mean", rounded to 2 decimals)
+    mean_rubric_scores: dict[str, dict[str, float | None]] = {}
+    for arm in arms_list:
+        dim_vals: dict[str, list[float]] = {d: [] for d in RUBRIC_DIMS}
+        all_vals: list[float] = []
+        for p in passes:
+            scores_doc = p.get("scores")
+            arms_doc = scores_doc.get("arms") if isinstance(scores_doc, Mapping) else None
+            arm_entry = arms_doc.get(arm) if isinstance(arms_doc, Mapping) else None
+            arm_scores = arm_entry.get("scores") if isinstance(arm_entry, Mapping) else None
+            if not isinstance(arm_scores, Mapping):
+                continue
+            for dim in RUBRIC_DIMS:
+                val = arm_scores.get(dim)
+                if isinstance(val, int | float) and not isinstance(val, bool):
+                    fval = float(val)
+                    dim_vals[dim].append(fval)
+                    all_vals.append(fval)
+        entry_means: dict[str, float | None] = {
+            dim: (round(sum(vals) / len(vals), 2) if vals else None)
+            for dim, vals in dim_vals.items()
+        }
+        entry_means["mean"] = round(sum(all_vals) / len(all_vals), 2) if all_vals else None
+        mean_rubric_scores[arm] = entry_means
+
+    # Borda count: arm at index r in ranking earns N - 1 - r points
+    borda_scores: dict[str, int] = {arm: 0 for arm in arms_list}
+    for p in passes:
+        for r, arm in enumerate(p["ranking"]):
+            arm_s = str(arm)
+            if arm_s in borda_scores:
+                borda_scores[arm_s] += n_arms - 1 - r
+
+    def _borda_key(arm: str) -> tuple[int, float, str]:
+        mean_val = mean_rubric_scores[arm]["mean"]
+        return (-borda_scores[arm], -(mean_val if mean_val is not None else -1.0), arm)
+
+    borda_ranking = sorted(arms_list, key=_borda_key)
+
+    # Deduplicated external_bugs per arm
+    external_bugs: dict[str, list[dict[str, Any]]] = {}
+    for arm in arms_list:
+        by_key: dict[tuple[str, str, int | None, str], tuple[dict[str, Any], set[int]]] = {}
+        for pass_idx, p in enumerate(passes):
+            scores_doc = p.get("scores")
+            arms_doc = scores_doc.get("arms") if isinstance(scores_doc, Mapping) else None
+            arm_entry = arms_doc.get(arm) if isinstance(arms_doc, Mapping) else None
+            raw_bugs = arm_entry.get("external_bugs") if isinstance(arm_entry, Mapping) else None
+            if not isinstance(raw_bugs, list):
+                continue
+            for bug in raw_bugs:
+                if not isinstance(bug, Mapping):
+                    continue
+                sev = str(bug["severity"])
+                fpath = str(bug["file"]).strip()
+                raw_line = bug.get("line")
+                line = (
+                    int(raw_line)
+                    if isinstance(raw_line, int) and not isinstance(raw_line, bool)
+                    else None
+                )
+                desc = str(bug["description"]).strip()
+                key = (sev, fpath, line, _normalize_bug_description(desc))
+                if key not in by_key:
+                    by_key[key] = (
+                        {
+                            "severity": sev,
+                            "file": fpath,
+                            "line": line,
+                            "description": desc,
+                        },
+                        {pass_idx},
+                    )
+                else:
+                    by_key[key][1].add(pass_idx)
+
+        arm_bugs: list[dict[str, Any]] = []
+        for base_bug, seen_set in by_key.values():
+            seen = len(seen_set)
+            arm_bugs.append({
+                **base_bug,
+                "seen_in_passes": seen,
+                "pass_fraction": round(seen / k, 4),
+            })
+        arm_bugs.sort(
+            key=lambda b: (
+                _BUG_SEVERITY_RANK.get(str(b["severity"]), len(BUG_SEVERITIES)),
+                -int(b["seen_in_passes"]),
+                str(b["file"]),
+                int(b["line"]) if b["line"] is not None else 0,
+                str(b["description"]),
+            )
+        )
+        external_bugs[arm] = arm_bugs
+
+    # Total cost: sum if every pass has non-null cost_usd, else None
+    raw_costs = [p.get("cost_usd") for p in passes]
+    if all(isinstance(c, int | float) and not isinstance(c, bool) for c in raw_costs):
+        total_cost_usd: float | None = round(sum(float(c) for c in raw_costs if c is not None), 4)
+    else:
+        total_cost_usd = None
+
+    # Concise per-pass summaries
+    pass_summaries: list[dict[str, Any]] = []
+    for idx, p in enumerate(passes, start=1):
+        lm = p.get("label_map")
+        pass_summaries.append({
+            "pass_index": idx,
+            "judgement_id": p.get("judgement_id"),
+            "session_id": p.get("session_id"),
+            "seed": p.get("seed"),
+            "label_map": dict(lm) if isinstance(lm, Mapping) else lm,
+            "winner_arm": p["winner_arm"],
+            "ranking": list(p["ranking"]),
+            "cost_usd": p.get("cost_usd"),
+            "completed_at": p.get("completed_at"),
+        })
+
+    return {
+        "consensus_winner": consensus_winner,
+        "agreement_rate": agreement_rate,
+        "winner_flip": winner_flip,
+        "ranking_flip": ranking_flip,
+        "position_bias_detected": position_bias_detected,
+        "borda_scores": borda_scores,
+        "borda_ranking": borda_ranking,
+        "mean_rubric_scores": mean_rubric_scores,
+        "external_bugs": external_bugs,
+        "total_cost_usd": total_cost_usd,
+        "passes": pass_summaries,
+    }
+
+
+def run_judge_panel(
+    conn: sqlite3.Connection,
+    exp_id: str,
+    *,
+    permutations: int = 1,
+    vendor: str | None = None,
+    model: str | None = None,
+    effort: str | None = None,
+    seed: int | None = None,
+    timeout: float = DEFAULT_TIMEOUT_S,
+    bundle_ref: str | None = None,
+    repo_source: str | None = None,
+    cluster_bin: str | None = None,
+    env: Mapping[str, str] | None = None,
+    config: Path | None = None,
+    home: Path | None = None,
+    poll_interval: float = POLL_INTERVAL_S,
+    now_fn: Callable[[], float] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> dict[str, Any]:
+    """Run `permutations` (1..10) shuffled blind-judge passes sequentially and aggregate them.
+
+    Delegates cleanly to `run_judge(...)` when `permutations == 1`. When `permutations > 1`,
+    runs each pass sequentially via `run_judge(...)`, stops immediately on failure (restoring
+    experiment state to `running` and raising `judge_failed` with `failed_pass` and
+    `completed_judgement_ids`), and returns the aggregated panel verdict.
+    """
+    if not _is_strict_int(permutations) or not (1 <= permutations <= MAX_PERMUTATIONS):
+        raise VerbError(
+            "bad_args",
+            detail=f"permutations must be an integer between 1 and {MAX_PERMUTATIONS}",
+        )
+    if permutations == 1:
+        return run_judge(
+            conn,
+            exp_id,
+            vendor=vendor,
+            model=model,
+            effort=effort,
+            seed=seed,
+            timeout=timeout,
+            bundle_ref=bundle_ref,
+            repo_source=repo_source,
+            cluster_bin=cluster_bin,
+            env=env,
+            config=config,
+            home=home,
+            poll_interval=poll_interval,
+            now_fn=now_fn,
+            sleep_fn=sleep_fn,
+        )
+
+    if isinstance(timeout, bool) or not isinstance(timeout, int | float) or timeout <= 0:
+        raise VerbError("bad_args", detail="timeout must be a positive number of seconds")
+    if seed is not None and not _is_strict_int(seed):
+        raise VerbError("bad_args", detail="seed must be an integer")
+
+    clock = db.now if now_fn is None else now_fn
+
+    with db.read(conn):
+        if not status.has_table(conn, "experiments") or not status.has_table(
+            conn, "experiment_judgements"
+        ):
+            raise VerbError("unknown_experiment", exp_id=exp_id)
+        exp = conn.execute("SELECT * FROM experiments WHERE exp_id = ?", (exp_id,)).fetchone()
+        if exp is None:
+            raise VerbError("unknown_experiment", exp_id=exp_id)
+        if exp["state"] != "running":
+            raise VerbError(
+                "invalid_state", exp_id=exp_id, state=exp["state"], accepts=["running"]
+            )
+        arms = conn.execute(
+            "SELECT * FROM experiment_arms WHERE exp_id = ? ORDER BY arm_order, arm_name",
+            (exp_id,),
+        ).fetchall()
+        if len(arms) < 2:
+            raise VerbError("invalid_state", exp_id=exp_id,
+                            detail="experiment has fewer than 2 arms")
+
+    arm_names = [str(a["arm_name"]) for a in arms]
+    pass_plans = _plan_panel_passes(arm_names, permutations, seed)
+
+    raw_passes: list[dict[str, Any]] = []
+    completed_judgement_ids: list[str] = []
+
+    for pass_idx, (pass_seed, pass_label_map) in enumerate(pass_plans, start=1):
+        try:
+            pass_result = run_judge(
+                conn,
+                exp_id,
+                vendor=vendor,
+                model=model,
+                effort=effort,
+                seed=pass_seed,
+                label_map=pass_label_map,
+                timeout=timeout,
+                bundle_ref=bundle_ref,
+                repo_source=repo_source,
+                cluster_bin=cluster_bin,
+                env=env,
+                config=config,
+                home=home,
+                poll_interval=poll_interval,
+                now_fn=now_fn,
+                sleep_fn=sleep_fn,
+            )
+        except VerbError as exc:
+            _restore_experiment_running(conn, exp_id, clock())
+            if (
+                pass_idx == 1
+                and not completed_judgement_ids
+                and exc.error in ("bad_args", "bad_bundle", "unknown_experiment", "invalid_state")
+            ):
+                raise
+            extra: dict[str, Any] = {}
+            if exc.fields.get("judgement_id") is not None:
+                extra["judgement_id"] = exc.fields["judgement_id"]
+            if exc.fields.get("session_id") is not None:
+                extra["session_id"] = exc.fields["session_id"]
+            detail = str(exc.fields.get("detail") or exc.error)
+            raise VerbError(
+                "judge_failed",
+                exp_id=exp_id,
+                permutations=permutations,
+                failed_pass=pass_idx,
+                completed_judgement_ids=list(completed_judgement_ids),
+                detail=f"pass {pass_idx}/{permutations} failed: {detail}",
+                **extra,
+            ) from None
+        except Exception as exc:  # noqa: BLE001
+            _restore_experiment_running(conn, exp_id, clock())
+            raise VerbError(
+                "judge_failed",
+                exp_id=exp_id,
+                permutations=permutations,
+                failed_pass=pass_idx,
+                completed_judgement_ids=list(completed_judgement_ids),
+                detail=f"pass {pass_idx}/{permutations} failed: {type(exc).__name__}: {exc}",
+            ) from None
+        except BaseException:
+            _restore_experiment_running(conn, exp_id, clock())
+            raise
+
+        raw_passes.append(pass_result)
+        completed_judgement_ids.append(str(pass_result["judgement_id"]))
+
+    panel = aggregate_panel(raw_passes, arm_names)
+    first = raw_passes[0]
+    return {
+        "ok": True,
+        "contract": CONTRACT,
+        "exp_id": exp_id,
+        "permutations": permutations,
+        "judge_vendor": first["judge_vendor"],
+        "judge_model": first["judge_model"],
+        "judge_effort": first["judge_effort"],
+        **panel,
+    }
+
+
 # -- CLI subcommand (`cluster exp judge <exp_id> ...`)
 
 
@@ -1732,6 +2157,101 @@ def render_judge(result: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def render_judge_panel(result: dict[str, Any]) -> str:
+    borda_ranking = result.get("borda_ranking") or []
+    borda_scores = result.get("borda_scores") or {}
+    borda_str = " > ".join(
+        f"{arm} ({borda_scores.get(arm, 0)})" for arm in borda_ranking
+    )
+    raw_total_cost = result.get("total_cost_usd")
+    total_cost = (
+        f"${raw_total_cost:,.4f}"
+        if isinstance(raw_total_cost, int | float) and not isinstance(raw_total_cost, bool)
+        else "-"
+    )
+    raw_agreement = result.get("agreement_rate")
+    agreement_str = (
+        f"{raw_agreement * 100:.1f}%"
+        if isinstance(raw_agreement, int | float) and not isinstance(raw_agreement, bool)
+        else "-"
+    )
+    bias = bool(result.get("position_bias_detected"))
+    w_flip = bool(result.get("winner_flip"))
+    r_flip = bool(result.get("ranking_flip"))
+    bias_str = (
+        f"DETECTED (winner_flip={str(w_flip).lower()}, ranking_flip={str(r_flip).lower()})"
+        if bias
+        else "none (winner_flip=false, ranking_flip=false)"
+    )
+
+    lines = [
+        f"judge panel ({result.get('permutations')} permutations) for {result.get('exp_id')}",
+        f"  judge: {result.get('judge_vendor') or '-'} / {result.get('judge_model') or '-'}"
+        f" / {result.get('judge_effort') or '-'}  total cost: {total_cost}",
+        f"  consensus winner: {result.get('consensus_winner') or '-'}"
+        f"  agreement: {agreement_str}",
+        f"  position bias: {bias_str}",
+        f"  borda ranking: {borda_str or '-'}",
+    ]
+
+    mean_scores = result.get("mean_rubric_scores") or {}
+    ext_bugs = result.get("external_bugs") or {}
+    if isinstance(mean_scores, dict) and mean_scores:
+        lines.append("")
+        lines.append("  mean rubric scores:")
+        arm_order = list(borda_ranking) if borda_ranking else list(mean_scores.keys())
+        for arm_name in arm_order:
+            sc = mean_scores.get(arm_name) or {}
+            mean_val = sc.get("mean")
+            mean_s = (
+                f"{mean_val:.2f}"
+                if isinstance(mean_val, int | float) and not isinstance(mean_val, bool)
+                else "-"
+            )
+            dims_s = ", ".join(
+                f"{d}={sc[d]:.2f}"
+                if isinstance(sc.get(d), int | float) and not isinstance(sc.get(d), bool)
+                else f"{d}=-"
+                for d in RUBRIC_DIMS
+            )
+            bugs = ext_bugs.get(arm_name) or []
+            blockers = sum(
+                1 for b in bugs if isinstance(b, dict) and b.get("severity") == "blocker"
+            )
+            lines.append(
+                f"  - {arm_name}: mean={mean_s} ({dims_s})  bugs={len(bugs)}"
+                f" (blockers={blockers})"
+            )
+
+    pass_list = result.get("passes") or []
+    if pass_list:
+        lines.append("")
+        lines.append("  passes:")
+        for p in pass_list:
+            p_idx = p.get("pass_index", "?")
+            j_id = p.get("judgement_id") or "-"
+            seed_val = p.get("seed")
+            lm = p.get("label_map") or {}
+            lm_str = (
+                ", ".join(f"{k}={v}" for k, v in lm.items())
+                if isinstance(lm, dict)
+                else "-"
+            )
+            p_rank = " > ".join(p.get("ranking") or [])
+            raw_p_cost = p.get("cost_usd")
+            p_cost = (
+                f"${raw_p_cost:,.4f}"
+                if isinstance(raw_p_cost, int | float) and not isinstance(raw_p_cost, bool)
+                else "-"
+            )
+            lines.append(
+                f"  - pass {p_idx} ({j_id}, seed={seed_val}): winner={p.get('winner_arm') or '-'}"
+                f"  ranking={p_rank or '-'}  map=[{lm_str}]  cost={p_cost}"
+            )
+
+    return "\n".join(lines)
+
+
 class _ArgsError(Exception):
     pass
 
@@ -1751,6 +2271,18 @@ def _positive_float(value: str) -> float:
     return n
 
 
+def _permutations_int(value: str) -> int:
+    try:
+        n = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not an integer: {value!r}") from None
+    if not 1 <= n <= MAX_PERMUTATIONS:
+        raise argparse.ArgumentTypeError(
+            f"permutations must be between 1 and {MAX_PERMUTATIONS}, got {n}"
+        )
+    return n
+
+
 def judge_subcommand(argv: list[str]) -> int:
     """CLI entry point for `cluster exp judge <exp_id> ...`"""
     as_json = "--json" in argv
@@ -1763,6 +2295,12 @@ def judge_subcommand(argv: list[str]) -> int:
     p.add_argument("--model", help="judge model override")
     p.add_argument("--effort", help="judge effort override")
     p.add_argument("--seed", type=int, help="deterministic shuffle seed")
+    p.add_argument(
+        "--permutations",
+        type=_permutations_int,
+        default=1,
+        help=f"number of shuffled judge passes (1..{MAX_PERMUTATIONS}, default: 1)",
+    )
     p.add_argument("--timeout", type=_positive_float, default=DEFAULT_TIMEOUT_S,
                    help=f"timeout in seconds (default: {int(DEFAULT_TIMEOUT_S)})")
     p.add_argument("--json", action="store_true", help="print one JSON object on one line")
@@ -1778,6 +2316,17 @@ def judge_subcommand(argv: list[str]) -> int:
     def body() -> dict[str, Any]:
         conn = db.connect()
         try:
+            if ns.permutations > 1:
+                return run_judge_panel(
+                    conn,
+                    ns.exp_id,
+                    permutations=ns.permutations,
+                    vendor=ns.vendor,
+                    model=ns.model,
+                    effort=ns.effort,
+                    seed=ns.seed,
+                    timeout=ns.timeout,
+                )
             return run_judge(
                 conn,
                 ns.exp_id,
@@ -1790,7 +2339,8 @@ def judge_subcommand(argv: list[str]) -> int:
         finally:
             conn.close()
 
-    return boundary.guarded(body, ns.json, render_judge)
+    renderer = render_judge_panel if ns.permutations > 1 else render_judge
+    return boundary.guarded(body, ns.json, renderer)
 
 
 #: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,

@@ -1869,4 +1869,509 @@ def test_scores_file_ignores_caller_tmpdir_env(
         assert str(victim_dir) not in detail
 
 
+# -- 8. multi-permutation blind judge panel & position-bias defense
+
+
+def _make_panel_pass(
+    *,
+    judgement_id: str,
+    session_id: str,
+    seed: int,
+    label_map: dict[str, str],
+    winner_arm: str,
+    ranking: list[str],
+    arm_scores: dict[str, dict[str, int]],
+    arm_bugs: dict[str, list[dict[str, Any]]] | None = None,
+    cost_usd: float | None = 0.25,
+    completed_at: float = 500.0,
+) -> dict[str, Any]:
+    bugs_by_arm = arm_bugs or {}
+    return {
+        "ok": True,
+        "contract": CONTRACT,
+        "exp_id": "exp-panel-unit",
+        "judgement_id": judgement_id,
+        "session_id": session_id,
+        "state": "completed",
+        "judge_vendor": "claude",
+        "judge_model": "opus",
+        "judge_effort": "high",
+        "seed": seed,
+        "label_map": label_map,
+        "winner_arm": winner_arm,
+        "ranking": ranking,
+        "scores": {
+            "arms": {
+                arm: {
+                    "scores": sc,
+                    "external_bugs": list(bugs_by_arm.get(arm, [])),
+                    "summary": f"summary {arm}",
+                }
+                for arm, sc in arm_scores.items()
+            },
+            "rationale": "unit test pass",
+            "label_map": label_map,
+        },
+        "cost_usd": cost_usd,
+        "usage": None,
+        "completed_at": completed_at,
+    }
+
+
+def _uniform_scores(val: int) -> dict[str, int]:
+    return {d: val for d in exp_judge.RUBRIC_DIMS}
+
+
+def test_aggregate_panel_unanimous_agreement():
+    p1 = _make_panel_pass(
+        judgement_id="j-p1", session_id="s-p1", seed=10,
+        label_map={"A": "arm-a", "B": "arm-b"},
+        winner_arm="arm-a", ranking=["arm-a", "arm-b"],
+        arm_scores={"arm-a": _uniform_scores(5), "arm-b": _uniform_scores(3)},
+        cost_usd=0.1234, completed_at=100.0,
+    )
+    p2 = _make_panel_pass(
+        judgement_id="j-p2", session_id="s-p2", seed=11,
+        label_map={"A": "arm-b", "B": "arm-a"},
+        winner_arm="arm-a", ranking=["arm-a", "arm-b"],
+        arm_scores={"arm-a": _uniform_scores(4), "arm-b": _uniform_scores(3)},
+        cost_usd=0.2345, completed_at=200.0,
+    )
+    agg = exp_judge.aggregate_panel([p1, p2], ["arm-a", "arm-b"])
+    assert agg["consensus_winner"] == "arm-a"
+    assert agg["agreement_rate"] == 1.0
+    assert agg["winner_flip"] is False
+    assert agg["ranking_flip"] is False
+    assert agg["position_bias_detected"] is False
+    assert agg["borda_scores"] == {"arm-a": 2, "arm-b": 0}
+    assert agg["borda_ranking"] == ["arm-a", "arm-b"]
+    assert agg["mean_rubric_scores"]["arm-a"]["mean"] == 4.5
+    assert agg["mean_rubric_scores"]["arm-b"]["mean"] == 3.0
+    assert agg["total_cost_usd"] == 0.3579
+    assert [p["pass_index"] for p in agg["passes"]] == [1, 2]
+    assert agg["passes"][0]["judgement_id"] == "j-p1"
+    assert agg["passes"][1]["label_map"] == {"A": "arm-b", "B": "arm-a"}
+
+
+def test_aggregate_panel_two_pass_ab_flip_detects_position_bias():
+    p1 = _make_panel_pass(
+        judgement_id="j-f1", session_id="s-f1", seed=1,
+        label_map={"A": "arm-a", "B": "arm-b"},
+        winner_arm="arm-a", ranking=["arm-a", "arm-b"],
+        arm_scores={"arm-a": _uniform_scores(4), "arm-b": _uniform_scores(3)},
+        cost_usd=0.10,
+    )
+    p2 = _make_panel_pass(
+        judgement_id="j-f2", session_id="s-f2", seed=2,
+        label_map={"A": "arm-b", "B": "arm-a"},
+        winner_arm="arm-b", ranking=["arm-b", "arm-a"],
+        arm_scores={"arm-a": _uniform_scores(3), "arm-b": _uniform_scores(4)},
+        cost_usd=0.15,
+    )
+    agg = exp_judge.aggregate_panel([p1, p2], ["arm-a", "arm-b"])
+    assert agg["consensus_winner"] == "tie"
+    assert agg["agreement_rate"] == 0.5
+    assert agg["winner_flip"] is True
+    assert agg["ranking_flip"] is True
+    assert agg["position_bias_detected"] is True
+    assert agg["borda_scores"] == {"arm-a": 1, "arm-b": 1}
+    # Equal Borda (1 == 1) and equal mean rubric (3.5 == 3.5) -> ascending arm_name
+    assert agg["borda_ranking"] == ["arm-a", "arm-b"]
+    assert agg["total_cost_usd"] == 0.25
+
+
+def test_aggregate_panel_strict_majority_with_tie_votes_and_ranking_only_flip():
+    # 3-arm 3-pass where arm-a wins all 3 passes (no winner_flip) but 2nd/3rd swap (ranking_flip)
+    p1 = _make_panel_pass(
+        judgement_id="j-r1", session_id="s-r1", seed=1,
+        label_map={"A": "arm-a", "B": "arm-b", "C": "arm-c"},
+        winner_arm="arm-a", ranking=["arm-a", "arm-b", "arm-c"],
+        arm_scores={
+            "arm-a": _uniform_scores(5),
+            "arm-b": _uniform_scores(4),
+            "arm-c": _uniform_scores(3),
+        },
+    )
+    p2 = _make_panel_pass(
+        judgement_id="j-r2", session_id="s-r2", seed=2,
+        label_map={"A": "arm-c", "B": "arm-a", "C": "arm-b"},
+        winner_arm="arm-a", ranking=["arm-a", "arm-c", "arm-b"],
+        arm_scores={
+            "arm-a": _uniform_scores(5),
+            "arm-b": _uniform_scores(3),
+            "arm-c": _uniform_scores(4),
+        },
+    )
+    agg_rf = exp_judge.aggregate_panel([p1, p2], ["arm-a", "arm-b", "arm-c"])
+    assert agg_rf["consensus_winner"] == "arm-a"
+    assert agg_rf["agreement_rate"] == 1.0
+    assert agg_rf["winner_flip"] is False
+    assert agg_rf["ranking_flip"] is True
+    assert agg_rf["position_bias_detected"] is True
+
+    # Strict majority check: 2 passes ["arm-a", "tie"] -> arm-a has 1/2 (not > k/2) -> "tie"
+    p_tie = _make_panel_pass(
+        judgement_id="j-t2", session_id="s-t2", seed=3,
+        label_map={"A": "arm-b", "B": "arm-a", "C": "arm-c"},
+        winner_arm="tie", ranking=["arm-a", "arm-b", "arm-c"],
+        arm_scores={
+            "arm-a": _uniform_scores(4),
+            "arm-b": _uniform_scores(4),
+            "arm-c": _uniform_scores(3),
+        },
+    )
+    agg_t = exp_judge.aggregate_panel([p1, p_tie], ["arm-a", "arm-b", "arm-c"])
+    assert agg_t["consensus_winner"] == "tie"
+    assert agg_t["agreement_rate"] == 0.5
+    assert agg_t["winner_flip"] is True
+
+
+def test_aggregate_panel_three_arm_borda_and_deterministic_tie_breaking():
+    # Pass rankings give zebra=3, alpha=3, middle=3? Let's craft exact Borda ties:
+    # N=3 -> 1st=2, 2nd=1, 3rd=0
+    # Pass 1: [zebra, alpha, beta]  -> zebra:2, alpha:1, beta:0
+    # Pass 2: [beta,  zebra, alpha] -> beta:2,  zebra:1, alpha:0
+    # Pass 3: [alpha, beta,  zebra] -> alpha:2, beta:1,  zebra:0
+    # Totals: zebra=3, alpha=3, beta=3 (3-way Borda tie!)
+    # Mean rubric: zebra=4.60, alpha=4.00, beta=4.00
+    # Expected borda_ranking: zebra (highest mean), then alpha < beta (ascending arm_name)
+    passes = [
+        _make_panel_pass(
+            judgement_id="j-b1", session_id="s-b1", seed=1,
+            label_map={"A": "zebra", "B": "alpha", "C": "beta"},
+            winner_arm="zebra", ranking=["zebra", "alpha", "beta"],
+            arm_scores={
+                "zebra": {"correctness": 5, "completeness": 5, "architecture": 5,
+                          "tests": 4, "diff_hygiene": 4},  # 4.6
+                "alpha": _uniform_scores(4),
+                "beta": _uniform_scores(4),
+            },
+        ),
+        _make_panel_pass(
+            judgement_id="j-b2", session_id="s-b2", seed=2,
+            label_map={"A": "beta", "B": "zebra", "C": "alpha"},
+            winner_arm="beta", ranking=["beta", "zebra", "alpha"],
+            arm_scores={
+                "zebra": {"correctness": 5, "completeness": 5, "architecture": 5,
+                          "tests": 4, "diff_hygiene": 4},
+                "alpha": _uniform_scores(4),
+                "beta": _uniform_scores(4),
+            },
+        ),
+        _make_panel_pass(
+            judgement_id="j-b3", session_id="s-b3", seed=3,
+            label_map={"A": "alpha", "B": "beta", "C": "zebra"},
+            winner_arm="alpha", ranking=["alpha", "beta", "zebra"],
+            arm_scores={
+                "zebra": {"correctness": 5, "completeness": 5, "architecture": 5,
+                          "tests": 4, "diff_hygiene": 4},
+                "alpha": _uniform_scores(4),
+                "beta": _uniform_scores(4),
+            },
+        ),
+    ]
+    agg = exp_judge.aggregate_panel(passes, ["zebra", "beta", "alpha"])
+    assert agg["consensus_winner"] == "tie"
+    assert agg["agreement_rate"] == round(1 / 3, 4)
+    assert agg["borda_scores"] == {"zebra": 3, "beta": 3, "alpha": 3}
+    assert agg["mean_rubric_scores"]["zebra"]["mean"] == 4.6
+    assert agg["mean_rubric_scores"]["alpha"]["mean"] == 4.0
+    assert agg["mean_rubric_scores"]["beta"]["mean"] == 4.0
+    assert agg["borda_ranking"] == ["zebra", "alpha", "beta"]
+
+
+def test_aggregate_panel_bug_deduplication_sorting_and_null_cost_propagation():
+    p1 = _make_panel_pass(
+        judgement_id="j-d1", session_id="s-d1", seed=1,
+        label_map={"A": "arm-a", "B": "arm-b"},
+        winner_arm="arm-a", ranking=["arm-a", "arm-b"],
+        arm_scores={"arm-a": _uniform_scores(4), "arm-b": _uniform_scores(3)},
+        arm_bugs={
+            "arm-a": [],
+            "arm-b": [
+                {"severity": "minor", "file": "b.py", "line": 10, "description": "Style nit"},
+                {"severity": "major", "file": "a.py", "line": 5, "description": "Missing   check"},
+                {"severity": "blocker", "file": "z.py", "line": None,
+                 "description": "Crash on nil"},
+                # Duplicate in the SAME pass must not inflate seen_in_passes past 1 for this pass
+                {"severity": "major", "file": "a.py", "line": 5, "description": "missing check"},
+            ],
+        },
+        cost_usd=0.2,
+    )
+    p2 = _make_panel_pass(
+        judgement_id="j-d2", session_id="s-d2", seed=2,
+        label_map={"A": "arm-b", "B": "arm-a"},
+        winner_arm="arm-a", ranking=["arm-a", "arm-b"],
+        arm_scores={"arm-a": _uniform_scores(4), "arm-b": _uniform_scores(3)},
+        arm_bugs={
+            "arm-a": [],
+            "arm-b": [
+                {"severity": "major", "file": "a.py", "line": 5,
+                 "description": "  MISSING  check  "},
+                {"severity": "major", "file": "a.py", "line": 2, "description": "Other major"},
+                {"severity": "minor", "file": "b.py", "line": 10, "description": "style nit"},
+            ],
+        },
+        cost_usd=None,  # null cost must propagate to total_cost_usd = None
+    )
+    p3 = _make_panel_pass(
+        judgement_id="j-d3", session_id="s-d3", seed=3,
+        label_map={"A": "arm-a", "B": "arm-b"},
+        winner_arm="arm-a", ranking=["arm-a", "arm-b"],
+        arm_scores={"arm-a": _uniform_scores(4), "arm-b": _uniform_scores(3)},
+        arm_bugs={
+            "arm-a": [],
+            "arm-b": [
+                {"severity": "major", "file": "a.py", "line": 5, "description": "Missing check"},
+            ],
+        },
+        cost_usd=0.3,
+    )
+    agg = exp_judge.aggregate_panel([p1, p2, p3], ["arm-a", "arm-b"])
+    assert agg["total_cost_usd"] is None
+    assert agg["external_bugs"]["arm-a"] == []
+    bugs_b = agg["external_bugs"]["arm-b"]
+    # Sort order: blocker first, then major by -seen_in_passes (3 before 1), then minor
+    assert [(b["severity"], b["file"], b["line"], b["seen_in_passes"], b["pass_fraction"])
+            for b in bugs_b] == [
+        ("blocker", "z.py", None, 1, round(1 / 3, 4)),
+        ("major", "a.py", 5, 3, 1.0),
+        ("major", "a.py", 2, 1, round(1 / 3, 4)),
+        ("minor", "b.py", 10, 2, round(2 / 3, 4)),
+    ]
+
+
+def test_plan_panel_passes_guarantees_two_arm_swap_and_avoids_duplicates():
+    # For N=2, k=2: EVERY seed must produce reversed label_map on pass 2 and seeds [s, s+1]
+    for s in range(25):
+        plans = exp_judge._plan_panel_passes(["arm-alpha", "arm-beta"], 2, seed=s)
+        assert len(plans) == 2
+        assert [p[0] for p in plans] == [s, s + 1]
+        m1, m2 = plans[0][1], plans[1][1]
+        assert m2["A"] == m1["B"] and m2["B"] == m1["A"]
+
+    # seed=None produces distinct CSPRNG ints and guaranteed swap for N=2, k=2
+    rand_plans = exp_judge._plan_panel_passes(["arm-alpha", "arm-beta"], 2, seed=None)
+    assert rand_plans[0][0] != rand_plans[1][0]
+    assert rand_plans[1][1]["A"] == rand_plans[0][1]["B"]
+    assert rand_plans[1][1]["B"] == rand_plans[0][1]["A"]
+
+    # N=3, k=3 avoids duplicate label maps
+    plans3 = exp_judge._plan_panel_passes(["a", "b", "c"], 3, seed=42)
+    assert [p[0] for p in plans3] == [42, 43, 44]
+    orders = [tuple(m[lbl] for lbl in ("A", "B", "C")) for _, m in plans3]
+    assert len(set(orders)) == 3
+
+
+def test_run_judge_panel_end_to_end_two_arm_swap_and_cost_isolation(
+    conn, tmp_path, cluster_home, monkeypatch
+):
+    bare, _, _, arm_meta = _push_experiment(
+        conn, tmp_path, cluster_home,
+        {
+            "arm-alpha": {"vendor": "claude", "model": "sonnet", "harness_label": "h-alpha"},
+            "arm-beta": {"vendor": "claude", "model": "sonnet", "harness_label": "h-beta"},
+        },
+        {
+            "arm-alpha": {"app.py": "def greet():\n    return 'alpha'\n"},
+            "arm-beta": {"app.py": "def greet():\n    return 'beta'\n"},
+        },
+        exp_id="exp-panel-e2e",
+    )
+    # Seed arm usage to verify judge panel cost never contaminates arm order_cost()
+    for arm_name, meta in arm_meta.items():
+        arm_t = cf.transcript(
+            tmp_path, f"panel-arm-{arm_name}",
+            cf.prompt("work", 1) + cf.call(f"pam-{arm_name}", 2, model="claude-sonnet-4-6",
+                                           inp=10_000, out=1_000, read=0, w5=0),
+        )
+        cf.session(conn, f"s-parm-{arm_name}", "worker", 105.0, arm_t,
+                   order_id=meta["order_id"], task=f"t-p-{arm_name}", state="ended")
+        sessions.record_usage(conn, f"s-parm-{arm_name}")
+
+    table = prices.load(cluster_home)
+    arm_costs_before = {
+        arm_name: ordercost.order_cost(
+            conn, conn.execute("SELECT * FROM orders WHERE order_id = ?",
+                               (meta["order_id"],)).fetchone(),
+            table, {}, 300.0,
+        )["usd_total"]
+        for arm_name, meta in arm_meta.items()
+    }
+
+    fake = _FakeJudgeVendor(conn, tmp_path, submit=True)
+    monkeypatch.setattr(vendors, "get", lambda name=None: fake)
+    monkeypatch.setattr(vendors, "for_teardown", lambda row: fake)
+    monkeypatch.setattr(layout, "home_dir", lambda home=None: Path(home or cluster_home).resolve())
+
+    res = exp_judge.run_judge_panel(
+        conn, "exp-panel-e2e", permutations=2, vendor="claude", model="opus", effort="high",
+        seed=100, repo_source=str(bare), cluster_bin="/bin/true", home=cluster_home,
+        poll_interval=0.01,
+    )
+
+    assert res["ok"] is True
+    assert res["contract"] == CONTRACT
+    assert res["exp_id"] == "exp-panel-e2e"
+    assert res["permutations"] == 2
+    assert res["judge_vendor"] == "claude"
+    assert res["judge_model"] == "opus"
+    assert res["judge_effort"] == "high"
+    assert len(res["passes"]) == 2
+    assert [p["pass_index"] for p in res["passes"]] == [1, 2]
+    assert [p["seed"] for p in res["passes"]] == [100, 101]
+
+    # Pass 2 MUST have reversed label_map relative to Pass 1
+    lm1 = res["passes"][0]["label_map"]
+    lm2 = res["passes"][1]["label_map"]
+    assert lm2["A"] == lm1["B"] and lm2["B"] == lm1["A"]
+
+    # Fake vendor always picks label "A" -> swapped label_map triggers position_bias_detected!
+    assert res["passes"][0]["winner_arm"] == lm1["A"]
+    assert res["passes"][1]["winner_arm"] == lm2["A"]
+    assert res["consensus_winner"] == "tie"
+    assert res["winner_flip"] is True
+    assert res["ranking_flip"] is True
+    assert res["position_bias_detected"] is True
+    assert res["agreement_rate"] == 0.5
+    assert isinstance(res["total_cost_usd"], float) and res["total_cost_usd"] > 0
+
+    # 2 persisted rows in experiment_judgements, experiment restored to running
+    j_rows = conn.execute(
+        "SELECT judgement_id, state, seed, label_map_json FROM experiment_judgements"
+        " WHERE exp_id = 'exp-panel-e2e' ORDER BY created_at"
+    ).fetchall()
+    assert len(j_rows) == 2
+    assert all(r["state"] == "completed" for r in j_rows)
+    assert conn.execute(
+        "SELECT state FROM experiments WHERE exp_id = 'exp-panel-e2e'"
+    ).fetchone()["state"] == "running"
+
+    # Judge cost isolated from arm order_cost()
+    for arm_name, meta in arm_meta.items():
+        after = ordercost.order_cost(
+            conn, conn.execute("SELECT * FROM orders WHERE order_id = ?",
+                               (meta["order_id"],)).fetchone(),
+            table, {}, 300.0,
+        )["usd_total"]
+        assert after == arm_costs_before[arm_name]
+
+    # Renderer covers all required summary lines
+    rendered = exp_judge.render_judge_panel(res)
+    assert "judge panel (2 permutations) for exp-panel-e2e" in rendered
+    assert "consensus winner: tie" in rendered
+    assert "agreement: 50.0%" in rendered
+    assert "DETECTED (winner_flip=true, ranking_flip=true)" in rendered
+    assert "borda ranking:" in rendered
+    assert "mean rubric scores:" in rendered
+    assert "total cost: $" in rendered
+    assert "pass 1 (" in rendered and "pass 2 (" in rendered
+
+    # permutations=1 delegates cleanly to run_judge with identical single-pass schema
+    r1 = exp_judge.run_judge_panel(
+        conn, "exp-panel-e2e", permutations=1, vendor="claude", model="opus", effort="high",
+        seed=55, repo_source=str(bare), cluster_bin="/bin/true", home=cluster_home,
+        poll_interval=0.01,
+    )
+    assert r1["ok"] is True and r1["state"] == "completed" and r1["seed"] == 55
+    assert "judgement_id" in r1 and "consensus_winner" not in r1
+
+
+def test_run_judge_panel_mid_panel_failure_reports_completed_and_restores_running(
+    conn, tmp_path, cluster_home, monkeypatch
+):
+    bare, _, _, _ = _push_experiment(
+        conn, tmp_path, cluster_home,
+        {"arm-1": {"harness_label": "h1"}, "arm-2": {"harness_label": "h2"}},
+        {"arm-1": {"app.py": "x = 1\n"}, "arm-2": {"app.py": "x = 2\n"}},
+        exp_id="exp-panel-fail",
+    )
+
+    class _FailOnSecondVendor(_FakeJudgeVendor):
+        def start(self, name, composed, prompt, *, cwd, env):
+            if len(self.started) >= 1:
+                raise sessions.StartFailed("simulated pass 2 crash")
+            return super().start(name, composed, prompt, cwd=cwd, env=env)
+
+    fake = _FailOnSecondVendor(conn, tmp_path, submit=True)
+    monkeypatch.setattr(vendors, "get", lambda name=None: fake)
+    monkeypatch.setattr(vendors, "for_teardown", lambda row: fake)
+    monkeypatch.setattr(layout, "home_dir", lambda home=None: Path(home or cluster_home).resolve())
+
+    with pytest.raises(VerbError) as exc:
+        exp_judge.run_judge_panel(
+            conn, "exp-panel-fail", permutations=3, seed=7, repo_source=str(bare),
+            cluster_bin="/bin/true", home=cluster_home, poll_interval=0.01,
+        )
+    assert exc.value.error == "judge_failed"
+    assert exc.value.fields["failed_pass"] == 2
+    completed_ids = exc.value.fields["completed_judgement_ids"]
+    assert len(completed_ids) == 1
+    assert "pass 2/3 failed" in exc.value.fields["detail"]
+
+    # Stopped immediately (no pass 3 attempted): 1 completed + 1 failed judgement
+    j_rows = conn.execute(
+        "SELECT judgement_id, state FROM experiment_judgements"
+        " WHERE exp_id = 'exp-panel-fail' ORDER BY created_at"
+    ).fetchall()
+    assert len(j_rows) == 2
+    assert j_rows[0]["judgement_id"] == completed_ids[0]
+    assert j_rows[0]["state"] == "completed"
+    assert j_rows[1]["state"] == "failed"
+
+    # Experiment state restored to running
+    assert conn.execute(
+        "SELECT state FROM experiments WHERE exp_id = 'exp-panel-fail'"
+    ).fetchone()["state"] == "running"
+
+
+def test_cluster_exp_judge_cli_permutations_and_bad_args(
+    conn, tmp_path, cluster_home, monkeypatch, capsys
+):
+    bare, _, _, _ = _push_experiment(
+        conn, tmp_path, cluster_home,
+        {"a1": {"harness_label": "h1"}, "a2": {"harness_label": "h2"}},
+        {"a1": {"app.py": "x = 1\n"}, "a2": {"app.py": "x = 2\n"}},
+        exp_id="exp-cli-panel",
+    )
+    fake = _FakeJudgeVendor(conn, tmp_path, submit=True)
+    monkeypatch.setattr(vendors, "get", lambda name=None: fake)
+    monkeypatch.setattr(vendors, "for_teardown", lambda row: fake)
+    monkeypatch.setenv("CLUSTER_REPO_SOURCE", str(bare))
+    monkeypatch.setattr("cluster.exe.resolve_cluster_bin", lambda: "/bin/true")
+
+    # --permutations 2 --json
+    rc = main(["exp", "judge", "exp-cli-panel", "--permutations", "2", "--seed", "77", "--json"])
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 0, out
+    assert out["ok"] is True
+    assert out["exp_id"] == "exp-cli-panel"
+    assert out["permutations"] == 2
+    assert len(out["passes"]) == 2
+    assert out["passes"][1]["label_map"]["A"] == out["passes"][0]["label_map"]["B"]
+    assert out["position_bias_detected"] is True
+
+    # --permutations 2 text mode uses render_judge_panel
+    rc_txt = main(["exp", "judge", "exp-cli-panel", "--permutations", "2", "--seed", "88"])
+    txt_out = capsys.readouterr().out
+    assert rc_txt == 0, txt_out
+    assert "judge panel (2 permutations) for exp-cli-panel" in txt_out
+    assert "consensus winner:" in txt_out
+    assert "borda ranking:" in txt_out
+
+    # Invalid --permutations values -> bad_args (exit 2)
+    for bad_val in ("0", "11", "-1", "abc"):
+        rc_bad = main(["exp", "judge", "exp-cli-panel", "--permutations", bad_val, "--json"])
+        out_bad = json.loads(capsys.readouterr().out)
+        assert rc_bad == 2 and out_bad["error"] == "bad_args", (bad_val, rc_bad, out_bad)
+
+    # Direct API validation for out-of-range / bool permutations
+    for bad_k in (0, 11, -2, True):
+        with pytest.raises(VerbError) as exc_k:
+            exp_judge.run_judge_panel(conn, "exp-cli-panel", permutations=bad_k)  # type: ignore[arg-type]
+        assert exc_k.value.error == "bad_args"
+
+
+
 
