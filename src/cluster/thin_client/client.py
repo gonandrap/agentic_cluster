@@ -706,8 +706,9 @@ class Client:
         from `status`) and this tick's time (`last_tick`, for `client inbox` and `cluster
         inbox` to tell a loop that is down) in `tick.json`; `state.json` only gets the
         `[waiting ...]` notices, once per wait. An experiment's held arms start all together
-        or not at all: one that can never fit (`too_wide`) is passed over, one that waits for
-        free slots stops the scan, so nothing behind it takes them"""
+        or not at all: one that can never fit (`too_wide`) or never be released again
+        (`stranded` in `status`'s `held_why`: an arm already left `held`) is passed over, one
+        that waits for free slots stops the scan, so nothing behind it takes them"""
         code, out = self.call("status")
         if not out.get("ok"):
             self.log(f"status failed ({code}): {out.get('error')}")
@@ -725,11 +726,15 @@ class Client:
                                   " held until you merge or close one")
                 continue
             exp_of = {c["order_id"]: c.get("experiment_id") for c in p["clusters"]}
+            stranded = {c["order_id"] for c in p["clusters"]
+                        if (c.get("held_why") or {}).get("stranded")}
             wide: list[str] = []
             before = len(released)
             for unit in release_units.units((oid, exp_of.get(oid)) for oid in p["held"]):
                 if unit.exp_id is not None:
                     exp_id, arms = unit.exp_id, unit.order_ids
+                    if stranded & set(arms):  # before the slot check: it needs no slots
+                        continue
                     if len(arms) > self.cfg.cap:
                         wide.append(release_units.too_wide(exp_id, len(arms), self.cfg.cap))
                         exp_waits.update(dict.fromkeys(arms, wide[-1]))
@@ -775,6 +780,9 @@ class Client:
             if oid in held_why:
                 note = release_units.unmet_note(held_why[oid].get("depends_on_unmet") or [])
                 held_why[oid].update(reason="cap", detail=why + note)
+        ready_exps = {c["order_id"]: c["experiment_id"]
+                      for p in out["projects"].values() for c in p["clusters"]
+                      if c["state"] == "ready_for_main" and c.get("experiment_id")}
         now = self.clock()
 
         def waited(w: dict[str, Any]) -> float:  # paused time is not waiting on others
@@ -797,7 +805,7 @@ class Client:
                                f" branch has waited {int(waited(w) // 60)} min"
                                f" on {on}: {w.get('detail')}", oid, w["project"])
         self.tick_file.update(holds=holds, held_why=held_why, waiting=waits,
-                              last_tick=self.clock())
+                              ready_experiments=ready_exps, last_tick=self.clock())
 
     # -- 9. the client-side lead's usage
 

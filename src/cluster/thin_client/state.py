@@ -48,6 +48,9 @@ lives in the small `client/tick.json` instead (`TickFile`), never in this file.
     waiting    {order_id: {project, title, reason, since, waited_s, on, edges, detail}}: orders
                held at `finishing` by another order for `wait_minutes` or longer at the last
                tick (from `status`'s `waiting`)
+    ready_experiments
+               {order_id: experiment_id} of the arms at `ready_for_main`: `client inbox` counts
+               `max_ready` slots with it, as the loop does
     polls      {order_id: {reset, next_poll, gh_attempts}}: when each polled PR is polled next
                and its `gh` failures in a row, counted from the `ready_for_main` event `reset`
 
@@ -214,13 +217,13 @@ def _when(value: Any) -> float | None:
 
 
 def tick_view(state: dict[str, Any], tick: dict[str, Any]) -> dict[str, Any]:
-    """`{last_tick, holds, held_why, waiting}` as of the loop's last tick, from `tick.json`;
-    a key it lacks comes from `state.json`, where an older loop kept it. `last_tick` is the
-    later of the two"""
+    """`{last_tick, holds, held_why, waiting, ready_experiments}` as of the loop's last
+    tick, from `tick.json`; a key it lacks comes from `state.json`, where an older loop kept it.
+    `last_tick` is the later of the two"""
     ticks = [t for t in (_when(tick.get("last_tick")), _when(state.get("last_tick")))
              if t is not None]
     out: dict[str, Any] = {"last_tick": max(ticks) if ticks else None}
-    for key in ("holds", "held_why", "waiting"):
+    for key in ("holds", "held_why", "waiting", "ready_experiments"):
         value = tick.get(key) if isinstance(tick.get(key), dict) else state.get(key)
         out[key] = value if isinstance(value, dict) else {}
     return out

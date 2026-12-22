@@ -2045,13 +2045,66 @@ def test_an_experiment_that_cannot_be_released_does_not_block_the_next_unit(hx, 
     push_arms(hx, tmp_path, conn, "exp-1", "a", "b", "c")
     put_state(conn, "cancelled", "b")  # moved by hand: `exp release` refuses the rest
     push_orders(hx, tmp_path, "s-1")
+    push_orders(hx, tmp_path, "l-1")
+    put_state(conn, "running", "l-1")
     c = hx.client()
-    for _ in range(2):  # the refusal is stored under the command id: the replay is the same
-        c.tick()
-        assert states(sup, "a", "b", "c", "s-1") == ["held", "cancelled", "held", "starting"]
-    assert release_calls(hx) == [["exp", "release", "exp-1"], ["release", "s-1"],
-                                 ["exp", "release", "exp-1"]]
-    assert "failed" not in hx.log.getvalue()
+    c.tick()  # one live, two held arms: they would fit, and `status` says they never go
+    assert states(sup, "a", "b", "c", "s-1") == ["held", "cancelled", "held", "starting"]
+    assert release_calls(hx) == [["release", "s-1"]]
+    why = read_tick(hx.state.dir)["held_why"]
+    assert set(why) == {"a", "c"} and all(w["stranded"] for w in why.values())
+    assert "arm b is cancelled" in why["a"]["detail"]
+    assert "next tick" not in why["a"]["detail"]
+
+
+@pytest.mark.parametrize("left", ["cancelled", "running"])
+def test_a_stranded_experiment_that_would_not_fit_does_not_block_the_queue(hx, sup, tmp_path,
+                                                                           conn, left):
+    """Review of PR 216: the slot check stopped the scan before `exp release` was ever tried"""
+    push_arms(hx, tmp_path, conn, "exp-1", "a", "b", "c", "d")
+    put_state(conn, left, "d")
+    push_orders(hx, tmp_path, "l-1", "s-1")
+    if left == "cancelled":
+        put_state(conn, "paused", "l-1")  # live for good: the three arms never fit
+    else:
+        put_state(conn, "merged", "l-1")  # arm d, released alone, is the live one
+    hx.client().tick()
+    assert states(sup, "a", "b", "c", "s-1") == ["held"] * 3 + ["starting"]
+    assert release_calls(hx) == [["release", "s-1"]]
+
+
+def test_an_arm_moved_after_the_status_read_does_not_block_the_next_unit(h, sup, tmp_path, conn):
+    push_arms(h, tmp_path, conn, "exp-1", "a", "b")
+    push_orders(h, tmp_path, "s-1")
+
+    def cancel_first(verb, positionals, options):
+        if verb == "exp":
+            put_state(conn, "cancelled", "b")
+
+    h.transport = Wrap(cancel_first)
+    h.client().tick()
+    assert states(sup, "a", "b", "s-1") == ["held", "cancelled", "starting"]
+    assert release_calls(h) == [["exp", "release", "exp-1"], ["release", "s-1"]]
+    assert read_tick(h.state.dir)["held_why"]["a"]["stranded"] is True
+
+
+def test_client_inbox_warns_by_max_ready_slots(cluster_home, clock, sup, tmp_path, conn):
+    h = Harness(cluster_home, clock, cap=5, max_ready=2)
+    push_arms(h, tmp_path, conn, "exp-1", "a", "b")
+    push_orders(h, tmp_path, "s-1", "s-2")
+    c = h.client()
+    c.tick()
+    for i, oid in enumerate(("a", "b")):
+        sup.start(oid)
+        sup.ready(oid, i + 1, f"https://github.example/{REPO}/pull/{i + 1}")
+    c.tick()
+    box = inbox(h.state, h.cfg)
+    assert box["ready_waiting"] == 2 and "warning" not in box and box["releases_held"] == {}
+    sup.start("s-1")
+    sup.ready("s-1", 3, f"https://github.example/{REPO}/pull/3")
+    c.tick()
+    box = inbox(h.state, h.cfg)
+    assert box["ready_waiting"] == 3 and box["warning"].startswith("2 PRs await your merge")
 
 
 @pytest.mark.parametrize("error, next_released", [("state_changed", True), ("busy", False)])

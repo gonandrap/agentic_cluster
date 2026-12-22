@@ -433,6 +433,39 @@ def test_an_arm_names_exp_release_when_no_loop_has_run(cli, conn):
                                   " this home: release with `cluster exp release exp-1`")
 
 
+@pytest.mark.parametrize("loop_ran", [True, False])
+def test_an_arm_whose_experiment_can_never_be_released_says_so(cli, conn, cluster_home, tmp_path,
+                                                               loop_ran):
+    """Review of PR 216: `status` said "the loop releases it at its next tick" for ever"""
+    (cluster_home / "client.toml").write_text("cap = 3\nmax_ready = 1\n")
+    if loop_ran:
+        client_ticked(cluster_home, time.time())
+    spec = tmp_path / "exp.json"
+    spec.write_text(json.dumps({
+        "exp_id": "exp-1", "kind": "feature", "project": "p", "repo": "acme/app",
+        "default_branch": "main", "title": "t", "brief": "b", "ci_checks": ["ci"],
+        "arms": {n: {"harness_label": n} for n in ("one", "two", "three")}}))
+    code, out = cli("exp", "push", str(spec), "--base-sha", "a" * 40)
+    assert code == 0, out
+    arms = cli("status")[1]["projects"]["p"]["held"]
+    ok_push(cli, "s-1")
+    assert "stranded" not in held_of(cli, arms[0]) and "stranded" not in held_of(cli, "s-1")
+    set_state(conn, arms[1], "cancelled")
+    why = why_held(cli)
+    for oid in (arms[0], arms[2]):
+        assert held_of(cli, oid)["stranded"] is True
+        assert why[oid] == ("release_pending", (
+            "experiment exp-1 can no longer start all its arms together (arm two is cancelled):"
+            f" the client loop never releases it; `cluster release {oid}` starts this arm alone,"
+            f" `cluster cancel {oid}` ends it"))
+    assert cli("exp", "release", "exp-1", "--command-id", "c-1")[1]["error"] == "invalid_state"
+    # they take no slot from the order behind them
+    assert why["s-1"][0] == "release_pending" and "stranded" not in held_of(cli, "s-1")
+    set_state(conn, "s-1", "ready_for_main")  # `max_ready` is not what holds them
+    assert "can no longer start" in why_held(cli)[arms[0]][1]
+    assert cli("release", arms[0], "--command-id", "c-2")[0] == 0  # what it says to run works
+
+
 def test_project_held_on_a_store_from_before_experiments(conn, cluster_home):
     v4 = sqlite3.connect(":memory:", isolation_level=None)
     v4.row_factory = sqlite3.Row

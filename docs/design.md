@@ -256,7 +256,9 @@ held_in_place, lifted_by (cluster | resume), until, detail}` (never on an ended 
 max_ready | release_pending), since, position, live_count, cap, ready_for_main, max_ready,
 depends_on_unmet, detail, config_source}` (`ready_for_main` counts an experiment's ready arms once; a
 held arm explains its whole experiment, section 4: under `cap`, `detail` says `experiment <exp_id> needs
-<K> slots (cap = <cap>)` or `experiment <exp_id> waits for <K> free slots (<live>/<cap> live)`), the cap and `max_ready` those the client loop published, else `client.toml`'s (docs/client.md). `edges` are the project's active edges whose dependent's order has not ended (as the UI's
+<K> slots (cap = <cap>)` or `experiment <exp_id> waits for <K> free slots (<live>/<cap> live)`; additive `stranded: true`, with `reason`
+`release_pending`, on an arm whose experiment can no longer start together, `detail` saying why and
+what to run), the cap and `max_ready` those the client loop published, else `client.toml`'s (docs/client.md). `edges` are the project's active edges whose dependent's order has not ended (as the UI's
 graph): a merged, cancelled or failed order's edges stay in the store as history, not shown. Each
 edge is `{edge_id, kind, from_type, from, to_type, to, paths}` plus, additive, `level` (`task` |
 `order`) and `blocking` (it holds its dependent now, as the UI graph's). A cluster in `finishing`
@@ -1612,8 +1614,10 @@ unit, queued at its earliest held arm: its K held arms start together through on
 release` when `live_count + K <= cap`, never one by one. When fewer than K slots are free it waits
 and nothing behind it is released, so its slots are not taken; when K > `cap` it can never fit, so
 it is passed over and later units go on (raise `cap`, or run `cluster exp release`). If the
-experiment was already released or an arm was moved by hand (`invalid_state`), the loop goes on to
-the next unit. Its arms at `ready_for_main` count as one toward `max_ready`: the owner merges only
+experiment was already released or an arm was moved by hand, it can never start together again
+(nothing returns to `held`): the loop passes it over whatever slots are free, and its remaining held
+arms say so (`held_why.stranded`) until each is released alone or cancelled. A refusal seen only at
+the release (`invalid_state`) also moves on to the next unit. Its arms at `ready_for_main` count as one toward `max_ready`: the owner merges only
 one of them. `ready_for_main` still is not live (2.4); the hold is the client's own. It
 runs `notify_cmd` with one line per client event (2.3) and `learn_cmd` per `learning` (for Jarvis:
 `jarvis learn add --project <p> -- <text>`); the cluster never calls `jarvis`. The user works

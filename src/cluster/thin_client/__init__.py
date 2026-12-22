@@ -46,6 +46,7 @@ from .client import (
     state_dir,
 )
 from .notify import DefaultNotifier
+from .release_units import ready_slots
 from .state import StateFile
 from .transport import ContractMismatch, GhCli, InProcessTransport, SubprocessTransport, Transport
 
@@ -231,8 +232,10 @@ def inbox(state: StateFile, cfg: config_mod.Config | None = None, project: str |
                               and keep(x.get("project"), x.get("order_id"))]}
     if loop["down"]:
         out["loop_down"] = loop["detail"]
-    if cfg.max_ready and len(ready) >= cfg.max_ready:
-        out["warning"] = (f"{len(ready)} PRs await your merge (max_ready = {cfg.max_ready});"
+    # as the loop counts them: an experiment's ready arms take one slot
+    slots = ready_slots(snap["ready_experiments"].get(oid) for _, oid, _ in ready)
+    if cfg.max_ready and slots >= cfg.max_ready:
+        out["warning"] = (f"{slots} PRs await your merge (max_ready = {cfg.max_ready});"
                           " further held orders are not released until you merge or close one")
     if data.get("halted"):
         out["halted"] = data["halted"]

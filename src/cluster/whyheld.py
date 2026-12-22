@@ -20,9 +20,11 @@
   `client.toml`'s, else the defaults (`config_note` says why; the cluster itself never
   releases). An experiment's held arms are released together or not at all, and its ready arms
   count once against `max_ready` (`thin_client.release_units`, the loop's own rules): an arm
-  whose experiment needs more slots than the cap, or than are free, says so under `cap`. An
-  unmet `depends_on` is listed too; it does not hold the release, it holds the
-  order's PR to main.
+  whose experiment needs more slots than the cap, or than are free, says so under `cap`. Once
+  an arm has left `held` some other way (`held` is never re-entered) or the experiment has, its
+  remaining held arms can never start together: they carry `stranded: true` and a `detail` that
+  says why and what the owner can run, and the loop passes them over. An unmet
+  `depends_on` is listed too; it does not hold the release, it holds the order's PR to main.
 - `client_loop()`: the thin client's last tick (`client/tick.json` `last_tick`, or an older
   loop's in `client/state.json`, whichever is later): `loop` is
   `running`, `down` (older than `thin_client.state.loop_down_after(tick_seconds)`) or
@@ -145,28 +147,36 @@ def client_loop(now: float | None = None) -> dict[str, Any]:
 
 
 def held_why(held: list[sqlite3.Row], live: int, ready: int, cap: int, max_ready: int,
-             unmet: dict[str, list[str]], loop: dict[str, Any] | None = None
-             ) -> dict[str, dict[str, Any]]:
+             unmet: dict[str, list[str]], loop: dict[str, Any] | None = None,
+             stranded: dict[str, str] | None = None) -> dict[str, dict[str, Any]]:
     """Why each held order (oldest first, as the client releases them) still waits. `ready`
-    counts `max_ready` slots: an experiment's ready arms are one"""
+    counts `max_ready` slots: an experiment's ready arms are one. `stranded`: the experiments
+    that can no longer be released, and why (`_stranded`)"""
     from .status import experiment_id_of
     from .thin_client import release_units
 
     config = (loop or {}).get("config") or {}
     # per order, its release unit and the slots the units ahead of it take first (an experiment
-    # too wide for the cap takes none: the loop passes it over)
+    # too wide for the cap, or stranded, takes none: the loop passes it over)
+    stranded = stranded or {}
     place: dict[str, tuple[release_units.Unit, int]] = {}
     taken = 0
     for unit in release_units.units((o["order_id"], experiment_id_of(o)) for o in held):
         place.update(dict.fromkeys(unit.order_ids, (unit, taken)))
-        if unit.exp_id is None or len(unit.order_ids) <= cap:
+        if unit.exp_id is None or (len(unit.order_ids) <= cap and unit.exp_id not in stranded):
             taken += len(unit.order_ids)
     out: dict[str, dict[str, Any]] = {}
     for i, o in enumerate(held):
         oid = o["order_id"]
         unit, ahead = place[oid]
         exp_id, slots = unit.exp_id, len(unit.order_ids)
-        if max_ready and ready >= max_ready:
+        lost = stranded.get(exp_id) if exp_id is not None else None
+        if lost is not None:
+            reason = "release_pending"
+            detail = (f"experiment {exp_id} can no longer start all its arms together ({lost}):"
+                      f" the client loop never releases it; `cluster release {oid}` starts this"
+                      f" arm alone, `cluster cancel {oid}` ends it")
+        elif max_ready and ready >= max_ready:
             reason = "max_ready"
             detail = (f"{ready} PRs to the default branch await the owner's merge (max_ready ="
                       f" {max_ready}); releases in this project wait until one is merged or"
@@ -196,7 +206,27 @@ def held_why(held: list[sqlite3.Row], live: int, ready: int, cap: int, max_ready
                     "live_count": live, "cap": cap, "ready_for_main": ready,
                     "max_ready": max_ready, "depends_on_unmet": deps, "detail": detail,
                     "config_source": config.get("source"),
+                    **({"stranded": True} if lost is not None else {}),
                     **({"config_note": config["note"]} if config.get("note") else {})}
+    return out
+
+
+def _stranded(conn: sqlite3.Connection, exp_ids: set[str]) -> dict[str, str]:
+    """Which of these experiments, each with a held arm, `exp release` refuses for good, and
+    why: it needs the experiment and every arm `held`, and nothing returns to `held`"""
+    out: dict[str, str] = {}
+    for exp_id in sorted(exp_ids):
+        exp = conn.execute("SELECT state FROM experiments WHERE exp_id = ?",
+                           (exp_id,)).fetchone()
+        left = conn.execute(
+            "SELECT a.arm_name, o.state FROM experiment_arms a LEFT JOIN orders o"
+            " USING (order_id) WHERE a.exp_id = ? AND o.state IS NOT 'held'"
+            " ORDER BY a.arm_order, a.arm_name", (exp_id,)).fetchall()
+        if left:
+            out[exp_id] = ", ".join(f"arm {a['arm_name']} is {a['state'] or 'gone'}"
+                                    for a in left)
+        elif exp is not None and exp["state"] != "held":
+            out[exp_id] = f"it is {exp['state']}"
     return out
 
 
@@ -226,8 +256,10 @@ def project_held(conn: sqlite3.Connection, project: str,
     if loop is None:
         loop = client_loop()
     config = loop["config"]
+    # empty on a store from before schema 5, which has no experiment tables to read
+    exp_ids = {e for e in map(experiment_id_of, held) if e is not None}
     return held_why(held, int(live), ready, config["cap"], config["max_ready"], unmet,
-                    loop)
+                    loop, _stranded(conn, exp_ids))
 
 #: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
 #: and the PreToolUse hook then allows nothing (`hook.complete`)
