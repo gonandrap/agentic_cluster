@@ -17,10 +17,13 @@ Each tick, in order:
    progress (`running`, `paused`, `finishing`), keep polling it and relay new review feedback
    only: the cluster mails it to the lead as additional guidance. The client never merges.
 7. Remind about questions still unanswered after `remind_minutes`.
-8. Per project, while `live_count < cap` and fewer than `max_ready` PRs to the default branch
-   await the user's merge, release the oldest `held` order (FIFO). From the same `status`:
-   orders held at `finishing` by another order for `wait_minutes` or longer are kept for
-   `client inbox` (`waiting`) and noticed once per wait (`[waiting ...]`).
+8. Per project, while `live_count < cap` and fewer than `max_ready` ready slots await the
+   user's merge (each distinct non-null `experiment_id` with at least one `ready_for_main` arm
+   counts as 1 slot; standalone `ready_for_main` orders count 1 each), release held units in
+   FIFO order (standalone orders individually; held arms sharing a non-null `experiment_id`
+   atomically via `cluster exp release`). From the same `status`: orders held at `finishing`
+   by another order for `wait_minutes` or longer are kept for `client inbox` (`waiting`) and
+   noticed once per wait (`[waiting ...]`).
 9. At most every `poll_seconds`, read the client-side project lead's transcripts into usage
    per order (`leadcost`; off with `lead_cost = false`).
 
@@ -699,45 +702,104 @@ class Client:
     # -- 8. releases
 
     def release(self) -> None:
-        """Release under the cap; then record why each order still held waits (`held_why`,
-        from `status`) and this tick's time (`last_tick`, for `client inbox` and `cluster
-        inbox` to tell a loop that is down) in `tick.json`; `state.json` only gets the
-        `[waiting ...]` notices, once per wait"""
+        """Release under the cap (standalone orders individually, experiment arms atomically
+        in FIFO order, with experiment-aware `max_ready` slot counting); then record why each
+        order still held waits (`held_why`, from `status` with experiment-group overrides) and
+        this tick's time (`last_tick`, for `client inbox` and `cluster inbox` to tell a loop
+        that is down) in `tick.json`; `state.json` only gets the `[waiting ...]` notices, once
+        per wait"""
         code, out = self.call("status")
         if not out.get("ok"):
             self.log(f"status failed ({code}): {out.get('error')}")
             return
         holds: dict[str, str] = {}
         released: set[str] = set()
+        exp_held_why: dict[str, dict[str, Any]] = {}
         for project, p in out["projects"].items():
             live = int(p["live_count"])
-            ready = sum(1 for c in p["clusters"] if c["state"] == "ready_for_main")
+            ready = _ready_slots(p["clusters"])
             if p["held"] and self.cfg.max_ready and ready >= self.cfg.max_ready:
                 holds[project] = (f"{ready} PRs to the default branch await your merge"
                                   f" (max_ready = {self.cfg.max_ready}); {len(p['held'])}"
                                   " held until you merge or close one")
                 continue
-            for oid in p["held"]:
-                if live >= self.cfg.cap:
+            project_released = False
+            blocked_by_cap = False
+            impossible_details: list[str] = []
+            for exp_id, oids in _held_units(p["held"], p["clusters"]):
+                if exp_id is None:
+                    oid = oids[0]
+                    if live >= self.cfg.cap:
+                        blocked_by_cap = True
+                        break
+                    code, res = self.call("release", [oid],
+                                          [("command-id", f"client-release-{oid}")])
+                    if res.get("ok"):
+                        live += 1
+                        released.add(oid)
+                        project_released = True
+                    elif res.get("error") == "state_changed":
+                        continue
+                    else:
+                        self.log(f"release {oid} in {project} failed: {res.get('error')}")
+                        break
+                    continue
+
+                k = len(oids)
+                if k > self.cfg.cap:
+                    detail = (f"experiment {exp_id} needs {k} slots (cap = {self.cfg.cap});"
+                              f" raise cap or run cluster exp release {exp_id}")
+                    impossible_details.append(detail)
+                    for oid in oids:
+                        exp_held_why[oid] = {
+                            "project": project,
+                            "reason": "cap",
+                            "detail": detail,
+                            "experiment_id": exp_id,
+                            "slots_needed": k,
+                        }
+                    continue
+                if live + k > self.cfg.cap:
+                    detail = (f"experiment {exp_id} waits for {k} free slots"
+                              f" ({live}/{self.cfg.cap} live)")
+                    for oid in oids:
+                        exp_held_why[oid] = {
+                            "project": project,
+                            "reason": "cap",
+                            "detail": detail,
+                            "experiment_id": exp_id,
+                            "slots_needed": k,
+                        }
+                    blocked_by_cap = True
                     break
-                code, res = self.call("release", [oid],
-                                      [("command-id", f"client-release-{oid}")])
+                code, res = self.call("exp", ["release", exp_id],
+                                      [("command-id", f"client-exp-release-{exp_id}")])
                 if res.get("ok"):
-                    live += 1
-                    released.add(oid)
-                elif res.get("error") == "state_changed":
+                    live += k
+                    released.update(oids)
+                    project_released = True
+                elif res.get("error") in ("state_changed", "invalid_state"):
                     continue
                 else:
-                    self.log(f"release {oid} in {project} failed: {res.get('error')}")
+                    self.log(f"exp release {exp_id} in {project} failed: {res.get('error')}")
                     break
+            if impossible_details and not project_released and not blocked_by_cap:
+                holds[project] = "; ".join(impossible_details)
         if released:  # the status read above predates these releases: read the queue again
             code, again = self.call("status")
             if again.get("ok"):
                 out = again
-        held_why = {c["order_id"]: {"project": project, **c["held_why"]}
-                    for project, p in out["projects"].items() for c in p["clusters"]
-                    if c.get("state") == "held" and c.get("held_why")
-                    and c["order_id"] not in released}
+        held_why: dict[str, dict[str, Any]] = {}
+        for project, p in out["projects"].items():
+            for c in p["clusters"]:
+                oid = c["order_id"]
+                if c.get("state") != "held" or oid in released:
+                    continue
+                if oid in exp_held_why:
+                    base = c.get("held_why") if isinstance(c.get("held_why"), dict) else {}
+                    held_why[oid] = {**base, **exp_held_why[oid]}
+                elif c.get("held_why"):
+                    held_why[oid] = {"project": project, **c["held_why"]}
         now = self.clock()
 
         def waited(w: dict[str, Any]) -> float:  # paused time is not waiting on others
@@ -865,6 +927,43 @@ def _safe_login(login: str) -> str:
     """A login as a notice shows it: GitHub's login characters only, at most 39"""
     kept = "".join(ch for ch in login if ch.isascii() and (ch.isalnum() or ch == "-"))
     return kept[:39] or "(unknown)"
+
+
+def _ready_slots(clusters: Sequence[dict[str, Any]]) -> int:
+    """Count `ready_for_main` slots against `max_ready`: each distinct non-null
+    `experiment_id` with at least one `ready_for_main` arm counts as 1 slot; standalone
+    `ready_for_main` orders count 1 each"""
+    ready_exps: set[str] = set()
+    standalone = 0
+    for c in clusters:
+        if c.get("state") != "ready_for_main":
+            continue
+        exp_id = c.get("experiment_id")
+        if exp_id:
+            ready_exps.add(str(exp_id))
+        else:
+            standalone += 1
+    return standalone + len(ready_exps)
+
+
+def _held_units(held: Sequence[str],
+                clusters: Sequence[dict[str, Any]]) -> list[tuple[str | None, list[str]]]:
+    """Group held order IDs by non-null `experiment_id` in FIFO order by each unit's
+    earliest position in `held`"""
+    exp_by_oid = {c["order_id"]: c.get("experiment_id") or None for c in clusters}
+    units: list[tuple[str | None, list[str]]] = []
+    groups: dict[str, list[str]] = {}
+    for oid in held:
+        exp_id = exp_by_oid.get(oid)
+        if exp_id:
+            key = str(exp_id)
+            if key not in groups:
+                groups[key] = []
+                units.append((key, groups[key]))
+            groups[key].append(oid)
+        else:
+            units.append((None, [oid]))
+    return units
 
 
 def _item_key(item: dict[str, Any]) -> str:
