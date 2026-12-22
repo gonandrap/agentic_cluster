@@ -141,32 +141,34 @@ def client_loop(now: float | None = None) -> dict[str, Any]:
     return {**view, "config": config}
 
 
+def _held_units(held: list[sqlite3.Row]) -> list[tuple[str | None, list[tuple[int, sqlite3.Row]]]]:
+    """Group held order rows by non-null `experiment_id`, preserving FIFO order by each unit's
+    earliest position in `held`"""
+    units: list[tuple[str | None, list[tuple[int, sqlite3.Row]]]] = []
+    groups: dict[str, list[tuple[int, sqlite3.Row]]] = {}
+    for i, o in enumerate(held):
+        exp_id = (o["experiment_id"] or None) if "experiment_id" in o.keys() else None
+        if exp_id is None:
+            units.append((None, [(i, o)]))
+        elif exp_id in groups:
+            groups[exp_id].append((i, o))
+        else:
+            arms = [(i, o)]
+            groups[exp_id] = arms
+            units.append((exp_id, arms))
+    return units
+
+
 def held_why(held: list[sqlite3.Row], live: int, ready: int, cap: int, max_ready: int,
              unmet: dict[str, list[str]], loop: dict[str, Any] | None = None
              ) -> dict[str, dict[str, Any]]:
     """Why each held order (oldest first, as the client releases them) still waits"""
     config = (loop or {}).get("config") or {}
     out: dict[str, dict[str, Any]] = {}
-    for i, o in enumerate(held):
+
+    def record(i: int, o: sqlite3.Row, reason: str, detail: str,
+               extra: dict[str, Any] | None = None) -> None:
         oid = o["order_id"]
-        if max_ready and ready >= max_ready:
-            reason = "max_ready"
-            detail = (f"{ready} PRs to the default branch await the owner's merge (max_ready ="
-                      f" {max_ready}); releases in this project wait until one is merged or"
-                      " closed")
-        elif live + i >= cap:
-            reason = "cap"
-            detail = (f"project cap reached: {live} live of cap {cap}"
-                      + (f", {i} held ahead of it" if i else ""))
-        else:
-            reason = "release_pending"
-            if loop is not None and loop.get("loop") == "never_run":
-                detail = (f"under the cap; no client loop has run on this home: release with"
-                          f" `cluster release {oid}`")
-            else:
-                detail = "under the cap: the client loop releases it at its next tick"
-                if loop is not None and loop.get("down"):
-                    detail += f"; but {loop['detail']}"
         deps = unmet.get(oid) or []
         if deps:
             detail += (f"; depends_on not merged yet: {', '.join(deps)} (its PR to main waits"
@@ -175,7 +177,70 @@ def held_why(held: list[sqlite3.Row], live: int, ready: int, cap: int, max_ready
                     "live_count": live, "cap": cap, "ready_for_main": ready,
                     "max_ready": max_ready, "depends_on_unmet": deps, "detail": detail,
                     "config_source": config.get("source"),
-                    **({"config_note": config["note"]} if config.get("note") else {})}
+                    **({"config_note": config["note"]} if config.get("note") else {}),
+                    **(extra or {})}
+
+    if max_ready and ready >= max_ready:
+        detail = (f"{ready} PRs to the default branch await the owner's merge (max_ready ="
+                  f" {max_ready}); releases in this project wait until one is merged or"
+                  " closed")
+        for i, o in enumerate(held):
+            exp_id = (o["experiment_id"] or None) if "experiment_id" in o.keys() else None
+            extra = {"experiment_id": exp_id} if exp_id is not None else None
+            record(i, o, "max_ready", detail, extra)
+        return out
+
+    projected_live = live
+    ahead = 0
+    fifo_blocked = False
+    for exp_id, items in _held_units(held):
+        if exp_id is None:
+            i, o = items[0]
+            oid = o["order_id"]
+            if not fifo_blocked and projected_live < cap:
+                reason = "release_pending"
+                if loop is not None and loop.get("loop") == "never_run":
+                    detail = (f"under the cap; no client loop has run on this home: release with"
+                              f" `cluster release {oid}`")
+                else:
+                    detail = "under the cap: the client loop releases it at its next tick"
+                    if loop is not None and loop.get("down"):
+                        detail += f"; but {loop['detail']}"
+                projected_live += 1
+            else:
+                fifo_blocked = True
+                reason = "cap"
+                detail = (f"project cap reached: {live} live of cap {cap}"
+                          + (f", {ahead} held ahead of it" if ahead else ""))
+            record(i, o, reason, detail)
+            ahead += 1
+            continue
+
+        k = len(items)
+        extra = {"experiment_id": exp_id, "slots_needed": k}
+        if k > cap:
+            detail = f"experiment {exp_id} needs {k} slots (cap = {cap})"
+            for i, o in items:
+                record(i, o, "cap", detail, extra)
+            continue
+        if not fifo_blocked and projected_live + k <= cap:
+            if loop is not None and loop.get("loop") == "never_run":
+                detail = (f"under the cap; no client loop has run on this home: release with"
+                          f" `cluster exp release {exp_id}`")
+            else:
+                detail = "under the cap: the client loop releases it at its next tick"
+                if loop is not None and loop.get("down"):
+                    detail += f"; but {loop['detail']}"
+            for i, o in items:
+                record(i, o, "release_pending", detail, extra)
+            projected_live += k
+        else:
+            fifo_blocked = True
+            detail = (f"experiment {exp_id} waits for {k} free slots ({live}/{cap} live"
+                      + (f", {ahead} held ahead of it" if ahead else "") + ")")
+            for i, o in items:
+                record(i, o, "cap", detail, extra)
+        ahead += k
     return out
 
 
@@ -187,10 +252,24 @@ def project_held(conn: sqlite3.Connection, project: str,
     marks = ", ".join("?" for _ in LIVE)
     live = conn.execute(f"SELECT COUNT(*) FROM orders WHERE project = ? AND state IN ({marks})",
                         (project, *LIVE)).fetchone()[0]
-    ready = conn.execute("SELECT COUNT(*) FROM orders WHERE project = ? AND"
-                         " state = 'ready_for_main'", (project,)).fetchone()[0]
-    held = conn.execute("SELECT order_id, created_at, depends_on FROM orders WHERE project = ?"
-                        " AND state = 'held' ORDER BY created_at, rowid", (project,)).fetchall()
+    has_exp = any(
+        r["name"] == "experiment_id"
+        for r in conn.execute("PRAGMA table_info(orders)").fetchall()
+    )
+    if has_exp:
+        ready = conn.execute(
+            "SELECT COUNT(DISTINCT CASE WHEN experiment_id IS NOT NULL AND experiment_id != ''"
+            " THEN 'exp:' || experiment_id ELSE 'ord:' || order_id END)"
+            " FROM orders WHERE project = ? AND state = 'ready_for_main'",
+            (project,),
+        ).fetchone()[0]
+    else:
+        ready = conn.execute("SELECT COUNT(*) FROM orders WHERE project = ? AND"
+                             " state = 'ready_for_main'", (project,)).fetchone()[0]
+    exp_col = ", experiment_id" if has_exp else ""
+    held = conn.execute(
+        f"SELECT order_id, created_at, depends_on{exp_col} FROM orders WHERE project = ?"
+        " AND state = 'held' ORDER BY created_at, rowid", (project,)).fetchall()
     unmet: dict[str, list[str]] = {}
     for o in held:
         deps = json.loads(o["depends_on"] or "[]")

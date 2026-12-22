@@ -1967,8 +1967,9 @@ def test_transport_command_places_exp_subcommand_before_options():
 
 
 def test_experiment_ready_arms_count_as_one_max_ready_slot(cluster_home, clock, sup, conn,
-                                                           tmp_path):
-    """3-arm experiment with all 3 arms in ready_for_main counts as 1 slot against max_ready=2"""
+                                                           cli, tmp_path):
+    """3-arm experiment with all 3 arms in ready_for_main counts as 1 slot against max_ready=2
+    across Client.release(), client inbox warning, cluster status, and cluster inbox"""
     h = Harness(cluster_home, clock, cap=3, max_ready=2)
     arms = _push_experiment(conn, tmp_path, "exp-ready", ["a", "b", "c"])
     c = h.client()
@@ -1981,7 +1982,24 @@ def test_experiment_ready_arms_count_as_one_max_ready_slot(cluster_home, clock, 
     push_orders(h, tmp_path, "o-next")
     c.tick()
     assert sup.state("o-next") == "starting"
-    assert inbox(h.state, h.cfg)["releases_held"] == {}
+    box = inbox(h.state, h.cfg)
+    assert box["releases_held"] == {}
+    assert "warning" not in box
+
+    # Fill cap with 3 live standalone orders and push o-4: o-4 must report reason=cap (ready=1),
+    # never reason=max_ready (ready=3), across tick.json, client inbox, status, and cluster inbox
+    push_orders(h, tmp_path, "o-2", "o-3", "o-4")
+    c.tick()
+    assert states(sup, "o-next", "o-2", "o-3", "o-4") == ["starting"] * 3 + ["held"]
+    tick_o4 = read_tick(h.state.dir)["held_why"]["o-4"]
+    assert (tick_o4["reason"], tick_o4["ready_for_main"]) == ("cap", 1)
+    [box_o4] = [x for x in inbox(h.state, h.cfg)["held"] if x["order_id"] == "o-4"]
+    assert (box_o4["reason"], box_o4["ready_for_main"]) == ("cap", 1)
+    [st_o4] = [x["held_why"] for x in cli("status")[1]["projects"]["p"]["clusters"]
+               if x["order_id"] == "o-4"]
+    assert (st_o4["reason"], st_o4["ready_for_main"]) == ("cap", 1)
+    [inb_o4] = [x for x in cli("inbox")[1]["held"] if x["order_id"] == "o-4"]
+    assert (inb_o4["reason"], inb_o4["ready_for_main"]) == ("cap", 1)
 
     # Once o-next also reaches ready_for_main, ready slots = 1 (exp) + 1 (standalone) = 2
     sup.start("o-next")
@@ -1989,12 +2007,19 @@ def test_experiment_ready_arms_count_as_one_max_ready_slot(cluster_home, clock, 
     push_orders(h, tmp_path, "o-blocked")
     c.tick()
     assert sup.state("o-blocked") == "held"
-    assert "2 PRs" in inbox(h.state, h.cfg)["releases_held"]["p"]
-    assert "max_ready = 2" in inbox(h.state, h.cfg)["releases_held"]["p"]
+    box = inbox(h.state, h.cfg)
+    assert "2 PRs" in box["releases_held"]["p"] and "max_ready = 2" in box["releases_held"]["p"]
+    assert "2 PRs await your merge (max_ready = 2)" in box["warning"]
+    tick_blk = read_tick(h.state.dir)["held_why"]["o-blocked"]
+    assert (tick_blk["reason"], tick_blk["ready_for_main"]) == ("max_ready", 2)
+    assert "2 PRs" in tick_blk["detail"]
+    [st_blk] = [x["held_why"] for x in cli("status")[1]["projects"]["p"]["clusters"]
+                if x["order_id"] == "o-blocked"]
+    assert (st_blk["reason"], st_blk["ready_for_main"]) == ("max_ready", 2)
 
 
 def test_experiment_waits_for_free_slots_preserves_fifo_then_releases_atomically(
-        cluster_home, clock, sup, conn, tmp_path):
+        cluster_home, clock, sup, conn, cli, tmp_path):
     """2-arm experiment with cap=3 and live=2 waits without partial release or leapfrogging,
     then releases both arms atomically via exp release once live=1"""
     h = Harness(cluster_home, clock, cap=3)
@@ -2021,9 +2046,13 @@ def test_experiment_waits_for_free_slots_preserves_fifo_then_releases_atomically
         assert entry["reason"] == "cap"
         assert entry["detail"] == "experiment exp-two waits for 2 free slots (2/3 live)"
     held_by_id = {x["order_id"]: x for x in inbox(h.state, h.cfg)["held"]}
+    st_by_id = {x["order_id"]: x["held_why"]
+                for x in cli("status")[1]["projects"]["p"]["clusters"] if x["state"] == "held"}
+    cli_inb = {x["order_id"]: x for x in cli("inbox")[1]["held"]}
     for oid in arms:
-        assert held_by_id[oid]["reason"] == "cap"
-        assert held_by_id[oid]["detail"] == "experiment exp-two waits for 2 free slots (2/3 live)"
+        for view in (held_by_id[oid], st_by_id[oid], cli_inb[oid]):
+            assert view["reason"] == "cap"
+            assert view["detail"] == "experiment exp-two waits for 2 free slots (2/3 live)"
 
     # Drop live to 1: both arms release atomically via `exp release`, o-after stays held (live=3)
     sup.move("o-1", "running", "failed", reason="lead_lost")
@@ -2042,7 +2071,7 @@ def test_experiment_waits_for_free_slots_preserves_fifo_then_releases_atomically
 
 
 def test_experiment_larger_than_cap_records_held_why_without_starving_standalone(
-        cluster_home, clock, sup, conn, tmp_path):
+        cluster_home, clock, sup, conn, cli, tmp_path):
     """4-arm experiment with cap=3 (K > cap) records explicit held_why and lets a later
     standalone order release when live < cap"""
     h = Harness(cluster_home, clock, cap=3)
@@ -2062,8 +2091,13 @@ def test_experiment_larger_than_cap_records_held_why_without_starving_standalone
         assert entry["detail"] == "experiment exp-four needs 4 slots (cap = 3)"
     box = inbox(h.state, h.cfg)
     held_by_id = {x["order_id"]: x for x in box["held"]}
+    st_by_id = {x["order_id"]: x["held_why"]
+                for x in cli("status")[1]["projects"]["p"]["clusters"] if x["state"] == "held"}
+    cli_inb = {x["order_id"]: x for x in cli("inbox")[1]["held"]}
     for oid in arms:
-        assert held_by_id[oid]["detail"] == "experiment exp-four needs 4 slots (cap = 3)"
+        for view in (held_by_id[oid], st_by_id[oid], cli_inb[oid]):
+            assert view["reason"] == "cap"
+            assert view["detail"] == "experiment exp-four needs 4 slots (cap = 3)"
     assert box["releases_held"] == {}
 
     # Next tick: only the impossible-cap experiment remains held -> holds[project] records it
@@ -2076,9 +2110,11 @@ def test_experiment_larger_than_cap_records_held_why_without_starving_standalone
 @pytest.mark.parametrize("error", ["state_changed", "invalid_state"])
 def test_experiment_release_handles_already_released_errors_without_aborting(
         cluster_home, clock, sup, conn, tmp_path, error):
+    """2-arm experiment returning state_changed / invalid_state (running) accounts for K=2
+    slots under cap=3, allowing 1 unrelated standalone order to release without exceeding cap"""
     h = Harness(cluster_home, clock, cap=3)
     arms = _push_experiment(conn, tmp_path, "exp-race", ["a", "b"])
-    push_orders(h, tmp_path, "o-after")
+    push_orders(h, tmp_path, "o-after-1", "o-after-2")
 
     def hook(verb, positionals, options):
         if verb == "exp":
@@ -2088,4 +2124,53 @@ def test_experiment_release_handles_already_released_errors_without_aborting(
     h.transport = Wrap(hook)
     h.client().tick()
     assert states(sup, *arms) == ["held", "held"]
-    assert sup.state("o-after") == "starting"
+    assert states(sup, "o-after-1", "o-after-2") == ["starting", "held"]
+
+
+def test_concurrent_manual_exp_release_does_not_exceed_cap(
+        cluster_home, clock, sup, conn, tmp_path):
+    """With cap=3, live=0, and held [3-arm exp, o-1, o-2, o-3], a concurrent manual exp release
+    between status and exp release must NOT release o-1..o-3 (stays at 3 live, never 6)"""
+    from cluster import experiments
+
+    h = Harness(cluster_home, clock, cap=3)
+    arms = _push_experiment(conn, tmp_path, "exp-conc", ["a", "b", "c"])
+    push_orders(h, tmp_path, "o-1", "o-2", "o-3")
+    raced = {"done": False}
+
+    def hook(verb, positionals, options):
+        if verb == "exp" and not raced["done"]:
+            raced["done"] = True
+            experiments.release(conn, "exp-conc", "manual-exp-release")
+        return None  # let InProcessTransport see the real `invalid_state` (`state='running'`)
+
+    h.transport = Wrap(hook)
+    h.client().tick()
+    assert states(sup, *arms) == ["starting", "starting", "starting"]
+    assert states(sup, "o-1", "o-2", "o-3") == ["held", "held", "held"]
+    tick = read_tick(h.state.dir)
+    for oid in arms:
+        assert oid not in tick["held_why"]
+    assert tick["held_why"]["o-1"]["reason"] == "cap"
+
+
+def test_concurrent_manual_exp_cancel_does_not_block_standalone_orders(
+        cluster_home, clock, sup, conn, tmp_path):
+    """Concurrent manual exp cancel (invalid_state with state=cancelled) adds 0 live slots,
+    so subsequent standalone orders release up to cap"""
+    from cluster import experiments
+
+    h = Harness(cluster_home, clock, cap=3)
+    _push_experiment(conn, tmp_path, "exp-canc", ["a", "b", "c"])
+    push_orders(h, tmp_path, "o-1", "o-2", "o-3")
+    raced = {"done": False}
+
+    def hook(verb, positionals, options):
+        if verb == "exp" and not raced["done"]:
+            raced["done"] = True
+            experiments.cancel(conn, "exp-canc", "manual-exp-cancel")
+        return None
+
+    h.transport = Wrap(hook)
+    h.client().tick()
+    assert states(sup, "o-1", "o-2", "o-3") == ["starting", "starting", "starting"]

@@ -249,6 +249,14 @@ class Client:
         if t == "accepted" and oid:
             order = self._order(data, e)
             order["state"] = order["state"] or "held"
+        elif t == "experiment_created":
+            exp_id = e.get("exp_id")
+            if exp_id:
+                for arm_oid in e.get("orders") or ():
+                    order = data["orders"].setdefault(arm_oid, new_order(project))
+                    if order.get("project") is None:
+                        order["project"] = project
+                    order["experiment_id"] = str(exp_id)
         elif t == "question" and e.get("owner") == "client":
             self._intake(data, e, str(e.get("text", "")))
         elif t == "escalated" and e.get("to_owner") == "client":
@@ -711,6 +719,7 @@ class Client:
             return
         holds: dict[str, str] = {}
         released: set[str] = set()
+        raced = False
         exp_held_why: dict[str, dict[str, Any]] = {}
         for project, p in out["projects"].items():
             live = int(p["live_count"])
@@ -778,13 +787,20 @@ class Client:
                     released.update(oids)
                     project_released = True
                 elif res.get("error") in ("state_changed", "invalid_state"):
+                    raced = True
+                    # Unless the experiment itself is proven to be in a non-live terminal
+                    # state (cancelled/decided), assume up to all K arms may now be live so
+                    # later units in this project never exceed `cap`.
+                    if not (res.get("error") == "invalid_state" and not res.get("order_id")
+                            and res.get("state") in NON_LIVE_REFUSAL_STATES):
+                        live += k
                     continue
                 else:
                     self.log(f"exp release {exp_id} in {project} failed: {res.get('error')}")
                     break
             if impossible_holds and not project_released and project not in holds:
                 holds[project] = "; ".join(impossible_holds)
-        if released:  # the status read above predates these releases: read the queue again
+        if released or raced:  # status above predates these transitions: read the queue again
             code, again = self.call("status")
             if again.get("ok"):
                 out = again
@@ -812,6 +828,11 @@ class Client:
         with self.state.transaction() as data:
             for key in MOVED_TO_TICK:  # an older loop's copies: `tick.json` has them now
                 data.pop(key, None)
+            for p in out["projects"].values():
+                for c in p["clusters"]:
+                    exp_id = c.get("experiment_id")
+                    if exp_id and c["order_id"] in data["orders"]:
+                        data["orders"][c["order_id"]]["experiment_id"] = str(exp_id)
             for oid, w in waits.items():  # once per wait: its key is the wait's start
                 on = ", ".join(
                     f"{x.get('order_id')}"
@@ -983,6 +1004,11 @@ def deliver(state: StateFile, call: Call, qid: str, clock: Callable[[], float],
             rec["error"] = out.get("error")
             log(f"answer {qid} not delivered yet: {out.get('error')}")
     return out
+
+
+#: Experiment states in an `exp release` `invalid_state` reply that cannot have added live
+#: orders (when the refusal is at the experiment level, with no arm `order_id`)
+NON_LIVE_REFUSAL_STATES = frozenset({"cancelled", "decided"})
 
 
 def _ready_slots(clusters: Sequence[dict[str, Any]]) -> int:
