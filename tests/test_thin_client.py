@@ -23,7 +23,7 @@ from cluster.thin_client.client import Backoff, Client
 from cluster.thin_client.judge import AskUser
 from cluster.thin_client.notify import DefaultNotifier
 from cluster.thin_client.state import StateFile, read_tick
-from cluster.thin_client.transport import GhCli, InProcessTransport
+from cluster.thin_client.transport import GhCli, InProcessTransport, Transport
 
 REPO = "acme/app"
 EXAMPLES = Path(__file__).parent.parent / "examples" / "orders"
@@ -152,7 +152,7 @@ class Harness:
         self.out = io.StringIO()
         self.log = io.StringIO()
         self.state = StateFile(home / "client")
-        self.transport = InProcessTransport()
+        self.transport: Transport = InProcessTransport()
 
     def client(self, **kw: Any) -> Client:
         """A fresh client process over the same state directory"""
@@ -1938,10 +1938,11 @@ def test_a_start_refused_for_good_tells_the_client_the_rule_and_that_it_is_final
 
 
 def _push_experiment(conn, tmp_path: Path, exp_id: str, arm_names: list[str],
-                     *, project: str = "p") -> list[str]:
+                     *, project: str = "p",
+                     depends_on: list[str] | None = None) -> list[str]:
     from cluster import experiments, expfile
 
-    raw = {
+    raw: dict[str, Any] = {
         "exp_id": exp_id,
         "kind": "work_order",
         "project": project,
@@ -1952,6 +1953,8 @@ def _push_experiment(conn, tmp_path: Path, exp_id: str, arm_names: list[str],
         "ci_checks": ["ci"],
         "arms": {name: {"description": f"arm {name}"} for name in arm_names},
     }
+    if depends_on:
+        raw["depends_on"] = list(depends_on)
     spec = expfile.parse(raw, tmp_path)
     out = experiments.push(conn, spec, base_sha="a" * 40)
     assert out["ok"] and out["state"] == "held", out
@@ -2174,3 +2177,52 @@ def test_concurrent_manual_exp_cancel_does_not_block_standalone_orders(
     h.transport = Wrap(hook)
     h.client().tick()
     assert states(sup, "o-1", "o-2", "o-3") == ["starting", "starting", "starting"]
+
+
+def test_experiment_held_why_preserves_depends_on_and_fresher_reread_status(
+        cluster_home, clock, sup, conn, tmp_path):
+    """Client.release() must not overwrite fresher status held_why (depends_on_unmet detail
+    or a state change to max_ready between status reads) with stale pre-transition entries"""
+    # Part 1: depends_on_unmet suffix preserved in tick.json and client inbox
+    h = Harness(cluster_home, clock, cap=3, max_ready=2)
+    push_orders(h, tmp_path, "o-dep", "o-2")
+    c = h.client()
+    c.tick()
+    sup.start("o-dep")
+    sup.start("o-2")
+    arms = _push_experiment(conn, tmp_path, "exp-dep", ["a", "b"], depends_on=["o-dep"])
+    c.tick()
+    tick = read_tick(h.state.dir)
+    held_by_id = {x["order_id"]: x for x in inbox(h.state, h.cfg)["held"]}
+    for oid in arms:
+        assert tick["held_why"][oid]["depends_on_unmet"] == ["o-dep"]
+        assert "depends_on not merged yet: o-dep" in tick["held_why"][oid]["detail"]
+        assert "experiment exp-dep waits for 2 free slots (2/3 live)" in (
+            tick["held_why"][oid]["detail"])
+        assert "depends_on not merged yet: o-dep" in held_by_id[oid]["detail"]
+
+    # Part 2: fresher re-read status (max_ready hit after standalone release) is not clobbered
+    h2 = Harness(cluster_home, clock, cap=3, max_ready=1)
+    sup.move("o-2", "running", "failed", reason="lead_lost")
+    sup.move("o-dep", "running", "failed", reason="lead_lost")
+    for oid in arms:
+        sup.move(oid, "held", "cancelled", reason="cancel")
+    arms4 = _push_experiment(conn, tmp_path, "exp-fresh", ["a", "b", "c", "d"])
+    push_orders(h2, tmp_path, "o-solo")
+    status_calls = {"n": 0}
+
+    def hook(verb, positionals, options):
+        if verb == "status":
+            status_calls["n"] += 1
+            if status_calls["n"] == 2:
+                # Between status #1 (where o-solo released) and status #2, o-solo became ready
+                sup.start("o-solo")
+                sup.ready("o-solo", 99, f"https://github.example/{REPO}/pull/99")
+        return None
+
+    h2.transport = Wrap(hook)
+    h2.client().tick()
+    tick2 = read_tick(h2.state.dir)
+    for oid in arms4:
+        assert tick2["held_why"][oid]["reason"] == "max_ready"
+        assert tick2["held_why"][oid]["ready_for_main"] == 1

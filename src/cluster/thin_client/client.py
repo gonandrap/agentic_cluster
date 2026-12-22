@@ -815,7 +815,22 @@ class Client:
             if oid in released or oid not in still_held:
                 continue
             base = held_why.get(oid)
-            held_why[oid] = {**base, **entry} if base is not None else entry
+            if base is None:
+                held_why[oid] = entry
+            elif base.get("experiment_id") or base.get("reason") == "max_ready":
+                # `status` already computed fresher experiment-aware (or `max_ready`) `held_why`,
+                # including any `depends_on_unmet` detail: never overwrite it with pre-transition
+                # client state.
+                held_why[oid] = {**entry, **base}
+            else:
+                merged = {**base, **entry}
+                deps = base.get("depends_on_unmet") or []
+                if deps:
+                    merged["detail"] = (
+                        f"{merged['detail']}; depends_on not merged yet:"
+                        f" {', '.join(deps)} (its PR to main waits for them)"
+                    )
+                held_why[oid] = merged
         now = self.clock()
 
         def waited(w: dict[str, Any]) -> float:  # paused time is not waiting on others
