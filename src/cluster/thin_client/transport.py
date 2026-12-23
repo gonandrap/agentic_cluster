@@ -7,6 +7,8 @@ and write is a `cluster <verb> --json` call and its one printed object (design 2
 Every verb's argv is built by `command`: options as `--name=value` (so a value starting with a
 dash stays a value; True is the bare flag `--name`, False and None leave it out), then `--json`,
 then `--`, then the positionals (so an answer such as `--json` or `-h` is text, never an option).
+A verb with subcommands (`exp`) reads the subcommand before anything else: its first positional
+goes right after the verb (`exp release --command-id=<id> --json -- <exp_id>`).
 """
 
 import contextlib
@@ -23,6 +25,9 @@ from .. import CONTRACT
 
 Options = Sequence[tuple[str, str | int | bool | None]]
 
+#: Verbs whose first positional is a subcommand, read before any option
+SUBCOMMAND_VERBS = frozenset({"exp"})
+
 
 class ContractMismatch(Exception):
     """The cluster speaks another contract (or its store is newer than its code): stop"""
@@ -31,8 +36,11 @@ class ContractMismatch(Exception):
 def command(verb: str, positionals: Sequence[str] = (), options: Options = ()) -> list[str]:
     opts = [f"--{name}" if value is True else f"--{name}={value}"
             for name, value in options if value is not None and value is not False]
+    head = [verb]
+    if verb in SUBCOMMAND_VERBS:
+        head, positionals = [verb, *positionals[:1]], positionals[1:]
     # argparse refuses a bare trailing `--` when the verb takes no positionals
-    return [verb, *opts, "--json", *(["--", *positionals] if positionals else [])]
+    return [*head, *opts, "--json", *(["--", *positionals] if positionals else [])]
 
 
 def check_contract(out: dict[str, Any]) -> None:

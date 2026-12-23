@@ -11,6 +11,20 @@ renames that section; nothing else is written at release time.
 
 ## [Unreleased]
 
+### Added
+
+- `cluster exp summary [--since <window>] [--project <p>] [--json | --markdown]`: win rates and
+  medians per profile and harness, across experiments.
+- `cluster exp judge --permutations <k>` (1 to 10): k blind passes under different label orders,
+  with a consensus and a position-bias flag. It costs about k times one pass.
+- `local_tests` in experiment spec files: runs every arm's `test_cmd` on the supervisor's machine.
+
+### Changed
+
+- The client loop releases an experiment's held arms all together or not at all. One with more
+  arms than `cap` is never released by the loop: raise `cap` or run `cluster exp release`.
+- An experiment's ready arms count as one PR toward `max_ready`.
+
 ## [0.2.0] - 2026-12-19
 
 The first tagged release: everything built since the v0 design.

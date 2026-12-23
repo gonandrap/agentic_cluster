@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from cluster import db, experiments, expfile, harness, machines, orders, schema
+from cluster import db, experiments, expfile, harness, machines, orders, queue, schema
 from cluster.cli import main
 from cluster.errors import VerbError
 
@@ -227,6 +227,78 @@ avenv = "my-env@1"
     msg = str(exc_info2.value)
     assert msg.startswith("avenv input is not available yet")
     assert "both avenv and bundle" in msg
+
+
+# -- local_tests (opt every arm into local test proof)
+
+
+def test_local_tests_reaches_every_arm_through_exp_push(tmp_path, cli, conn):
+    on = _write_spec(tmp_path, _minimal_toml(
+        extra_top='exp_id = "exp-local"\nlocal_tests = true'), name="on.toml")
+    assert expfile.load(on).local_tests is True
+    code, res = cli("exp", "push", str(on), "--base-sha", SHA1)
+    assert code == 0, res
+    assert res["local_tests"] is True
+    assert len(res["arms"]) == 2
+    assert all(queue.local_tests(conn, a["order_id"]) is True for a in res["arms"])
+    # a replay of the same spec answers the same
+    code, again = cli("exp", "push", str(on), "--base-sha", SHA1)
+    assert code == 0 and again["duplicate"] is True and again["local_tests"] is True
+
+    off = _write_spec(tmp_path, _minimal_toml(extra_top='exp_id = "exp-ci"'), name="off.toml")
+    code, res = cli("exp", "push", str(off), "--base-sha", SHA1)
+    assert code == 0 and res["local_tests"] is False
+    assert not any(queue.local_tests(conn, a["order_id"]) for a in res["arms"])
+
+
+def test_local_tests_is_written_in_the_push_transaction(tmp_path, conn, monkeypatch):
+    spec = expfile.load(_write_spec(tmp_path, _minimal_toml(
+        extra_top='exp_id = "exp-crash"\nlocal_tests = true')))
+    real_append = experiments.events.append
+
+    def crash(c, type_, **kw):
+        if type_ == "experiment_created":  # after both arm orders are inserted
+            assert queue.local_tests(c, "exp-crash--baseline")
+            raise RuntimeError("crash")
+        return real_append(c, type_, **kw)
+
+    monkeypatch.setattr(experiments.events, "append", crash)
+    with pytest.raises(RuntimeError, match="crash"):
+        experiments.push(conn, spec, base_sha=SHA1)
+    assert conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0] == 0
+    assert conn.execute(
+        "SELECT COUNT(*) FROM meta WHERE key LIKE 'queue/%/local_tests'").fetchone()[0] == 0
+
+
+def _raw_spec(**extra):
+    return {
+        "kind": "feature", "project": "demo", "repo": "owner/demo", "default_branch": "main",
+        "title": "Local", "brief": "x", "arms": {"a": {}, "b": {}}, **extra,
+    }
+
+
+@pytest.mark.parametrize(("extra", "text"), [
+    ({"local_tests": True}, "local_tests requires test_cmd"),
+    ({"local_tests": True, "ci_checks": ["ci/test"]}, "local_tests requires test_cmd"),
+    ({"local_tests": True, "test_cmd": "  "}, "local_tests requires test_cmd"),
+    ({"local_tests": "yes", "test_cmd": "pytest"}, "local_tests must be true or false"),
+    ({"local_tests": 1, "test_cmd": "pytest"}, "local_tests must be true or false"),
+    ({"local_tests": None, "test_cmd": "pytest"}, "local_tests must be true or false"),
+])
+def test_local_tests_refusals(tmp_path, extra, text):
+    with pytest.raises(expfile.ExpFileError) as exc:
+        expfile.parse(_raw_spec(**extra), tmp_path)
+    assert str(exc.value) == text
+
+
+def test_local_tests_is_hashed_only_when_true(tmp_path):
+    def spec_hash(**extra):
+        return expfile.parse(_raw_spec(test_cmd="pytest", **extra), tmp_path).spec_hash
+
+    # the hash this spec had before `local_tests` existed
+    assert spec_hash() == "3bd416000ad8f91b187ae6d63bcd78625f1e4b8cf31b3dc269691f46509c59e8"
+    assert spec_hash(local_tests=False) == spec_hash()
+    assert spec_hash(local_tests=True) != spec_hash()
 
 
 # -- harness snapshotting & bundle_hash determinism
@@ -557,6 +629,45 @@ def test_exp_judge_hook_dispatches_and_handles_missing_module(capsys, cli, monke
     assert code == 1
     assert res["ok"] is False
     assert "not implemented" in res["detail"]
+
+
+def test_exp_summary_cli_json_text_markdown_and_refusals(tmp_path, cli, capsys):
+    spec_path = _write_spec(tmp_path, _minimal_toml(extra_top='exp_id = "exp-sum"'))
+    assert cli("exp", "push", str(spec_path), "--base-sha", SHA1)[0] == 0
+
+    code, res = cli("exp", "summary", "--since", "7d", "--project", "demo")
+    assert code == 0, res
+    assert (res["since"], res["project"]) == ("7d", "demo")
+    assert res["since_ts"] == pytest.approx(res["as_of"] - 7 * 86400)
+    assert res["totals"]["experiments_held"] == 1
+    assert [p["signature"] for p in res["profiles"]] == [
+        "claude/sonnet/high | default@1 | sub:none",
+        "claude/sonnet/high | default@1+sub | sub:worker",
+    ]
+    code, res = cli("exp", "summary", "--project", "other")
+    assert code == 0 and res["profiles"] == [] and res["totals"]["arms_total"] == 0
+
+    capsys.readouterr()
+    assert main(["exp", "summary"]) == 0
+    assert "claude/sonnet/high | default@1 | sub:none" in capsys.readouterr().out
+    assert main(["exp", "summary", "--markdown"]) == 0
+    assert "| claude/sonnet/high \\| default@1 \\| sub:none | 1 |" in capsys.readouterr().out
+
+    code, res = cli("exp", "summary", "--markdown")
+    assert (code, res["error"]) == (2, "bad_args")
+    assert res["detail"] == "give --json or --markdown, not both"
+    for bad in (["--since", "foo"], ["--since", ""], ["--since=-5d"], ["--since", "-5d"],
+                ["--since", "9" * 5000 + "d"]):
+        code, res = cli("exp", "summary", *bad)
+        assert (code, res["error"]) == (2, "bad_args") and res["detail"]
+
+
+def test_exp_usage_lists_summary_and_permutations(capsys):
+    assert main(["exp", "--help"]) == 0
+    out = capsys.readouterr().out
+    assert "  summary [--since <window>] [--project <p>] [--json | --markdown]" in out
+    judge_line = next(line for line in out.splitlines() if line.startswith("  judge "))
+    assert "[--permutations <k>]" in judge_line
 
 
 def test_orders_module_machines_unchanged():

@@ -2,13 +2,14 @@
 order, `answer --project`, and status saying why an order is paused or held"""
 
 import json
+import sqlite3
 import time
 
 import pytest
 import rows
 import verbworld as w
 
-from cluster import adapter, db
+from cluster import adapter, db, schema, whyheld
 from cluster import commands_apply as capply
 from cluster import queuestate as qs
 from cluster.orders import order_row
@@ -356,3 +357,129 @@ def test_inbox_says_the_client_loop_looks_down(cli, conn, cluster_home):
     assert not box["client_loop"]["down"] and "loop_down" not in box
     assert "down" not in box["held"][0]["detail"]
     assert cli("inbox", "--project", "other")[1]["held"] == []
+
+
+# -- 6. held experiment arms, explained by the rules the loop releases by
+
+
+def in_experiment(conn, exp_id, *oids):
+    with db.write(conn):
+        for oid in oids:
+            conn.execute("UPDATE orders SET experiment_id = ? WHERE order_id = ?", (exp_id, oid))
+
+
+def why_held(cli):
+    """Each held order's (reason, detail); `status` and `inbox` agree"""
+    out = {c["order_id"]: c["held_why"] for c in cli("status")[1]["projects"]["p"]["clusters"]
+           if c["state"] == "held"}
+    for row in cli("inbox")[1]["held"]:
+        assert {k: row[k] for k in out[row["order_id"]]} == out[row["order_id"]]
+    return {oid: (w["reason"], w["detail"]) for oid, w in out.items()}
+
+
+def test_ready_arms_count_once_against_max_ready(cli, conn, cluster_home):
+    (cluster_home / "client.toml").write_text("cap = 3\nmax_ready = 2\n")
+    client_ticked(cluster_home, time.time())
+    for oid in ("a", "b", "c", "s-1", "s-2"):
+        ok_push(cli, oid)
+    in_experiment(conn, "exp-1", "a", "b", "c")
+    for oid in ("a", "b", "c"):
+        set_state(conn, oid, "ready_for_main")
+    assert why_held(cli)["s-2"][0] == "release_pending"
+    assert held_of(cli, "s-2")["ready_for_main"] == 1
+    set_state(conn, "s-1", "ready_for_main")
+    assert why_held(cli)["s-2"][0] == "max_ready"
+    assert held_of(cli, "s-2")["ready_for_main"] == 2
+
+
+def test_a_held_arm_explains_its_whole_experiment(cli, conn, cluster_home):
+    (cluster_home / "client.toml").write_text("cap = 3\nmax_ready = 0\n")
+    client_ticked(cluster_home, time.time())
+    for oid in ("l-1", "l-2", "a", "b", "s-1"):
+        ok_push(cli, oid)
+    in_experiment(conn, "exp-1", "a", "b")
+    set_state(conn, "l-1", "running")
+    set_state(conn, "l-2", "running")
+    waits = ("cap", "experiment exp-1 waits for 2 free slots (2/3 live)")
+    assert why_held(cli) == {
+        "a": waits, "b": waits,
+        "s-1": ("cap", "project cap reached: 2 live of cap 3, 2 held ahead of it")}
+    set_state(conn, "l-2", "merged")  # both fit: neither arm claims to wait
+    why = why_held(cli)
+    assert [why[o][0] for o in ("a", "b", "s-1")] == ["release_pending"] * 2 + ["cap"]
+    set_state(conn, "l-2", "held")  # goes first and takes one of the two free slots
+    ahead = ("cap", "experiment exp-1 waits for 2 free slots (1/3 live), 1 held ahead of it")
+    why = why_held(cli)
+    assert why["l-2"][0] == "release_pending" and why["a"] == why["b"] == ahead
+
+
+def test_an_experiment_wider_than_the_cap_takes_no_slot_from_those_behind(cli, conn,
+                                                                          cluster_home):
+    (cluster_home / "client.toml").write_text("cap = 3\nmax_ready = 0\n")
+    client_ticked(cluster_home, time.time())
+    for oid in ("a", "b", "c", "d", "s-1"):
+        ok_push(cli, oid)
+    in_experiment(conn, "exp-1", "a", "b", "c", "d")
+    why = why_held(cli)
+    assert why.pop("s-1")[0] == "release_pending"
+    assert why == {o: ("cap", "experiment exp-1 needs 4 slots (cap = 3)") for o in "abcd"}
+
+
+def test_an_arm_names_exp_release_when_no_loop_has_run(cli, conn):
+    ok_push(cli, "a")
+    ok_push(cli, "b")
+    in_experiment(conn, "exp-1", "a", "b")
+    assert why_held(cli)["a"] == ("release_pending", "under the cap; no client loop has run on"
+                                  " this home: release with `cluster exp release exp-1`")
+
+
+@pytest.mark.parametrize("loop_ran", [True, False])
+def test_an_arm_whose_experiment_can_never_be_released_says_so(cli, conn, cluster_home, tmp_path,
+                                                               loop_ran):
+    """Review of PR 216: `status` said "the loop releases it at its next tick" for ever"""
+    (cluster_home / "client.toml").write_text("cap = 3\nmax_ready = 1\n")
+    if loop_ran:
+        client_ticked(cluster_home, time.time())
+    spec = tmp_path / "exp.json"
+    spec.write_text(json.dumps({
+        "exp_id": "exp-1", "kind": "feature", "project": "p", "repo": "acme/app",
+        "default_branch": "main", "title": "t", "brief": "b", "ci_checks": ["ci"],
+        "arms": {n: {"harness_label": n} for n in ("one", "two", "three")}}))
+    code, out = cli("exp", "push", str(spec), "--base-sha", "a" * 40)
+    assert code == 0, out
+    arms = cli("status")[1]["projects"]["p"]["held"]
+    ok_push(cli, "s-1")
+    assert "stranded" not in held_of(cli, arms[0]) and "stranded" not in held_of(cli, "s-1")
+    set_state(conn, arms[1], "cancelled")
+    why = why_held(cli)
+    for oid in (arms[0], arms[2]):
+        assert held_of(cli, oid)["stranded"] is True
+        assert why[oid] == ("release_pending", (
+            "experiment exp-1 can no longer start all its arms together (arm two is cancelled):"
+            f" the client loop never releases it; `cluster release {oid}` starts this arm alone,"
+            f" `cluster cancel {oid}` ends it"))
+    assert cli("exp", "release", "exp-1", "--command-id", "c-1")[1]["error"] == "invalid_state"
+    # they take no slot from the order behind them
+    assert why["s-1"][0] == "release_pending" and "stranded" not in held_of(cli, "s-1")
+    set_state(conn, "s-1", "ready_for_main")  # `max_ready` is not what holds them
+    assert "can no longer start" in why_held(cli)[arms[0]][1]
+    assert cli("release", arms[0], "--command-id", "c-2")[0] == 0  # what it says to run works
+
+
+def test_project_held_on_a_store_from_before_experiments(conn, cluster_home):
+    v4 = sqlite3.connect(":memory:", isolation_level=None)
+    v4.row_factory = sqlite3.Row
+    for ver in (1, 2, 3, 4):
+        for stmt in schema.MIGRATIONS[ver]:
+            v4.execute(stmt)
+    (cluster_home / "client.toml").write_text("cap = 2\nmax_ready = 3\n")
+    for store in (v4, conn):
+        for oid, state in (("r-1", "ready_for_main"), ("r-2", "ready_for_main"),
+                           ("l-1", "running"), ("o-1", "held"), ("o-2", "held")):
+            rows.order(store, oid, state)
+    old = whyheld.project_held(v4, "p")
+    assert old == whyheld.project_held(conn, "p")  # as orders outside any experiment today
+    assert [(w["reason"], w["ready_for_main"]) for w in old.values()] == [
+        ("release_pending", 2), ("cap", 2)]
+    assert old["o-2"]["detail"] == "project cap reached: 1 live of cap 2, 1 held ahead of it"
+    v4.close()

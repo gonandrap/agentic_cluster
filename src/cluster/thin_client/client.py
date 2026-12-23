@@ -18,7 +18,10 @@ Each tick, in order:
    only: the cluster mails it to the lead as additional guidance. The client never merges.
 7. Remind about questions still unanswered after `remind_minutes`.
 8. Per project, while `live_count < cap` and fewer than `max_ready` PRs to the default branch
-   await the user's merge, release the oldest `held` order (FIFO). From the same `status`:
+   await the user's merge, release the oldest `held` order (FIFO). An experiment's held arms
+   are one unit (`release_units`): released together by `exp release` once all of them fit
+   under the cap, never one by one; its ready arms count once against `max_ready`. From the
+   same `status`:
    orders held at `finishing` by another order for `wait_minutes` or longer are kept for
    `client inbox` (`waiting`) and noticed once per wait (`[waiting ...]`).
 9. At most every `poll_seconds`, read the client-side project lead's transcripts into usage
@@ -41,7 +44,7 @@ from urllib.parse import urlparse
 
 from .. import CONTRACT
 from . import config as config_mod
-from . import leadcost, notify
+from . import leadcost, notify, release_units
 from .judge import Judge, Question
 from .state import MOVED_TO_TICK, StateFile, TickFile, enqueue_learning, enqueue_notice
 from .transport import ContractMismatch, Gh, Options, Transport, check_contract
@@ -702,22 +705,63 @@ class Client:
         """Release under the cap; then record why each order still held waits (`held_why`,
         from `status`) and this tick's time (`last_tick`, for `client inbox` and `cluster
         inbox` to tell a loop that is down) in `tick.json`; `state.json` only gets the
-        `[waiting ...]` notices, once per wait"""
+        `[waiting ...]` notices, once per wait. An experiment's held arms start all together
+        or not at all: one that can never fit (`too_wide`) or never be released again
+        (`stranded` in `status`'s `held_why`: an arm already left `held`) is passed over, one
+        that waits for free slots stops the scan, so nothing behind it takes them"""
         code, out = self.call("status")
         if not out.get("ok"):
             self.log(f"status failed ({code}): {out.get('error')}")
             return
         holds: dict[str, str] = {}
         released: set[str] = set()
+        exp_waits: dict[str, str] = {}  # held arm -> why its experiment was not released
         for project, p in out["projects"].items():
             live = int(p["live_count"])
-            ready = sum(1 for c in p["clusters"] if c["state"] == "ready_for_main")
+            ready = release_units.ready_slots(c.get("experiment_id") for c in p["clusters"]
+                                              if c["state"] == "ready_for_main")
             if p["held"] and self.cfg.max_ready and ready >= self.cfg.max_ready:
                 holds[project] = (f"{ready} PRs to the default branch await your merge"
                                   f" (max_ready = {self.cfg.max_ready}); {len(p['held'])}"
                                   " held until you merge or close one")
                 continue
-            for oid in p["held"]:
+            exp_of = {c["order_id"]: c.get("experiment_id") for c in p["clusters"]}
+            stranded = {c["order_id"] for c in p["clusters"]
+                        if (c.get("held_why") or {}).get("stranded")}
+            wide: list[str] = []
+            before = len(released)
+            for unit in release_units.units((oid, exp_of.get(oid)) for oid in p["held"]):
+                if unit.exp_id is not None:
+                    exp_id, arms = unit.exp_id, unit.order_ids
+                    if stranded & set(arms):  # before the slot check: it needs no slots
+                        continue
+                    if len(arms) > self.cfg.cap:
+                        wide.append(release_units.too_wide(exp_id, len(arms), self.cfg.cap))
+                        exp_waits.update(dict.fromkeys(arms, wide[-1]))
+                        continue
+                    if live + len(arms) > self.cfg.cap:
+                        exp_waits.update(dict.fromkeys(arms, release_units.waits(
+                            exp_id, len(arms), live, self.cfg.cap)))
+                        break
+                    code, res = self.call("exp", ["release", exp_id],
+                                          [("command-id", f"client-exp-release-{exp_id}")])
+                    if res.get("ok"):
+                        live += len(arms)
+                        released.update(arms)
+                    elif res.get("error") == "invalid_state":
+                        cur = res.get("state")
+                        if res.get("order_id") is None and cur in ("running", "judging"):
+                            live += len(arms)
+                        elif res.get("order_id") is not None and cur in (
+                            "starting", "running", "finishing", "paused",
+                        ):
+                            live += 1
+                    elif res.get("error") != "state_changed":
+                        self.log(f"exp release {exp_id} in {project} failed:"
+                                 f" {res.get('error')}")
+                        break
+                    continue
+                [oid] = unit.order_ids
                 if live >= self.cfg.cap:
                     break
                 code, res = self.call("release", [oid],
@@ -730,6 +774,8 @@ class Client:
                 else:
                     self.log(f"release {oid} in {project} failed: {res.get('error')}")
                     break
+            if wide and len(released) == before:
+                holds[project] = "; ".join(wide)
         if released:  # the status read above predates these releases: read the queue again
             code, again = self.call("status")
             if again.get("ok"):
@@ -738,6 +784,13 @@ class Client:
                     for project, p in out["projects"].items() for c in p["clusters"]
                     if c.get("state") == "held" and c.get("held_why")
                     and c["order_id"] not in released}
+        for oid, why in exp_waits.items():  # this tick's decision, over what `status` says
+            if oid in held_why:
+                note = release_units.unmet_note(held_why[oid].get("depends_on_unmet") or [])
+                held_why[oid].update(reason="cap", detail=why + note)
+        ready_exps = {c["order_id"]: c["experiment_id"]
+                      for p in out["projects"].values() for c in p["clusters"]
+                      if c["state"] == "ready_for_main" and c.get("experiment_id")}
         now = self.clock()
 
         def waited(w: dict[str, Any]) -> float:  # paused time is not waiting on others
@@ -760,7 +813,7 @@ class Client:
                                f" branch has waited {int(waited(w) // 60)} min"
                                f" on {on}: {w.get('detail')}", oid, w["project"])
         self.tick_file.update(holds=holds, held_why=held_why, waiting=waits,
-                              last_tick=self.clock())
+                              ready_experiments=ready_exps, last_tick=self.clock())
 
     # -- 9. the client-side lead's usage
 
