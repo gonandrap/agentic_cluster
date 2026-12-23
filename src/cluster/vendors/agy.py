@@ -46,7 +46,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .. import harness, resources, roster
+from .. import harness, roster
 from ..harness import (  # noqa: F401 - re-exported for callers/tests
     MORE_TMP_ROOTS,
     _under_any,
@@ -373,6 +373,8 @@ def remove_holder(d: Path) -> bool:
 def _spawn(d: Path, launch: Mapping[str, Any], env: Mapping[str, str]) -> None:
     """`cluster agy-holder <dir>`, detached in its own session; the holder takes its lock or
     exits (another holder runs)"""
+    from .. import resources
+
     if shutil.which(CLI, path=env.get("PATH")) is None:
         raise HolderError("cli_missing", "agy is not on PATH")
     (d / "stop").unlink(missing_ok=True)

@@ -46,8 +46,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .. import resources
-
 START_WAIT_S = 120.0
 STOP_GRACE_S = 20.0
 #: Gate 2's guard decision has the hook's deadline: past it, declined
@@ -591,6 +589,8 @@ def _spawn(d: Path, launch: Mapping[str, Any], env: Mapping[str, str], *, cli: s
            verb: str) -> None:
     """`cluster <verb> <dir>`, detached in its own session; the holder takes its lock or exits
     (another holder runs)"""
+    from .. import resources
+
     if shutil.which(cli, path=env.get("PATH")) is None:
         raise HolderError("cli_missing", f"{cli} is not on PATH")
     (d / "stop").unlink(missing_ok=True)
