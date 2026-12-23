@@ -241,12 +241,43 @@ def status(conn: sqlite3.Connection, project: str | None = None,
         return _status(conn, project, order_id, include_local_tests=(order_id is not None))
 
 
+def _scrub_resource_reason(reason: Any, root: Path, config_path: Any) -> Any:
+    """Replace host filesystem paths to `resources.toml` or `CLUSTER_HOME` in `reason` so
+    neither `status` nor `/api/status` leaks host paths."""
+    if not isinstance(reason, str) or not reason:
+        return reason
+    text = reason
+    cfg_candidates: list[str] = []
+    if isinstance(config_path, str) and config_path:
+        cfg_candidates.append(config_path)
+    raw_cfg = str(root / resources.FILE)
+    if raw_cfg not in cfg_candidates:
+        cfg_candidates.append(raw_cfg)
+    for c in cfg_candidates:
+        text = text.replace(c, resources.FILE)
+    home_candidates: list[str] = []
+    for p in (root, root.resolve()):
+        s = str(p).rstrip("/")
+        if s and s not in home_candidates:
+            home_candidates.append(s)
+    if isinstance(config_path, str) and config_path:
+        parent = str(Path(config_path).parent).rstrip("/")
+        if parent and parent not in home_candidates:
+            home_candidates.append(parent)
+    for h in sorted(home_candidates, key=len, reverse=True):
+        text = text.replace(h, "$CLUSTER_HOME")
+    return text
+
+
 def _resources(root: Path) -> dict[str, Any]:
-    """Read-only per-home resource status for `status` and the UI: omits `config_path` so
-    neither `status` nor `/api/status` exposes host filesystem paths."""
+    """Read-only per-home resource status for `status` and the UI: omits `config_path` and
+    scrubs host paths from `reason` so neither `status` nor `/api/status` exposes host
+    filesystem paths."""
     info = resources.inspect(root)
-    return {k: info[k] for k in ("configured", "status", "enforced", "backend", "slice",
-                                 "limits", "reason")}
+    out = {k: info[k] for k in ("configured", "status", "enforced", "backend", "slice",
+                                "limits", "reason")}
+    out["reason"] = _scrub_resource_reason(out["reason"], root, info.get("config_path"))
+    return out
 
 
 def _status(conn: sqlite3.Connection, project: str | None,

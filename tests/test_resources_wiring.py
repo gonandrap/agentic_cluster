@@ -177,6 +177,40 @@ def test_status_resources_invalid_config(cli, conn, cluster_home):
     assert res["reason"] is not None and "tasks_max" in res["reason"]
 
 
+def test_status_and_snapshot_scrub_host_paths_from_invalid_resource_reason(
+    cli, conn, cluster_home
+):
+    host_markers = {str(cluster_home), str(cluster_home.resolve())}
+
+    # Case 1: malformed TOML syntax (unclosed string)
+    _write_limits(cluster_home, 'memory_max = "8G\n')
+    code, out = cli("status")
+    assert code == 0, out
+    res = out["resources"]
+    assert res["status"] == resources.STATUS_INVALID
+    assert "config_path" not in res
+    assert res["reason"] is not None and res["reason"].startswith("resources.toml:")
+    snap = snapshot.snapshot(conn, time.time(), cluster_home)
+    assert snap["resources"] == res
+    for payload in (json.dumps(out), json.dumps(snap)):
+        for marker in host_markers:
+            assert marker not in payload
+
+    # Case 2: unreadable resources.toml (directory triggers OSError containing full path twice)
+    resources.path(cluster_home).unlink()
+    resources.path(cluster_home).mkdir()
+    code2, out2 = cli("status")
+    assert code2 == 0, out2
+    res2 = out2["resources"]
+    assert res2["status"] == resources.STATUS_INVALID
+    assert res2["reason"] is not None and "resources.toml" in res2["reason"]
+    snap2 = snapshot.snapshot(conn, time.time(), cluster_home)
+    assert snap2["resources"] == res2
+    for payload in (json.dumps(out2), json.dumps(snap2)):
+        for marker in host_markers:
+            assert marker not in payload
+
+
 # ---------------------------------------------------------------------------
 # 2. cluster doctor and doctor.render
 # ---------------------------------------------------------------------------
