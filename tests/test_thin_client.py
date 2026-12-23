@@ -2146,3 +2146,38 @@ def test_a_subcommand_goes_before_the_options_on_every_transport(h, sup, tmp_pat
     assert (code, out["ok"]) == (0, True) and states(sup, "a", "b") == ["starting"] * 2
     code, out = InProcessTransport().call("exp", ["release", "exp-1"], options)  # a replay
     assert (code, out["ok"]) == (0, True)
+
+
+def test_manual_exp_release_after_status_still_enforces_cap(h, sup, tmp_path, conn):
+    """If an experiment is released manually after `status`, cap accounting charges its arms."""
+    push_arms(h, tmp_path, conn, "exp-1", "a", "b", "c")
+    push_orders(h, tmp_path, "s-1")
+
+    def release_manually(verb, positionals, options):
+        if verb == "exp":
+            with db.write(conn):
+                conn.execute("UPDATE experiments SET state = 'running' WHERE exp_id = 'exp-1'")
+            put_state(conn, "starting", "a", "b", "c")
+
+    h.transport = Wrap(release_manually)
+    h.client().tick()
+    assert states(sup, "a", "b", "c", "s-1") == ["starting", "starting", "starting", "held"]
+    assert release_calls(h) == [["exp", "release", "exp-1"]]
+
+
+def test_manual_single_arm_release_after_status_charges_one_slot(cluster_home, clock, sup,
+                                                                 tmp_path, conn):
+    h = Harness(cluster_home, clock, cap=2)
+    push_orders(h, tmp_path, "l-1")
+    put_state(conn, "running", "l-1")
+    push_arms(h, tmp_path, conn, "exp-1", "a")
+    push_orders(h, tmp_path, "s-1")
+
+    def release_one(verb, positionals, options):
+        if verb == "exp":
+            put_state(conn, "starting", "a")
+
+    h.transport = Wrap(release_one)
+    h.client().tick()
+    assert states(sup, "a", "s-1") == ["starting", "held"]
+    assert release_calls(h) == [["exp", "release", "exp-1"]]

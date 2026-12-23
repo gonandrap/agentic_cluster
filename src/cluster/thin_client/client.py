@@ -748,7 +748,15 @@ class Client:
                     if res.get("ok"):
                         live += len(arms)
                         released.update(arms)
-                    elif res.get("error") not in ("state_changed", "invalid_state"):
+                    elif res.get("error") == "invalid_state":
+                        cur = res.get("state")
+                        if res.get("order_id") is None and cur in ("running", "judging"):
+                            live += len(arms)
+                        elif res.get("order_id") is not None and cur in (
+                            "starting", "running", "finishing", "paused",
+                        ):
+                            live += 1
+                    elif res.get("error") != "state_changed":
                         self.log(f"exp release {exp_id} in {project} failed:"
                                  f" {res.get('error')}")
                         break

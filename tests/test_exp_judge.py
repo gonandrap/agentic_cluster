@@ -2248,3 +2248,23 @@ def test_cluster_exp_judge_cli_permutations(conn, tmp_path, cluster_home, monkey
 
     assert main(["exp", "judge", "exp-panel-cli", "--permutations", "2"]) == 0
     assert "judge panel for exp-panel-cli: 2 passes" in capsys.readouterr().out
+
+
+def test_run_judge_rejects_unsafe_judgement_id(conn, tmp_path, cluster_home, monkeypatch):
+    fake, opts = _panel_experiment(conn, tmp_path, cluster_home, monkeypatch, "exp-safe-jid")
+    victim = tmp_path / "victim"
+    (victim / "tree").mkdir(parents=True)
+    sentinel = victim / "tree" / "keep.txt"
+    sentinel.write_text("safe")
+
+    for bad in (str(victim), "../escape", "j/nested", "", ".hidden", "j..bad"):
+        with pytest.raises(VerbError) as exc:
+            exp_judge.run_judge(conn, "exp-safe-jid", judgement_id=bad, **opts)
+        assert exc.value.error == "bad_args", bad
+        with pytest.raises(VerbError) as dir_exc:
+            exp_judge.judge_dir("exp-safe-jid", bad, home=cluster_home)
+        assert dir_exc.value.error == "bad_args", bad
+
+    assert sentinel.read_text() == "safe"
+    assert fake.started == []
+    assert conn.execute("SELECT COUNT(*) FROM experiment_judgements").fetchone()[0] == 0

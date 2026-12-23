@@ -675,7 +675,7 @@ def list_scorecards(conn: sqlite3.Connection, *, project: str | None = None,
 _WINDOW = re.compile(r"([0-9]{1,9})([hdw])")
 _DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _UNIT_S = {"h": 3600, "d": 86400, "w": 7 * 86400}
-MAX_WINDOW_S = 100 * 366 * 86400  # a century: anything longer is a typo, not a window
+MIN_SINCE_TS = datetime(1, 1, 1, tzinfo=UTC).timestamp()
 
 
 def parse_since(raw: str | None, now: float) -> float | None:
@@ -686,8 +686,9 @@ def parse_since(raw: str | None, now: float) -> float | None:
     window = _WINDOW.fullmatch(raw)
     if window is not None:
         seconds = int(window[1]) * _UNIT_S[window[2]]
-        if 0 < seconds <= MAX_WINDOW_S:
-            return now - seconds
+        cutoff = now - seconds
+        if seconds > 0 and cutoff >= MIN_SINCE_TS:
+            return cutoff
     elif _DAY.fullmatch(raw):
         try:
             return datetime.strptime(raw, "%Y-%m-%d").replace(tzinfo=UTC).timestamp()
@@ -695,7 +696,7 @@ def parse_since(raw: str | None, now: float) -> float | None:
             pass
     raise VerbError(
         "bad_args",
-        detail=f"--since must be <n>h, <n>d or <n>w (a positive number, at most 100 years) or"
+        detail=f"--since must be <n>h, <n>d or <n>w (a positive representable window) or"
                f" a date YYYY-MM-DD: {raw[:80]!r}",
     )
 

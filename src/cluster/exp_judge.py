@@ -135,8 +135,21 @@ def _next_label_order(arm_names: Sequence[str], seed: int,
 # -- paths & identity helpers
 
 
+_JUDGEMENT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
+def _validate_judgement_id(judgement_id: Any) -> str:
+    if not isinstance(judgement_id, str) or not _JUDGEMENT_ID.fullmatch(judgement_id):
+        raise VerbError(
+            "bad_args",
+            detail=f"judgement_id must match [A-Za-z0-9][A-Za-z0-9_-]{{0,63}}: {judgement_id!r}",
+        )
+    return judgement_id
+
+
 def judge_dir(exp_id: str, judgement_id: str, home: Path | None = None) -> Path:
-    return layout.home_dir(home) / "experiments" / exp_id / "judge" / judgement_id
+    jid = _validate_judgement_id(judgement_id)
+    return layout.home_dir(home) / "experiments" / exp_id / "judge" / jid
 
 
 def judge_branch(cluster_id: str, exp_id: str, judgement_id: str) -> str:
@@ -1481,6 +1494,8 @@ def run_judge(
         label_map = dict(zip(label_map, label_order, strict=True))
     if judgement_id is None:
         judgement_id = ids.new_id("judgement")
+    else:
+        judgement_id = _validate_judgement_id(judgement_id)
     judge_cid = ids.new_id("cluster")
     session_id = ids.new_id("session")
     start_ts = clock()
