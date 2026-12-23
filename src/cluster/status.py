@@ -18,6 +18,7 @@ from . import (
     machines,
     prices,
     refusals,
+    resources,
     stalls,
     telemetry,
     whyheld,
@@ -240,6 +241,14 @@ def status(conn: sqlite3.Connection, project: str | None = None,
         return _status(conn, project, order_id, include_local_tests=(order_id is not None))
 
 
+def _resources(root: Path) -> dict[str, Any]:
+    """Read-only per-home resource status for `status` and the UI: omits `config_path` so
+    neither `status` nor `/api/status` exposes host filesystem paths."""
+    info = resources.inspect(root)
+    return {k: info[k] for k in ("configured", "status", "enforced", "backend", "slice",
+                                 "limits", "reason")}
+
+
 def _status(conn: sqlite3.Connection, project: str | None,
             order_id: str | None, *, cluster_home: Path | None = None,
             include_local_tests: bool = False) -> dict[str, Any]:
@@ -259,8 +268,10 @@ def _status(conn: sqlite3.Connection, project: str | None,
     as_of = conn.execute("SELECT value FROM meta WHERE key = 'as_of'").fetchone()
     loop = whyheld.client_loop()
     lead = (leadview.client_state(), prices.load())
+    root = home.cluster_home() if cluster_home is None else cluster_home
     return {"ok": True, "contract": CONTRACT,
             "as_of": None if as_of is None else float(as_of[0]),
+            "resources": _resources(root),
             "projects": {p: _project(conn, p, order_id, loop, lead, cluster_home=cluster_home,
                                      include_local_tests=include_local_tests)
                          for p in projects}}
