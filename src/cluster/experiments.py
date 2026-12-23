@@ -8,7 +8,8 @@ Implements Decisions E1, E3, E5, E6, E13, and E15 (`docs/decisions/experiments.m
   transaction, insert experiment + arms + N held orders, optionally `--release` atomically).
 - Mode-S idempotent `release`, `pick` (marks winner, enqueues mode-A cancel for N-1 losers,
   prints copy-pasteable `gh` commands without touching final PRs), and `cancel` (cancels all N).
-- Read-only `status` (v4-safe) and `exp_verb` CLI dispatcher (including lazy `judge` hook).
+- Read-only `status` (v4-safe), `summary` (`exp_report.build_summary`) and `exp_verb` CLI
+  dispatcher (including lazy `judge` hook).
 """
 
 import argparse
@@ -43,7 +44,7 @@ from . import status as status_mod
 from .errors import VerbError
 
 _SHA = re.compile(r"^[0-9a-f]{40}$")
-SUBCOMMANDS = ("push", "release", "status", "report", "judge", "pick", "cancel")
+SUBCOMMANDS = ("push", "release", "status", "report", "summary", "judge", "pick", "cancel")
 
 
 # -- per-arm harness snapshotting & forward-compatible avenv seam (Decision E15)
@@ -241,6 +242,7 @@ def _arm_push_args(spec: expfile.ExperimentSpec, arm: expfile.ArmSpec,
         validation_contract=arm.validation_contract,
         experiment_id=spec.exp_id,
         base_sha=base_sha,
+        local_tests=spec.local_tests,
     )
 
 
@@ -323,6 +325,7 @@ def push(conn: sqlite3.Connection, spec: expfile.ExperimentSpec, *,
                 "base_sha": existing["base_sha"],
                 "state": existing["state"],
                 "arms": [_arm_summary(conn, a) for a in arm_rows],
+                "local_tests": spec.local_tests,
                 "duplicate": True,
             }
 
@@ -423,6 +426,7 @@ def push(conn: sqlite3.Connection, spec: expfile.ExperimentSpec, *,
         "base_sha": resolved_sha,
         "state": "running" if release else "held",
         "arms": arm_results,
+        "local_tests": spec.local_tests,
     }
 
 
@@ -813,8 +817,9 @@ def _usage() -> str:
         "  release <exp_id> --command-id <id> [--json]",
         "  status [<exp_id>] [--project <p>] [--json]",
         "  report <exp_id> [--baseline <arm>] [--json | --markdown]",
+        "  summary [--since <window>] [--project <p>] [--json | --markdown]",
         "  judge <exp_id> [--vendor <v>] [--model <m>] [--effort <e>] [--seed <n>]"
-        " [--timeout <sec>] [--json]",
+        " [--permutations <k>] [--timeout <sec>] [--json]",
         "  pick <exp_id> --arm <name> --command-id <id> [--force] [--json]",
         "  cancel <exp_id> --command-id <id> [--json]",
     ])
@@ -891,6 +896,16 @@ def exp_verb(verb: str, argv: list[str]) -> int:
         p.add_argument("--baseline", help="arm name for delta baseline (default: arm 0)")
         p.add_argument("--markdown", action="store_true", help="render GFM Markdown tables")
         render = exp_report.render_text
+    elif sub == "summary":
+        from . import exp_report
+
+        p = _sub_parser("summary", "win rates and medians per profile + harness signature,"
+                                   " across experiments")
+        p.add_argument("--since", help="only experiments created since: <n>h, <n>d, <n>w or"
+                                       " YYYY-MM-DD (UTC); default: all")
+        p.add_argument("--project")
+        p.add_argument("--markdown", action="store_true", help="render a GFM Markdown table")
+        render = exp_report.render_summary_text
     elif sub == "pick":
         p = _sub_parser("pick", "pick winning arm, cancel losing arms, print gh commands")
         p.add_argument("exp_id")
@@ -913,17 +928,18 @@ def exp_verb(verb: str, argv: list[str]) -> int:
     except SystemExit as exc:  # --help
         return int(exc.code or 0)
 
-    if sub == "report" and ns.markdown and ns.json:
+    if sub in ("report", "summary") and ns.markdown and ns.json:
         boundary.emit(
             {"ok": False, "error": "bad_args", "detail": "give --json or --markdown, not both"},
             True,
         )
         return boundary.BAD_ARGS
 
-    if sub == "report" and ns.markdown:
+    if sub in ("report", "summary") and ns.markdown:
         from . import exp_report
 
-        render = exp_report.render_markdown
+        render = (exp_report.render_markdown if sub == "report"
+                  else exp_report.render_summary_markdown)
 
     def body() -> dict[str, Any]:
         if sub == "push":
@@ -946,6 +962,10 @@ def exp_verb(verb: str, argv: list[str]) -> int:
                 from . import exp_report
 
                 return exp_report.build_scorecard(conn, ns.exp_id, baseline=ns.baseline)
+            if sub == "summary":
+                from . import exp_report
+
+                return exp_report.build_summary(conn, since=ns.since, project=ns.project)
             if sub == "pick":
                 return pick(conn, ns.exp_id, ns.arm, ns.command_id, force=ns.force)
             return cancel(conn, ns.exp_id, ns.command_id)

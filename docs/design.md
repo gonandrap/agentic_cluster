@@ -85,6 +85,7 @@ will). So `pause` then `resume` is accepted at once, and nothing after a pending
 | `send` | `<order_id> <text>` | S | Message to the lead (delivered A); the same delivery mid-round review feedback uses. Step 10. |
 | `feedback` | `<order_id> --kind review\|merged\|closed [--text <t> \| --text-file <path or ->]` | A | `merged`, `closed`: only where the PR to `main` exists (`finishing` after a re-sync, `ready_for_main`); to `merged`, `cancelled` (also detected by polling). `review` (needs text; `--text-file -` reads stdin, not both): in `finishing`/`ready_for_main`, change requests on the `main` PR to the lead, cluster to `running`; in `running` or `paused` (a round in progress), the state is kept and the text is mailed to the lead as additional client feedback (a paused order's lead gets it on resume). Both emit `client_feedback`. |
 | `cancel` / `pause` / `resume` | `<order_id>` | A | See 2.4. `pause` takes any live state: `running` goes to `paused`; `held`, `starting`, `finishing` and `ready_for_main` are held in place (state kept, sessions stopped, nothing started or resumed) until `resume`. The hold (`meta` `supervisor/<id>/hold`) is removed when the order ends (`merged`, `cancelled`, `failed`) and at its cleanup. |
+| `exp` | `push <spec> \| release <exp_id> \| status [<exp_id>] \| report <exp_id> \| summary \| judge <exp_id> \| pick <exp_id> --arm <name> \| cancel <exp_id>` | S; `status`, `report`, `summary` read | N-arm experiments ([decisions/experiments.md](decisions/experiments.md)). `push` creates N `held` orders sharing an `experiment_id`, `release` starts them all together, `pick` and `cancel` record a mode-A `cancel` per arm to end. `judge [--permutations <k>]` runs in the calling process until its k blind passes end. `release`, `pick` and `cancel` need `--command-id`; `push` is keyed by the spec's `exp_id`. |
 | `sync` | `<order_id> \| --project <p>` | A | Merge current `main` into the cluster branch now. |
 | `purge` | `<order_id>` | A | Deletes what a `failed` cluster kept. Step 9. |
 | `status` | `[--project p] [--order id]` | read | See 2.5. |
@@ -254,7 +255,11 @@ asker_role, escalated_by, answered_by, answered_by_role, answered_at, asker_deli
 was sent, or the question predates it). Additive: a paused cluster (`paused`, or a pause held in place) carries `pause: {reason, since,
 held_in_place, lifted_by (cluster | resume), until, detail}` (never on an ended order), a `held` one `held_why: {reason (cap |
 max_ready | release_pending), since, position, live_count, cap, ready_for_main, max_ready,
-depends_on_unmet, detail, config_source}`, the cap and `max_ready` those the client loop published, else `client.toml`'s (docs/client.md). `edges` are the project's active edges whose dependent's order has not ended (as the UI's
+depends_on_unmet, detail, config_source}` (`ready_for_main` counts an experiment's ready arms once; a
+held arm explains its whole experiment, section 4: under `cap`, `detail` says `experiment <exp_id> needs
+<K> slots (cap = <cap>)` or `experiment <exp_id> waits for <K> free slots (<live>/<cap> live)`; additive `stranded: true`, with `reason`
+`release_pending`, on an arm whose experiment can no longer start together, `detail` saying why and
+what to run), the cap and `max_ready` those the client loop published, else `client.toml`'s (docs/client.md). `edges` are the project's active edges whose dependent's order has not ended (as the UI's
 graph): a merged, cancelled or failed order's edges stay in the store as history, not shown. Each
 edge is `{edge_id, kind, from_type, from, to_type, to, paths}` plus, additive, `level` (`task` |
 `order`) and `blocking` (it holds its dependent now, as the UI graph's). A cluster in `finishing`
@@ -1605,7 +1610,16 @@ order's cleanup deletes its reopen records.
 `cluster client run` is the only releaser (`flock` on `client.lock`): each tick, per project, while
 `live_count < cap` and fewer than `max_ready` of the project's orders are `ready_for_main` (0
 disables this hold), it releases the oldest `held` order, so releases never race and PRs to `main`
-do not pile up unmerged. `ready_for_main` still is not live (2.4); the hold is the client's own. It
+do not pile up unmerged. An N-arm experiment (orders sharing one `experiment_id`) is one release
+unit, queued at its earliest held arm: its K held arms start together through one `cluster exp
+release` when `live_count + K <= cap`, never one by one. When fewer than K slots are free it waits
+and nothing behind it is released, so its slots are not taken; when K > `cap` it can never fit, so
+it is passed over and later units go on (raise `cap`, or run `cluster exp release`). If the
+experiment was already released or an arm was moved by hand, it can never start together again
+(nothing returns to `held`): the loop passes it over whatever slots are free, and its remaining held
+arms say so (`held_why.stranded`) until each is released alone or cancelled. A refusal seen only at
+the release (`invalid_state`) also moves on to the next unit. Its arms at `ready_for_main` count as one toward `max_ready`: the owner merges only
+one of them. `ready_for_main` still is not live (2.4); the hold is the client's own. It
 runs `notify_cmd` with one line per client event (2.3) and `learn_cmd` per `learning` (for Jarvis:
 `jarvis learn add --project <p> -- <text>`); the cluster never calls `jarvis`. The user works
 through `cluster inbox` and `cluster answer`. `client run` runs under its own service unit (`cluster client unit [--format {systemd,launchd}] [--launchd] [--json]`, systemd
