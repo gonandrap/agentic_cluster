@@ -169,6 +169,30 @@ session now (it exits non-zero if any could not be stopped). When the loop start
 resumes the stopped sessions of orders still running, so record a `cluster pause` first to keep
 them stopped.
 
+### Resource limits
+
+To cap the aggregate memory, CPU, and task count of all workloads belonging to a cluster home,
+create `$CLUSTER_HOME/resources.toml` with any subset of these optional keys:
+
+```toml
+memory_max = "16G"        # hard memory limit (bytes, K/M/G/T, KiB/MiB/GiB/TiB, or %)
+memory_high = "12G"       # soft throttling threshold (must not exceed memory_max)
+memory_swap_max = "0"     # swap cap (0 disables swap; no percentages)
+cpu_quota = "400%"        # CPU bandwidth cap (positive number or percentage string)
+tasks_max = 2048          # maximum threads/processes (integer >= 1)
+```
+
+- **Linux (enforced):** The supervisor applies `$CLUSTER_HOME/resources.toml` to a single
+  rootless systemd user cgroup v2 slice (`cluster-<hash>.slice`) at startup and on ticks when
+  the config changes. Every workload spawned for that home — `claude` sessions, `agy-holder`,
+  `codex-holder`, and local `test_cmd` runs — runs in a transient scope inside that slice,
+  keeping sessions alive across supervisor restarts. `cluster-supervisor.service` itself stays
+  outside the workload slice so an OOM in the slice kills runaway tasks or tests instead of
+  the supervisor.
+- **macOS (unenforced):** Resource limits are parsed and reported, but enforce nothing on
+  macOS. Both `cluster status` and `cluster doctor` report them as `"configured, unenforced"`
+  (and `cluster doctor` emits a problem line noting that limits are not enforced).
+
 ## Upgrading
 
 ```bash

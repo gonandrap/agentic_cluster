@@ -51,7 +51,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from . import clones, db, events, gitcmd, harness, layout, prepush, sparse
+from . import clones, db, events, gitcmd, harness, layout, prepush, resources, sparse
 
 CLAIM_LEASE_S = 900.0
 #: Timeouts of one git call: local work, and talking to the remote
@@ -455,11 +455,28 @@ def start_tests(ctx: Ctx, pr: int, sha: str, command: str, deadline: float) -> N
     (scratch / ".config" / "gh").mkdir(parents=True)
     log, exit_file = root / f"pr-{pr}-{sha[:12]}.log", root / f"pr-{pr}-{sha[:12]}.exit"
     exit_file.unlink(missing_ok=True)
+    prefix = resources.workload_scope_prefix(ctx.home, kind="test")
+    popen_env = {**test_env(ctx, scratch), "PWD": str(wt)}
+    if prefix:
+        for var in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
+            if var in os.environ:
+                popen_env[var] = os.environ[var]
+        argv = [
+            *prefix,
+            "sh",
+            "-c",
+            'unset DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR; sh -c "$1"; echo $? > "$2"',
+            "cluster-test",
+            command,
+            str(exit_file),
+        ]
+    else:
+        argv = ["sh", "-c", 'sh -c "$1"; echo $? > "$2"', "cluster-test", command, str(exit_file)]
     with open(log, "w") as f:
         proc = subprocess.Popen(
-            ["sh", "-c", 'sh -c "$1"; echo $? > "$2"', "cluster-test", command, str(exit_file)],
+            argv,
             cwd=wt, stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-            env={**test_env(ctx, scratch), "PWD": str(wt)}, start_new_session=True)
+            env=popen_env, start_new_session=True)
     store(ctx.conn, key(ctx.order_id, "tests"),
           {"pr": pr, "sha": sha, "pid": proc.pid, "log": str(log), "exit_file": str(exit_file),
            "deadline": deadline, "started": ctx.now})

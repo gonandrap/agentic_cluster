@@ -589,12 +589,17 @@ def _spawn(d: Path, launch: Mapping[str, Any], env: Mapping[str, str], *, cli: s
            verb: str) -> None:
     """`cluster <verb> <dir>`, detached in its own session; the holder takes its lock or exits
     (another holder runs)"""
+    from .. import resources
+
     if shutil.which(cli, path=env.get("PATH")) is None:
         raise HolderError("cli_missing", f"{cli} is not on PATH")
     (d / "stop").unlink(missing_ok=True)
+    ch = launch.get("cluster_home")
+    kind = verb.removesuffix("-holder") or "holder"
+    prefix = resources.workload_scope_prefix(ch, kind=kind) if ch else []
     with open(d / "holder.log", "ab") as log:
-        subprocess.Popen([*cluster_argv(str(launch.get("cluster_bin") or "")), verb, str(d)],
-                         cwd=str(d), env=dict(env), stdin=subprocess.DEVNULL, stdout=log,
+        subprocess.Popen([*prefix, *cluster_argv(str(launch.get("cluster_bin") or "")), verb,
+                          str(d)], cwd=str(d), env=dict(env), stdin=subprocess.DEVNULL, stdout=log,
                          stderr=log, start_new_session=True)
 
 
