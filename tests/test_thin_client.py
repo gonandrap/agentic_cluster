@@ -23,7 +23,7 @@ from cluster.thin_client.client import Backoff, Client
 from cluster.thin_client.judge import AskUser
 from cluster.thin_client.notify import DefaultNotifier
 from cluster.thin_client.state import StateFile, read_tick
-from cluster.thin_client.transport import GhCli, InProcessTransport
+from cluster.thin_client.transport import GhCli, InProcessTransport, Transport
 
 REPO = "acme/app"
 EXAMPLES = Path(__file__).parent.parent / "examples" / "orders"
@@ -152,7 +152,7 @@ class Harness:
         self.out = io.StringIO()
         self.log = io.StringIO()
         self.state = StateFile(home / "client")
-        self.transport = InProcessTransport()
+        self.transport: Transport = InProcessTransport()
 
     def client(self, **kw: Any) -> Client:
         """A fresh client process over the same state directory"""
