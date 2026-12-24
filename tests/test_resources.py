@@ -65,6 +65,35 @@ def _make_cgroup_tree(
     return cgroup_root, proc_cgroup
 
 
+def _make_manager_env(
+    tmp_path: Path,
+    *,
+    boot_id: str = "11111111-2222-3333-4444-555555555555",
+    with_socket: bool = True,
+) -> tuple[Path, Path]:
+    """Create a fake Linux `boot_id` file and `XDG_RUNTIME_DIR` with `systemd/private`."""
+    boot_id_path = tmp_path / "boot_id"
+    boot_id_path.write_text(f"{boot_id}\n", encoding="utf-8")
+    runtime_dir = tmp_path / "runtime"
+    if with_socket:
+        sock = runtime_dir / "systemd" / "private"
+        sock.parent.mkdir(parents=True, exist_ok=True)
+        sock.write_text("sock\n", encoding="utf-8")
+    else:
+        runtime_dir.mkdir(parents=True, exist_ok=True)
+    return boot_id_path, runtime_dir
+
+
+def _recreate_manager_socket(runtime_dir: Path) -> None:
+    """Replace `<runtime_dir>/systemd/private` with a distinct inode (simulating a
+    `systemd --user` restart without a reboot)."""
+    sock = runtime_dir / "systemd" / "private"
+    sock.parent.mkdir(parents=True, exist_ok=True)
+    fresh = sock.with_name("private.new")
+    fresh.write_text("new-sock\n", encoding="utf-8")
+    os.replace(fresh, sock)
+
+
 def _fake_which(available: dict[str, str] | None = None):
     table = (
         {"systemctl": "/usr/bin/systemctl", "systemd-run": "/usr/bin/systemd-run"}
@@ -550,6 +579,7 @@ class TestApply:
         home = tmp_path / "home"
         home.mkdir()
         cg_root, proc_cg = _make_cgroup_tree(tmp_path, uid=1000)
+        boot_id_path, runtime_dir = _make_manager_env(tmp_path)
         runner = FakeRunner()
 
         resources.path(home).write_text(
@@ -564,6 +594,8 @@ class TestApply:
             runner=runner,
             cgroup_root=cg_root,
             proc_cgroup=proc_cg,
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
             uid=1000,
         )
         assert set(res1) == CANONICAL_KEYS
@@ -593,10 +625,19 @@ class TestApply:
         ]
         assert timeout == 10.0
 
-        # Marker file written atomically with expected fields
+        # Marker file written atomically with expected lifetime fields
         marker = json.loads(resources.state_path(home).read_text(encoding="utf-8"))
+        live_boot, live_mgr = resources.current_manager_identity(
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
+            cgroup_root=cg_root,
+            proc_cgroup=proc_cg,
+            uid=1000,
+        )
         assert marker["enforced"] is True
         assert marker["slice"] == resources.slice_name(home)
+        assert marker["boot_id"] == live_boot
+        assert marker["manager_id"] == live_mgr
         assert marker["reason"] is None
 
         # Second apply with identical config hits fast path (no systemctl call)
@@ -607,6 +648,8 @@ class TestApply:
             runner=runner,
             cgroup_root=cg_root,
             proc_cgroup=proc_cg,
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
             uid=1000,
         )
         assert res2["status"] == resources.STATUS_ENFORCED
@@ -620,6 +663,8 @@ class TestApply:
             runner=runner,
             cgroup_root=cg_root,
             proc_cgroup=proc_cg,
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
             uid=1000,
             force=True,
         )
@@ -635,6 +680,8 @@ class TestApply:
             runner=runner,
             cgroup_root=cg_root,
             proc_cgroup=proc_cg,
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
             uid=1000,
         )
         assert res3["status"] == resources.STATUS_ENFORCED
@@ -648,6 +695,7 @@ class TestApply:
         home = tmp_path / "home"
         home.mkdir()
         cg_root, proc_cg = _make_cgroup_tree(tmp_path, uid=1000)
+        boot_id_path, runtime_dir = _make_manager_env(tmp_path)
         runner = FakeRunner()
 
         resources.path(home).write_text('memory_max = "8G"\n', encoding="utf-8")
@@ -658,6 +706,8 @@ class TestApply:
             runner=runner,
             cgroup_root=cg_root,
             proc_cgroup=proc_cg,
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
             uid=1000,
         )
         assert resources.state_path(home).is_file()
@@ -672,6 +722,8 @@ class TestApply:
             runner=runner,
             cgroup_root=cg_root,
             proc_cgroup=proc_cg,
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
             uid=1000,
         )
         assert res_clear["status"] == resources.STATUS_UNCONFIGURED
@@ -704,6 +756,8 @@ class TestApply:
             runner=runner,
             cgroup_root=cg_root,
             proc_cgroup=proc_cg,
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
             uid=1000,
         )
         assert res_again["status"] == resources.STATUS_UNCONFIGURED
@@ -852,6 +906,7 @@ class TestScopePrefixAndNoteUnenforced:
         home = tmp_path / "home"
         home.mkdir()
         cg_root, proc_cg = _make_cgroup_tree(tmp_path, uid=1000)
+        boot_id_path, runtime_dir = _make_manager_env(tmp_path)
         runner = FakeRunner()
         resources.path(home).write_text('memory_max = "8G"\n', encoding="utf-8")
 
@@ -863,6 +918,8 @@ class TestScopePrefixAndNoteUnenforced:
             runner=runner,
             cgroup_root=cg_root,
             proc_cgroup=proc_cg,
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
             uid=1000,
         )
         assert prefix[:6] == [
@@ -886,6 +943,8 @@ class TestScopePrefixAndNoteUnenforced:
             runner=runner,
             cgroup_root=cg_root,
             proc_cgroup=proc_cg,
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
             uid=1000,
         )
         assert re.fullmatch(r"--unit=cluster-workload-[0-9a-f]{8}", prefix2[6])
@@ -896,6 +955,7 @@ class TestScopePrefixAndNoteUnenforced:
         home = tmp_path / "home"
         home.mkdir()
         cg_root, proc_cg = _make_cgroup_tree(tmp_path, uid=1000)
+        boot_id_path, runtime_dir = _make_manager_env(tmp_path)
         runner = FakeRunner()
 
         # Unconfigured -> []
@@ -907,6 +967,8 @@ class TestScopePrefixAndNoteUnenforced:
                 runner=runner,
                 cgroup_root=cg_root,
                 proc_cgroup=proc_cg,
+                boot_id_path=boot_id_path,
+                runtime_dir=runtime_dir,
                 uid=1000,
             )
             == []
@@ -931,6 +993,8 @@ class TestScopePrefixAndNoteUnenforced:
                 runner=failing,
                 cgroup_root=cg_root,
                 proc_cgroup=proc_cg,
+                boot_id_path=boot_id_path,
+                runtime_dir=runtime_dir,
                 uid=1000,
             )
             == []
@@ -940,6 +1004,7 @@ class TestScopePrefixAndNoteUnenforced:
         home = tmp_path / "home"
         home.mkdir()
         cg_root, proc_cg = _make_cgroup_tree(tmp_path, uid=1000)
+        boot_id_path, runtime_dir = _make_manager_env(tmp_path)
         runner = FakeRunner()
         resources.path(home).write_text('memory_max = "8G"\n', encoding="utf-8")
 
@@ -950,17 +1015,32 @@ class TestScopePrefixAndNoteUnenforced:
             runner=runner,
             cgroup_root=cg_root,
             proc_cgroup=proc_cg,
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
             uid=1000,
         )
         before = json.loads(resources.state_path(home).read_text(encoding="utf-8"))
         assert before["enforced"] is True
 
-        resources.note_unenforced(home, "systemd-run scope launch failed")
+        resources.note_unenforced(
+            home,
+            "systemd-run scope launch failed",
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
+            cgroup_root=cg_root,
+            proc_cgroup=proc_cg,
+            uid=1000,
+        )
         after = json.loads(resources.state_path(home).read_text(encoding="utf-8"))
         assert after["enforced"] is False
         assert after["reason"] == "systemd-run scope launch failed"
         assert after["config_hash"] == before["config_hash"]
         assert after["slice"] == before["slice"]
+        assert after["scope_error"]["reason"] == "systemd-run scope launch failed"
+        assert after["scope_error"]["config_hash"] == before["config_hash"]
+        assert after["scope_error"]["slice"] == before["slice"]
+        assert after["scope_error"]["boot_id"] == before["boot_id"]
+        assert after["scope_error"]["manager_id"] == before["manager_id"]
 
         # inspect() reflects the noted reason
         status = resources.inspect(
@@ -969,6 +1049,8 @@ class TestScopePrefixAndNoteUnenforced:
             which=_fake_which(),
             cgroup_root=cg_root,
             proc_cgroup=proc_cg,
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
             uid=1000,
         )
         assert status["status"] == resources.STATUS_UNENFORCED
@@ -1081,6 +1163,7 @@ class TestInspect:
         home = tmp_path / "home"
         home.mkdir()
         cg_root, proc_cg = _make_cgroup_tree(tmp_path, uid=1000)
+        boot_id_path, runtime_dir = _make_manager_env(tmp_path)
         runner = FakeRunner()
         resources.path(home).write_text('memory_max = "8G"\n', encoding="utf-8")
 
@@ -1092,6 +1175,8 @@ class TestInspect:
             runner=runner,
             cgroup_root=cg_root,
             proc_cgroup=proc_cg,
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
             uid=1000,
         )
         r_enf = resources.inspect(
@@ -1100,6 +1185,8 @@ class TestInspect:
             which=_fake_which(),
             cgroup_root=cg_root,
             proc_cgroup=proc_cg,
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
             uid=1000,
         )
         assert r_enf["status"] == resources.STATUS_ENFORCED
@@ -1116,6 +1203,8 @@ class TestInspect:
             which=_fake_which(),
             cgroup_root=cg_root,
             proc_cgroup=proc_cg,
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
             uid=1000,
         )
         assert r_stale["status"] == resources.STATUS_UNENFORCED
@@ -1131,6 +1220,8 @@ class TestInspect:
             runner=failing,
             cgroup_root=cg_root,
             proc_cgroup=proc_cg,
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
             uid=1000,
         )
         r_fail = resources.inspect(
@@ -1139,10 +1230,435 @@ class TestInspect:
             which=_fake_which(),
             cgroup_root=cg_root,
             proc_cgroup=proc_cg,
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
             uid=1000,
         )
         assert r_fail["status"] == resources.STATUS_UNENFORCED
         assert r_fail["reason"] is not None and "Permission denied" in r_fail["reason"]
+
+
+# ---------------------------------------------------------------------------
+# User-manager lifetime binding, pending_clear preservation, and scope_error
+# ---------------------------------------------------------------------------
+
+
+class TestLifetimeAndErrorPreservation:
+    def test_current_manager_identity_socket_cgroup_fallback_and_missing(self, tmp_path: Path):
+        cg_root, proc_cg = _make_cgroup_tree(tmp_path, uid=1000)
+        boot_id_path, runtime_dir = _make_manager_env(tmp_path, boot_id="boot-abc")
+
+        boot_id, mgr_id = resources.current_manager_identity(
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
+            cgroup_root=cg_root,
+            proc_cgroup=proc_cg,
+            uid=1000,
+        )
+        assert boot_id == "boot-abc"
+        assert mgr_id is not None and mgr_id.startswith("sock:")
+
+        # Missing socket -> falls back to user@<uid>.service cgroup directory
+        (runtime_dir / "systemd" / "private").unlink()
+        boot_id2, mgr_id2 = resources.current_manager_identity(
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
+            cgroup_root=cg_root,
+            proc_cgroup=proc_cg,
+            uid=1000,
+        )
+        assert boot_id2 == "boot-abc"
+        assert mgr_id2 is not None and mgr_id2.startswith("cg:")
+
+        # Missing both socket and cgroup dir + missing boot_id -> (None, None)
+        boot_id3, mgr_id3 = resources.current_manager_identity(
+            boot_id_path=tmp_path / "no-boot-id",
+            runtime_dir=tmp_path / "no-runtime",
+            cgroup_root=tmp_path / "no-cgroup",
+            proc_cgroup=tmp_path / "no-proc",
+            uid=1000,
+        )
+        assert boot_id3 is None
+        assert mgr_id3 is None
+
+    def test_previous_boot_id_invalidates_marker_and_forces_reapply(self, tmp_path: Path):
+        home = tmp_path / "home"
+        home.mkdir()
+        cg_root, proc_cg = _make_cgroup_tree(tmp_path, uid=1000)
+        boot_id_path, runtime_dir = _make_manager_env(tmp_path, boot_id="boot-0001")
+        runner = FakeRunner()
+        resources.path(home).write_text('memory_max = "8G"\n', encoding="utf-8")
+
+        # Initial apply on boot-0001
+        r1 = resources.apply(
+            home,
+            platform="linux",
+            which=_fake_which(),
+            runner=runner,
+            cgroup_root=cg_root,
+            proc_cgroup=proc_cg,
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
+            uid=1000,
+        )
+        assert r1["status"] == resources.STATUS_ENFORCED
+        assert len(runner.calls) == 1
+
+        # Simulate host reboot: boot_id changes, marker keeps matching config_hash & slice
+        boot_id_path.write_text("boot-0002\n", encoding="utf-8")
+        inspected_stale = resources.inspect(
+            home,
+            platform="linux",
+            which=_fake_which(),
+            cgroup_root=cg_root,
+            proc_cgroup=proc_cg,
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
+            uid=1000,
+        )
+        assert inspected_stale["status"] == resources.STATUS_UNENFORCED
+        assert inspected_stale["enforced"] is False
+        assert inspected_stale["reason"] is not None
+        assert "previous boot" in inspected_stale["reason"]
+        assert str(boot_id_path) not in inspected_stale["reason"]
+        assert str(runtime_dir) not in inspected_stale["reason"]
+
+        # apply() must re-run systemctl set-property and update boot_id/manager_id
+        r2 = resources.apply(
+            home,
+            platform="linux",
+            which=_fake_which(),
+            runner=runner,
+            cgroup_root=cg_root,
+            proc_cgroup=proc_cg,
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
+            uid=1000,
+        )
+        assert r2["status"] == resources.STATUS_ENFORCED
+        assert len(runner.calls) == 2
+
+        marker = json.loads(resources.state_path(home).read_text(encoding="utf-8"))
+        assert marker["boot_id"] == "boot-0002"
+
+        # Now inspect() reports enforced again
+        inspected_ok = resources.inspect(
+            home,
+            platform="linux",
+            which=_fake_which(),
+            cgroup_root=cg_root,
+            proc_cgroup=proc_cg,
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
+            uid=1000,
+        )
+        assert inspected_ok["status"] == resources.STATUS_ENFORCED
+        assert inspected_ok["enforced"] is True
+
+    def test_previous_manager_id_without_reboot_invalidates_marker(self, tmp_path: Path):
+        home = tmp_path / "home"
+        home.mkdir()
+        cg_root, proc_cg = _make_cgroup_tree(tmp_path, uid=1000)
+        boot_id_path, runtime_dir = _make_manager_env(tmp_path, boot_id="boot-same")
+        runner = FakeRunner()
+        resources.path(home).write_text('memory_max = "4G"\n', encoding="utf-8")
+
+        resources.apply(
+            home,
+            platform="linux",
+            which=_fake_which(),
+            runner=runner,
+            cgroup_root=cg_root,
+            proc_cgroup=proc_cg,
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
+            uid=1000,
+        )
+        before = json.loads(resources.state_path(home).read_text(encoding="utf-8"))
+        assert len(runner.calls) == 1
+
+        # Simulate systemd --user restart without reboot: same boot_id, new private socket
+        _recreate_manager_socket(runtime_dir)
+        inspected_stale = resources.inspect(
+            home,
+            platform="linux",
+            which=_fake_which(),
+            cgroup_root=cg_root,
+            proc_cgroup=proc_cg,
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
+            uid=1000,
+        )
+        assert inspected_stale["status"] == resources.STATUS_UNENFORCED
+        assert inspected_stale["enforced"] is False
+        assert inspected_stale["reason"] is not None
+        assert "user-manager" in inspected_stale["reason"]
+        assert str(runtime_dir) not in inspected_stale["reason"]
+
+        # apply() re-runs set-property and updates manager_id
+        r2 = resources.apply(
+            home,
+            platform="linux",
+            which=_fake_which(),
+            runner=runner,
+            cgroup_root=cg_root,
+            proc_cgroup=proc_cg,
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
+            uid=1000,
+        )
+        assert r2["status"] == resources.STATUS_ENFORCED
+        assert len(runner.calls) == 2
+        after = json.loads(resources.state_path(home).read_text(encoding="utf-8"))
+        assert after["boot_id"] == before["boot_id"]
+        assert after["manager_id"] != before["manager_id"]
+
+    def test_legacy_marker_without_lifetime_ids_is_not_trusted(self, tmp_path: Path):
+        home = tmp_path / "home"
+        home.mkdir()
+        cg_root, proc_cg = _make_cgroup_tree(tmp_path, uid=1000)
+        boot_id_path, runtime_dir = _make_manager_env(tmp_path, boot_id="boot-legacy")
+        runner = FakeRunner()
+        resources.path(home).write_text('memory_max = "4G"\n', encoding="utf-8")
+        lim = resources.load(home)
+
+        marker_path = resources.state_path(home)
+        marker_path.parent.mkdir(parents=True, exist_ok=True)
+        marker_path.write_text(
+            json.dumps(
+                {
+                    "enforced": True,
+                    "config_hash": lim.config_hash(),
+                    "slice": resources.slice_name(home),
+                    "limits": lim.as_dict(),
+                    "ts": 1.0,
+                    "reason": None,
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        insp = resources.inspect(
+            home,
+            platform="linux",
+            which=_fake_which(),
+            cgroup_root=cg_root,
+            proc_cgroup=proc_cg,
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
+            uid=1000,
+        )
+        assert insp["status"] == resources.STATUS_UNENFORCED
+        assert insp["enforced"] is False
+
+        applied = resources.apply(
+            home,
+            platform="linux",
+            which=_fake_which(),
+            runner=runner,
+            cgroup_root=cg_root,
+            proc_cgroup=proc_cg,
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
+            uid=1000,
+        )
+        assert applied["status"] == resources.STATUS_ENFORCED
+        assert len(runner.calls) == 1
+
+    def test_failed_clear_preserves_marker_retries_and_drops_on_stale_lifetime(
+        self, tmp_path: Path
+    ):
+        home = tmp_path / "home"
+        home.mkdir()
+        cg_root, proc_cg = _make_cgroup_tree(tmp_path, uid=1000)
+        boot_id_path, runtime_dir = _make_manager_env(tmp_path, boot_id="boot-clear-1")
+        ok_runner = FakeRunner()
+        resources.path(home).write_text('memory_max = "8G"\n', encoding="utf-8")
+
+        # Apply limits in current lifetime
+        resources.apply(
+            home,
+            platform="linux",
+            which=_fake_which(),
+            runner=ok_runner,
+            cgroup_root=cg_root,
+            proc_cgroup=proc_cg,
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
+            uid=1000,
+        )
+        applied_marker = json.loads(resources.state_path(home).read_text(encoding="utf-8"))
+        assert applied_marker["enforced"] is True
+
+        # Remove resources.toml while systemctl clear fails (rc != 0)
+        resources.path(home).unlink()
+        fail_runner = FakeRunner(rc=1, stderr="bus temporarily unavailable")
+        res_fail = resources.apply(
+            home,
+            platform="linux",
+            which=_fake_which(),
+            runner=fail_runner,
+            cgroup_root=cg_root,
+            proc_cgroup=proc_cg,
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
+            uid=1000,
+        )
+        assert res_fail["status"] == resources.STATUS_UNCONFIGURED
+        assert len(fail_runner.calls) == 1
+        assert resources.state_path(home).is_file()
+        pending = json.loads(resources.state_path(home).read_text(encoding="utf-8"))
+        assert pending["pending_clear"] is True
+        assert "bus temporarily unavailable" in pending["clear_error"]
+        assert pending["slice"] == applied_marker["slice"]
+        assert pending["boot_id"] == applied_marker["boot_id"]
+        assert pending["manager_id"] == applied_marker["manager_id"]
+
+        # Missing systemctl also keeps pending_clear marker intact
+        resources.apply(
+            home,
+            platform="linux",
+            which=_fake_which({}),
+            runner=fail_runner,
+            cgroup_root=cg_root,
+            proc_cgroup=proc_cg,
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
+            uid=1000,
+        )
+        assert resources.state_path(home).is_file()
+        pending_missing = json.loads(resources.state_path(home).read_text(encoding="utf-8"))
+        assert pending_missing["pending_clear"] is True
+        assert "systemctl" in pending_missing["clear_error"]
+
+        # Next apply() with healthy systemctl retries clearing and removes marker on rc == 0
+        retry_runner = FakeRunner()
+        res_ok = resources.apply(
+            home,
+            platform="linux",
+            which=_fake_which(),
+            runner=retry_runner,
+            cgroup_root=cg_root,
+            proc_cgroup=proc_cg,
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
+            uid=1000,
+        )
+        assert res_ok["status"] == resources.STATUS_UNCONFIGURED
+        assert len(retry_runner.calls) == 1
+        assert "MemoryMax=" in retry_runner.calls[0][0]
+        assert not resources.state_path(home).exists()
+
+        # Stale marker from a previous boot/manager is removed WITHOUT calling systemctl
+        resources.path(home).write_text('memory_max = "4G"\n', encoding="utf-8")
+        resources.apply(
+            home,
+            platform="linux",
+            which=_fake_which(),
+            runner=ok_runner,
+            cgroup_root=cg_root,
+            proc_cgroup=proc_cg,
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
+            uid=1000,
+        )
+        resources.path(home).unlink()
+        boot_id_path.write_text("boot-clear-2\n", encoding="utf-8")
+        no_call_runner = FakeRunner()
+        res_reboot = resources.apply(
+            home,
+            platform="linux",
+            which=_fake_which(),
+            runner=no_call_runner,
+            cgroup_root=cg_root,
+            proc_cgroup=proc_cg,
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
+            uid=1000,
+        )
+        assert res_reboot["status"] == resources.STATUS_UNCONFIGURED
+        assert no_call_runner.calls == []
+        assert not resources.state_path(home).exists()
+
+    def test_note_unenforced_persists_across_apply_until_cleared(self, tmp_path: Path):
+        home = tmp_path / "home"
+        home.mkdir()
+        cg_root, proc_cg = _make_cgroup_tree(tmp_path, uid=1000)
+        boot_id_path, runtime_dir = _make_manager_env(tmp_path, boot_id="boot-scope-1")
+        runner = FakeRunner()
+        resources.path(home).write_text('memory_max = "8G"\n', encoding="utf-8")
+
+        common: dict[str, Any] = {
+            "platform": "linux",
+            "which": _fake_which(),
+            "cgroup_root": cg_root,
+            "proc_cgroup": proc_cg,
+            "boot_id_path": boot_id_path,
+            "runtime_dir": runtime_dir,
+            "uid": 1000,
+        }
+
+        # Apply succeeds initially
+        r1 = resources.apply(home, runner=runner, **common)
+        assert r1["status"] == resources.STATUS_ENFORCED
+        assert len(runner.calls) == 1
+
+        # Workload spawn fails under systemd-run -> note_unenforced records scope_error
+        resources.note_unenforced(
+            home,
+            "systemd-run failed: Failed to connect to bus",
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
+            cgroup_root=cg_root,
+            proc_cgroup=proc_cg,
+            uid=1000,
+        )
+
+        # Next supervisor tick (apply with force=False) MUST NOT erase scope_error!
+        r_tick = resources.apply(home, runner=runner, **common)
+        assert r_tick["status"] == resources.STATUS_UNENFORCED
+        assert r_tick["enforced"] is False
+        assert r_tick["reason"] == "systemd-run failed: Failed to connect to bus"
+        assert len(runner.calls) == 1
+
+        insp_tick = resources.inspect(home, **common)
+        assert insp_tick["status"] == resources.STATUS_UNENFORCED
+        assert insp_tick["reason"] == "systemd-run failed: Failed to connect to bus"
+
+        # note_enforced_scope() clears scope_error and restores enforced=True
+        resources.note_enforced_scope(
+            home,
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
+            cgroup_root=cg_root,
+            proc_cgroup=proc_cg,
+            uid=1000,
+        )
+        insp_restored = resources.inspect(home, **common)
+        assert insp_restored["status"] == resources.STATUS_ENFORCED
+        assert insp_restored["enforced"] is True
+        assert insp_restored["reason"] is None
+
+        # Config change also clears a recorded scope_error on next apply()
+        resources.note_unenforced(
+            home,
+            "systemd-run failed: transient error",
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
+            cgroup_root=cg_root,
+            proc_cgroup=proc_cg,
+            uid=1000,
+        )
+        assert (
+            resources.apply(home, runner=runner, **common)["status"]
+            == resources.STATUS_UNENFORCED
+        )
+        resources.path(home).write_text('memory_max = "16G"\n', encoding="utf-8")
+        r_changed = resources.apply(home, runner=runner, **common)
+        assert r_changed["status"] == resources.STATUS_ENFORCED
+        assert len(runner.calls) == 2
+        assert resources.inspect(home, **common)["status"] == resources.STATUS_ENFORCED
 
 
 def test_default_run_handles_timeout_and_oserror():

@@ -6,7 +6,8 @@ with aggregate resource limits (`MemoryMax`, `MemoryHigh`, `MemorySwapMax`, `CPU
 `TasksMax`). On macOS (and other non-Linux platforms without cgroup v2), limits enforce
 nothing and report status `"configured, unenforced"`.
 
-Store-free on purpose: imports only the standard library and `cluster.layout`.
+Store-free on purpose: imports only the standard library, `cluster.layout`, and
+`cluster.units`.
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
-from . import layout
+from . import layout, units
 
 FILE = "resources.toml"
 STATE_FILE = "resources-slice.json"
@@ -44,6 +45,8 @@ STATUS_INVALID = "invalid"
 DARWIN_UNENFORCED_REASON = "macOS does not support cgroups; limits are configured, unenforced"
 NOT_APPLIED_REASON = "slice limits not yet applied by supervisor"
 DEFAULT_TIMEOUT_S = 10.0
+DEFAULT_BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
+DEFAULT_SCOPE_PROBE_S = 0.5
 
 RunCallable = Callable[[Sequence[str], float | None], tuple[int, str, str]]
 
@@ -427,6 +430,140 @@ def delegated_controllers(
     return True, frozenset(tokens), None
 
 
+def _user_service_cgroup_dir(
+    *,
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+    proc_cgroup: Path = Path("/proc/self/cgroup"),
+    uid: int | None = None,
+) -> Path | None:
+    """Locate the `user@<uid>.service` cgroup directory if present."""
+    resolved_uid = os.getuid() if uid is None else uid
+    user_service_name = f"user@{resolved_uid}.service"
+    rel = _parse_proc_cgroup_rel(proc_cgroup)
+    if rel is not None:
+        parsed_dir = _safe_cgroup_path(cgroup_root, rel)
+        if parsed_dir is not None:
+            cur = parsed_dir
+            while cur != cgroup_root and cur != cur.parent:
+                if cur.name == user_service_name and cur.is_dir():
+                    return cur
+                cur = cur.parent
+    fallback_dir = cgroup_root / "user.slice" / f"user-{resolved_uid}.slice" / user_service_name
+    if fallback_dir.is_dir():
+        return fallback_dir
+    return None
+
+
+def current_manager_identity(
+    *,
+    boot_id_path: Path = DEFAULT_BOOT_ID_PATH,
+    runtime_dir: Path | str | None = None,
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+    proc_cgroup: Path = Path("/proc/self/cgroup"),
+    uid: int | None = None,
+) -> tuple[str | None, str | None]:
+    """Identify the live kernel boot and systemd user-manager instance.
+
+    Returns `(boot_id, manager_id)`. Either element is `None` when unreadable or absent.
+    """
+    boot_id: str | None = None
+    try:
+        raw_boot = boot_id_path.read_text(encoding="utf-8").strip()
+        if raw_boot:
+            boot_id = raw_boot
+    except (OSError, UnicodeDecodeError):
+        boot_id = None
+
+    resolved_uid = os.getuid() if uid is None else uid
+    if runtime_dir is None:
+        env_rt = os.environ.get("XDG_RUNTIME_DIR")
+        rt_path = Path(env_rt) if env_rt else Path(f"/run/user/{resolved_uid}")
+    else:
+        rt_path = Path(runtime_dir)
+
+    manager_id: str | None = None
+    priv_sock = rt_path / "systemd" / "private"
+    try:
+        st = priv_sock.stat()
+        manager_id = f"sock:{st.st_dev}:{st.st_ino}:{st.st_ctime_ns}"
+    except OSError:
+        cg_dir = _user_service_cgroup_dir(
+            cgroup_root=cgroup_root, proc_cgroup=proc_cgroup, uid=resolved_uid
+        )
+        if cg_dir is not None:
+            try:
+                st = cg_dir.stat()
+                manager_id = f"cg:{st.st_dev}:{st.st_ino}:{st.st_ctime_ns}"
+            except OSError:
+                manager_id = None
+
+    return boot_id, manager_id
+
+
+def _lifetime_mismatch_reason(
+    state: Mapping[str, Any],
+    live_boot_id: str | None,
+    live_manager_id: str | None,
+) -> str | None:
+    """Return a path-free reason when `state` is not valid for the live user-manager
+    lifetime, or `None` when both live IDs are non-empty and match `state`."""
+    if not live_boot_id or not live_manager_id:
+        return (
+            "systemd user-manager lifetime could not be verified; "
+            "slice limits not verified as enforced"
+        )
+    marker_boot = state.get("boot_id")
+    marker_mgr = state.get("manager_id")
+    if (
+        not isinstance(marker_boot, str)
+        or not marker_boot
+        or not isinstance(marker_mgr, str)
+        or not marker_mgr
+    ):
+        return (
+            "slice marker lacks boot or user-manager identity; "
+            "slice limits not yet re-applied by supervisor"
+        )
+    if marker_boot != live_boot_id:
+        return (
+            "slice marker is from a previous boot; "
+            "slice limits not yet re-applied by supervisor"
+        )
+    if marker_mgr != live_manager_id:
+        return (
+            "slice marker is from a previous systemd user-manager instance; "
+            "slice limits not yet re-applied by supervisor"
+        )
+    return None
+
+
+def _matching_scope_error(
+    state: Mapping[str, Any] | None,
+    *,
+    config_hash: str,
+    slice_unit: str,
+    boot_id: str | None,
+    manager_id: str | None,
+) -> dict[str, Any] | None:
+    """Return the recorded `scope_error` dict if it matches the current `(config_hash,
+    slice_unit, boot_id, manager_id)` lifetime, else `None`."""
+    if not isinstance(state, Mapping):
+        return None
+    err = state.get("scope_error")
+    if not isinstance(err, dict):
+        return None
+    reason = err.get("reason")
+    if not isinstance(reason, str) or not reason:
+        return None
+    if err.get("config_hash") != config_hash or err.get("slice") != slice_unit:
+        return None
+    if boot_id is None or manager_id is None:
+        return None
+    if err.get("boot_id") != boot_id or err.get("manager_id") != manager_id:
+        return None
+    return err
+
+
 def _default_run(argv: Sequence[str], timeout: float | None = None) -> tuple[int, str, str]:
     """Run `argv` via `subprocess.run`, returning `(rc, stdout, stderr)` without raising."""
     try:
@@ -530,6 +667,8 @@ def apply(
     runner: RunCallable | None = None,
     cgroup_root: Path = Path("/sys/fs/cgroup"),
     proc_cgroup: Path = Path("/proc/self/cgroup"),
+    boot_id_path: Path = DEFAULT_BOOT_ID_PATH,
+    runtime_dir: Path | str | None = None,
     uid: int | None = None,
     force: bool = False,
 ) -> dict[str, Any]:
@@ -560,27 +699,100 @@ def apply(
 
     if not limits.configured:
         prev = _read_state(marker)
-        if plat.startswith("linux") and prev is not None and prev.get("enforced") is True:
-            systemctl = which("systemctl")
-            if systemctl:
+        if (
+            plat.startswith("linux")
+            and prev is not None
+            and (
+                prev.get("enforced") is True
+                or prev.get("pending_clear") is True
+                or prev.get("slice_applied") is True
+            )
+        ):
+            live_boot_id, live_manager_id = current_manager_identity(
+                boot_id_path=boot_id_path,
+                runtime_dir=runtime_dir,
+                cgroup_root=cgroup_root,
+                proc_cgroup=proc_cgroup,
+                uid=uid,
+            )
+            prev_boot = prev.get("boot_id")
+            prev_mgr = prev.get("manager_id")
+            different_lifetime = (
+                isinstance(prev_boot, str)
+                and bool(prev_boot)
+                and live_boot_id is not None
+                and prev_boot != live_boot_id
+            ) or (
+                isinstance(prev_mgr, str)
+                and bool(prev_mgr)
+                and live_manager_id is not None
+                and prev_mgr != live_manager_id
+            )
+            if different_lifetime:
+                _remove_state(marker)
+            else:
                 raw_slice = prev.get("slice")
                 prev_slice = (
                     raw_slice
                     if isinstance(raw_slice, str) and raw_slice
                     else slice_name(resolved_home)
                 )
-                run(
-                    [
-                        systemctl,
-                        "--user",
-                        "set-property",
-                        "--runtime",
-                        prev_slice,
-                        *limits.systemd_properties(),
-                    ],
-                    DEFAULT_TIMEOUT_S,
-                )
-        _remove_state(marker)
+                keep_boot = prev_boot if isinstance(prev_boot, str) and prev_boot else live_boot_id
+                keep_mgr = prev_mgr if isinstance(prev_mgr, str) and prev_mgr else live_manager_id
+                systemctl = which("systemctl")
+                if not systemctl:
+                    clear_err = "systemctl not found on PATH"
+                    _write_state(
+                        marker,
+                        {
+                            "enforced": False,
+                            "slice_applied": True,
+                            "pending_clear": True,
+                            "clear_error": clear_err,
+                            "slice": prev_slice,
+                            "boot_id": keep_boot,
+                            "manager_id": keep_mgr,
+                            "ts": time.time(),
+                            "reason": clear_err,
+                        },
+                    )
+                else:
+                    rc, stdout, stderr = run(
+                        [
+                            systemctl,
+                            "--user",
+                            "set-property",
+                            "--runtime",
+                            prev_slice,
+                            *limits.systemd_properties(),
+                        ],
+                        DEFAULT_TIMEOUT_S,
+                    )
+                    if rc == 0:
+                        _remove_state(marker)
+                    else:
+                        detail = (stderr or stdout).strip()
+                        clear_err = (
+                            f"systemctl set-property clear failed (rc={rc}): {detail}"
+                            if detail
+                            else f"systemctl set-property clear failed (rc={rc})"
+                        )
+                        _write_state(
+                            marker,
+                            {
+                                "enforced": False,
+                                "slice_applied": True,
+                                "pending_clear": True,
+                                "clear_error": clear_err[:500],
+                                "slice": prev_slice,
+                                "boot_id": keep_boot,
+                                "manager_id": keep_mgr,
+                                "ts": time.time(),
+                                "reason": clear_err[:500],
+                            },
+                        )
+        else:
+            _remove_state(marker)
         return _status_dict(
             config_path=cfg_path,
             configured=False,
@@ -622,6 +834,13 @@ def apply(
 
     target_slice = slice_name(resolved_home)
     cfg_hash = limits.config_hash()
+    live_boot_id, live_manager_id = current_manager_identity(
+        boot_id_path=boot_id_path,
+        runtime_dir=runtime_dir,
+        cgroup_root=cgroup_root,
+        proc_cgroup=proc_cgroup,
+        uid=uid,
+    )
     systemctl, _, prereq_err = _check_linux_prereqs(
         limits, which=which, cgroup_root=cgroup_root, proc_cgroup=proc_cgroup, uid=uid
     )
@@ -631,8 +850,11 @@ def apply(
             marker,
             {
                 "enforced": False,
+                "slice_applied": False,
                 "config_hash": cfg_hash,
                 "slice": target_slice,
+                "boot_id": live_boot_id,
+                "manager_id": live_manager_id,
                 "limits": limits_dict,
                 "ts": time.time(),
                 "reason": reason[:500],
@@ -650,23 +872,41 @@ def apply(
         )
 
     prev = _read_state(marker)
-    if (
-        not force
-        and prev is not None
-        and prev.get("enforced") is True
-        and prev.get("config_hash") == cfg_hash
-        and prev.get("slice") == target_slice
-    ):
-        return _status_dict(
-            config_path=cfg_path,
-            configured=True,
-            status=STATUS_ENFORCED,
-            enforced=True,
-            backend=BACKEND_SYSTEMD,
+    if not force and prev is not None:
+        active_scope_err = _matching_scope_error(
+            prev,
+            config_hash=cfg_hash,
             slice_unit=target_slice,
-            limits=limits_dict,
-            reason=None,
+            boot_id=live_boot_id,
+            manager_id=live_manager_id,
         )
+        if active_scope_err is not None:
+            return _status_dict(
+                config_path=cfg_path,
+                configured=True,
+                status=STATUS_UNENFORCED,
+                enforced=False,
+                backend=None,
+                slice_unit=target_slice,
+                limits=limits_dict,
+                reason=str(active_scope_err["reason"]),
+            )
+        if (
+            prev.get("enforced") is True
+            and prev.get("config_hash") == cfg_hash
+            and prev.get("slice") == target_slice
+            and _lifetime_mismatch_reason(prev, live_boot_id, live_manager_id) is None
+        ):
+            return _status_dict(
+                config_path=cfg_path,
+                configured=True,
+                status=STATUS_ENFORCED,
+                enforced=True,
+                backend=BACKEND_SYSTEMD,
+                slice_unit=target_slice,
+                limits=limits_dict,
+                reason=None,
+            )
 
     rc, stdout, stderr = run(
         [
@@ -690,8 +930,11 @@ def apply(
             marker,
             {
                 "enforced": False,
+                "slice_applied": False,
                 "config_hash": cfg_hash,
                 "slice": target_slice,
+                "boot_id": live_boot_id,
+                "manager_id": live_manager_id,
                 "limits": limits_dict,
                 "ts": time.time(),
                 "reason": reason[:500],
@@ -712,8 +955,11 @@ def apply(
         marker,
         {
             "enforced": True,
+            "slice_applied": True,
             "config_hash": cfg_hash,
             "slice": target_slice,
+            "boot_id": live_boot_id,
+            "manager_id": live_manager_id,
             "limits": limits_dict,
             "ts": time.time(),
             "reason": None,
@@ -745,6 +991,8 @@ def workload_scope_prefix(
     runner: RunCallable | None = None,
     cgroup_root: Path = Path("/sys/fs/cgroup"),
     proc_cgroup: Path = Path("/proc/self/cgroup"),
+    boot_id_path: Path = DEFAULT_BOOT_ID_PATH,
+    runtime_dir: Path | str | None = None,
     uid: int | None = None,
 ) -> list[str]:
     """Return the `systemd-run --user --scope --slice=<slice> ... --` prefix when
@@ -756,6 +1004,8 @@ def workload_scope_prefix(
         runner=runner,
         cgroup_root=cgroup_root,
         proc_cgroup=proc_cgroup,
+        boot_id_path=boot_id_path,
+        runtime_dir=runtime_dir,
         uid=uid,
     )
     if not result["enforced"]:
@@ -777,32 +1027,291 @@ def workload_scope_prefix(
     ]
 
 
-def note_unenforced(home: Path | str | None, reason: str) -> None:
-    """Best-effort atomic update of `state_path` setting `enforced=False` and `reason`.
+def note_unenforced(
+    home: Path | str | None,
+    reason: str,
+    *,
+    boot_id_path: Path = DEFAULT_BOOT_ID_PATH,
+    runtime_dir: Path | str | None = None,
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+    proc_cgroup: Path = Path("/proc/self/cgroup"),
+    uid: int | None = None,
+) -> None:
+    """Best-effort atomic update of `state_path` recording a `systemd-run` scope failure.
 
-    Preserves current `config_hash` and `slice` when readable. Never raises.
+    Stores a `scope_error` object bound to the current `(config_hash, slice, boot_id,
+    manager_id)` alongside `enforced=False` and `reason` so subsequent `apply()` ticks do
+    not erase it. Never raises.
     """
     try:
         resolved = _home_dir(home)
         marker = resolved / "run" / STATE_FILE
         prev = _read_state(marker) or {}
+        now = time.time()
+        reason_str = str(reason)[:500]
+        live_boot_id, live_manager_id = current_manager_identity(
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
+            cgroup_root=cgroup_root,
+            proc_cgroup=proc_cgroup,
+            uid=uid,
+        )
+        prev_boot = prev.get("boot_id")
+        prev_mgr = prev.get("manager_id")
+        boot_id = (
+            live_boot_id
+            if live_boot_id is not None
+            else (prev_boot if isinstance(prev_boot, str) and prev_boot else None)
+        )
+        manager_id = (
+            live_manager_id
+            if live_manager_id is not None
+            else (prev_mgr if isinstance(prev_mgr, str) and prev_mgr else None)
+        )
+        raw_slice = prev.get("slice")
+        target_slice = (
+            raw_slice if isinstance(raw_slice, str) and raw_slice else slice_name(resolved)
+        )
+        cfg_hash: str | None = (
+            prev["config_hash"] if isinstance(prev.get("config_hash"), str) else None
+        )
+        limits_dict: dict[str, str | int] | None = (
+            prev["limits"] if isinstance(prev.get("limits"), dict) else None
+        )
+        try:
+            limits = load(resolved)
+            if limits.configured:
+                cfg_hash = limits.config_hash()
+                limits_dict = limits.as_dict()
+        except ResourceConfigError:
+            pass
+
+        same_prev = (
+            prev.get("boot_id") == boot_id
+            and prev.get("manager_id") == manager_id
+            and prev.get("slice") == target_slice
+            and (cfg_hash is None or prev.get("config_hash") == cfg_hash)
+        )
+        slice_applied = bool(
+            same_prev and (prev.get("slice_applied") is True or prev.get("enforced") is True)
+        )
+
         payload: dict[str, Any] = dict(prev)
         payload["enforced"] = False
-        payload["reason"] = str(reason)[:500]
-        payload["ts"] = time.time()
-        if "slice" not in payload or not payload["slice"]:
-            payload["slice"] = slice_name(resolved)
-        if "config_hash" not in payload:
-            try:
-                limits = load(resolved)
-                if limits.configured:
-                    payload["config_hash"] = limits.config_hash()
-                    payload.setdefault("limits", limits.as_dict())
-            except ResourceConfigError:
-                pass
+        payload["slice_applied"] = slice_applied
+        payload["reason"] = reason_str
+        payload["ts"] = now
+        payload["slice"] = target_slice
+        payload["boot_id"] = boot_id
+        payload["manager_id"] = manager_id
+        if cfg_hash is not None:
+            payload["config_hash"] = cfg_hash
+        if limits_dict is not None:
+            payload["limits"] = limits_dict
+        payload["scope_error"] = {
+            "reason": reason_str,
+            "ts": now,
+            "config_hash": cfg_hash,
+            "slice": target_slice,
+            "boot_id": boot_id,
+            "manager_id": manager_id,
+        }
         _write_state(marker, payload)
     except Exception:  # noqa: BLE001 - best-effort marker, never raises
         pass
+
+
+def note_enforced_scope(
+    home: Path | str | None,
+    *,
+    boot_id_path: Path = DEFAULT_BOOT_ID_PATH,
+    runtime_dir: Path | str | None = None,
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+    proc_cgroup: Path = Path("/proc/self/cgroup"),
+    uid: int | None = None,
+) -> None:
+    """Clear any active `scope_error` for the current `(config_hash, slice, boot_id,
+    manager_id)` and restore `enforced=True` if slice properties were applied in this
+    lifetime. Never raises."""
+    try:
+        resolved = _home_dir(home)
+        marker = resolved / "run" / STATE_FILE
+        prev = _read_state(marker)
+        if prev is None or "scope_error" not in prev:
+            return
+        limits = load(resolved)
+        if not limits.configured:
+            return
+        cfg_hash = limits.config_hash()
+        target_slice = slice_name(resolved)
+        live_boot_id, live_manager_id = current_manager_identity(
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
+            cgroup_root=cgroup_root,
+            proc_cgroup=proc_cgroup,
+            uid=uid,
+        )
+        prev_boot = prev.get("boot_id")
+        prev_mgr = prev.get("manager_id")
+        boot_id = (
+            live_boot_id
+            if live_boot_id is not None
+            else (prev_boot if isinstance(prev_boot, str) and prev_boot else None)
+        )
+        manager_id = (
+            live_manager_id
+            if live_manager_id is not None
+            else (prev_mgr if isinstance(prev_mgr, str) and prev_mgr else None)
+        )
+        if (
+            _matching_scope_error(
+                prev,
+                config_hash=cfg_hash,
+                slice_unit=target_slice,
+                boot_id=boot_id,
+                manager_id=manager_id,
+            )
+            is None
+        ):
+            return
+        payload: dict[str, Any] = dict(prev)
+        payload.pop("scope_error", None)
+        payload["ts"] = time.time()
+        if (
+            payload.get("slice_applied") is True
+            and payload.get("config_hash") == cfg_hash
+            and payload.get("slice") == target_slice
+            and boot_id is not None
+            and manager_id is not None
+            and payload.get("boot_id") == boot_id
+            and payload.get("manager_id") == manager_id
+        ):
+            payload["enforced"] = True
+            payload["reason"] = None
+        _write_state(marker, payload)
+    except Exception:  # noqa: BLE001 - best-effort marker, never raises
+        pass
+
+
+def _read_log_since(log_path: Path, offset: int, max_bytes: int = 16384) -> str:
+    """Read newly written bytes from `log_path` starting at `offset` (best-effort)."""
+    try:
+        with open(log_path, "rb") as f:
+            f.seek(max(0, offset))
+            raw = f.read(max_bytes)
+    except OSError:
+        return ""
+    return raw.decode("utf-8", errors="replace")
+
+
+def popen_scoped(
+    home: Path | str | None,
+    *,
+    plain_argv: Sequence[str],
+    plain_env: Mapping[str, str],
+    log_path: Path,
+    log_mode: str = "ab",
+    scoped_argv: Sequence[str] | None = None,
+    scoped_env: Mapping[str, str] | None = None,
+    kind: str = "workload",
+    prefix: Sequence[str] | None = None,
+    probe_s: float | None = None,
+    cwd: Path | str | None = None,
+    stdin: Any = subprocess.DEVNULL,
+    start_new_session: bool = True,
+    platform: str | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+    runner: RunCallable | None = None,
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+    proc_cgroup: Path = Path("/proc/self/cgroup"),
+    boot_id_path: Path = DEFAULT_BOOT_ID_PATH,
+    runtime_dir: Path | str | None = None,
+    uid: int | None = None,
+) -> subprocess.Popen[Any]:
+    """Launch a detached workload via `subprocess.Popen`, wrapping it in `systemd-run` when
+    resource limits are enforced.
+
+    When `systemd-run` fails before executing the workload (`FileNotFoundError` or
+    `units.scope_failed`), records the failure via `note_unenforced()` and falls back ONCE
+    to launching `plain_argv` with `plain_env`. Never double-runs a workload that executed
+    and exited non-zero on its own.
+    """
+    resolved_prefix = (
+        list(prefix)
+        if prefix is not None
+        else workload_scope_prefix(
+            home,
+            kind=kind,
+            platform=platform,
+            which=which,
+            runner=runner,
+            cgroup_root=cgroup_root,
+            proc_cgroup=proc_cgroup,
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
+            uid=uid,
+        )
+    )
+
+    def _launch(argv: Sequence[str], env: Mapping[str, str]) -> subprocess.Popen[Any]:
+        with open(log_path, log_mode) as log_f:
+            return subprocess.Popen(
+                list(argv),
+                cwd=cwd,
+                env=dict(env),
+                stdin=stdin,
+                stdout=log_f,
+                stderr=subprocess.STDOUT,
+                start_new_session=start_new_session,
+            )
+
+    if not resolved_prefix:
+        return _launch(plain_argv, plain_env)
+
+    if log_mode.startswith("w"):
+        offset = 0
+    else:
+        try:
+            offset = log_path.stat().st_size
+        except OSError:
+            offset = 0
+
+    s_argv = list(plain_argv if scoped_argv is None else scoped_argv)
+    s_env = plain_env if scoped_env is None else scoped_env
+    id_kwargs: dict[str, Any] = {
+        "boot_id_path": boot_id_path,
+        "runtime_dir": runtime_dir,
+        "cgroup_root": cgroup_root,
+        "proc_cgroup": proc_cgroup,
+        "uid": uid,
+    }
+
+    try:
+        proc = _launch([*resolved_prefix, *s_argv], s_env)
+    except FileNotFoundError:
+        note_unenforced(home, "systemd-run went away", **id_kwargs)
+        return _launch(plain_argv, plain_env)
+
+    timeout = DEFAULT_SCOPE_PROBE_S if probe_s is None else probe_s
+    try:
+        rc = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        note_enforced_scope(home, **id_kwargs)
+        return proc
+
+    if rc == 0:
+        note_enforced_scope(home, **id_kwargs)
+        return proc
+
+    written = _read_log_since(log_path, offset)
+    if units.scope_failed(rc, written):
+        lines = [ln.strip() for ln in written.splitlines() if ln.strip()]
+        first_line = lines[0] if lines else "failed"
+        note_unenforced(home, f"systemd-run failed: {first_line}", **id_kwargs)
+        return _launch(plain_argv, plain_env)
+
+    note_enforced_scope(home, **id_kwargs)
+    return proc
 
 
 def inspect(
@@ -812,6 +1321,8 @@ def inspect(
     which: Callable[[str], str | None] = shutil.which,
     cgroup_root: Path = Path("/sys/fs/cgroup"),
     proc_cgroup: Path = Path("/proc/self/cgroup"),
+    boot_id_path: Path = DEFAULT_BOOT_ID_PATH,
+    runtime_dir: Path | str | None = None,
     uid: int | None = None,
 ) -> dict[str, Any]:
     """Strictly read-only inspection of per-home resource limit status.
@@ -892,11 +1403,12 @@ def inspect(
             reason=prereq_err,
         )
 
+    cfg_hash = limits.config_hash()
     state = _read_state(marker)
     if (
         state is None
-        or state.get("config_hash") != limits.config_hash()
-        or (state.get("slice") is not None and state.get("slice") != target_slice)
+        or state.get("config_hash") != cfg_hash
+        or state.get("slice") != target_slice
     ):
         return _status_dict(
             config_path=cfg_path,
@@ -907,6 +1419,45 @@ def inspect(
             slice_unit=target_slice,
             limits=limits_dict,
             reason=NOT_APPLIED_REASON,
+        )
+
+    live_boot_id, live_manager_id = current_manager_identity(
+        boot_id_path=boot_id_path,
+        runtime_dir=runtime_dir,
+        cgroup_root=cgroup_root,
+        proc_cgroup=proc_cgroup,
+        uid=uid,
+    )
+    active_scope_err = _matching_scope_error(
+        state,
+        config_hash=cfg_hash,
+        slice_unit=target_slice,
+        boot_id=live_boot_id,
+        manager_id=live_manager_id,
+    )
+    if active_scope_err is not None:
+        return _status_dict(
+            config_path=cfg_path,
+            configured=True,
+            status=STATUS_UNENFORCED,
+            enforced=False,
+            backend=None,
+            slice_unit=target_slice,
+            limits=limits_dict,
+            reason=str(active_scope_err["reason"]),
+        )
+
+    mismatch = _lifetime_mismatch_reason(state, live_boot_id, live_manager_id)
+    if mismatch is not None:
+        return _status_dict(
+            config_path=cfg_path,
+            configured=True,
+            status=STATUS_UNENFORCED,
+            enforced=False,
+            backend=None,
+            slice_unit=target_slice,
+            limits=limits_dict,
+            reason=mismatch,
         )
 
     enforced = state.get("enforced")

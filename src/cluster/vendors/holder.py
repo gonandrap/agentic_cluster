@@ -596,11 +596,20 @@ def _spawn(d: Path, launch: Mapping[str, Any], env: Mapping[str, str], *, cli: s
     (d / "stop").unlink(missing_ok=True)
     ch = launch.get("cluster_home")
     kind = verb.removesuffix("-holder") or "holder"
-    prefix = resources.workload_scope_prefix(ch, kind=kind) if ch else []
-    with open(d / "holder.log", "ab") as log:
-        subprocess.Popen([*prefix, *cluster_argv(str(launch.get("cluster_bin") or "")), verb,
-                          str(d)], cwd=str(d), env=dict(env), stdin=subprocess.DEVNULL, stdout=log,
-                         stderr=log, start_new_session=True)
+    plain_argv = [*cluster_argv(str(launch.get("cluster_bin") or "")), verb, str(d)]
+    plain_env = dict(env)
+    resources.popen_scoped(
+        ch if ch else None,
+        plain_argv=plain_argv,
+        plain_env=plain_env,
+        log_path=d / "holder.log",
+        log_mode="ab",
+        kind=kind,
+        prefix=[] if not ch else None,
+        cwd=str(d),
+        stdin=subprocess.DEVNULL,
+        start_new_session=True,
+    )
 
 
 def _wait(d: Path, ready: Callable[[dict[str, Any]], bool], verb: str) -> None:

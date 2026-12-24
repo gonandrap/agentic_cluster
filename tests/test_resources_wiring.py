@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -53,9 +54,17 @@ def _write_limits(
 def _seed_enforced_linux(
     cluster_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     *, systemd_run_body: str | None = None, systemctl_body: str | None = None,
+    boot_id: str = "11111111-2222-3333-4444-555555555555",
 ) -> tuple[Path, Path, str, str]:
-    """Configure Linux cgroup v2 mocks and stub `systemctl` + `systemd-run` on `PATH`."""
+    """Configure Linux cgroup v2 mocks, fake user-manager identity, and stub
+    `systemctl` + `systemd-run` on `PATH`."""
     cg_root, proc_cg = _make_cgroup_tree(tmp_path, uid=1000)
+    boot_id_path = tmp_path / "boot_id"
+    boot_id_path.write_text(f"{boot_id}\n", encoding="utf-8")
+    runtime_dir = tmp_path / "runtime"
+    priv_sock = runtime_dir / "systemd" / "private"
+    priv_sock.parent.mkdir(parents=True, exist_ok=True)
+    priv_sock.write_text("sock\n", encoding="utf-8")
     sbin = tmp_path / "sbin"
     sd_run = _stub(
         sbin / "systemd-run",
@@ -77,6 +86,29 @@ def _seed_enforced_linux(
         return orig_delegated(cgroup_root=cg_root, proc_cgroup=proc_cg, uid=1000)
 
     monkeypatch.setattr(resources, "delegated_controllers", fake_delegated)
+    orig_identity = resources.current_manager_identity
+
+    def fake_identity(
+        *,
+        boot_id_path: Path = boot_id_path,
+        runtime_dir: Path | str | None = runtime_dir,
+        cgroup_root: Path = cg_root,
+        proc_cgroup: Path = proc_cg,
+        uid: int | None = 1000,
+    ) -> tuple[str | None, str | None]:
+        resolved_boot = (
+            boot_id_path if boot_id_path != resources.DEFAULT_BOOT_ID_PATH else tmp_path / "boot_id"
+        )
+        resolved_rt = runtime_dir if runtime_dir is not None else tmp_path / "runtime"
+        return orig_identity(
+            boot_id_path=resolved_boot,
+            runtime_dir=resolved_rt,
+            cgroup_root=cg_root,
+            proc_cgroup=proc_cg,
+            uid=1000,
+        )
+
+    monkeypatch.setattr(resources, "current_manager_identity", fake_identity)
     return cg_root, proc_cg, sd_run, sd_ctl
 
 
@@ -482,9 +514,15 @@ def test_agy_spawn_prepends_prefix_on_linux_and_omits_when_unconfigured_or_macos
 
     recorded: list[tuple[list[str], dict[str, Any]]] = []
 
+    class _RunningProc:
+        pid = 12345
+
+        def wait(self, timeout: float | None = None) -> int:
+            raise subprocess.TimeoutExpired(cmd="fake", timeout=timeout or 0.0)
+
     def fake_popen(argv: list[str], **kwargs: Any) -> Any:
         recorded.append((list(argv), kwargs))
-        return None
+        return _RunningProc()
 
     monkeypatch.setattr(agy.subprocess, "Popen", fake_popen)
 
@@ -538,9 +576,15 @@ def test_holder_spawn_prepends_prefix_on_linux_and_omits_when_unconfigured_or_ma
 
     recorded: list[tuple[list[str], dict[str, Any]]] = []
 
+    class _RunningProc:
+        pid = 12346
+
+        def wait(self, timeout: float | None = None) -> int:
+            raise subprocess.TimeoutExpired(cmd="fake", timeout=timeout or 0.0)
+
     def fake_popen(argv: list[str], **kwargs: Any) -> Any:
         recorded.append((list(argv), kwargs))
-        return None
+        return _RunningProc()
 
     monkeypatch.setattr(holder.subprocess, "Popen", fake_popen)
 
@@ -710,3 +754,326 @@ def test_cli_verbs_unchanged():
     from cluster import cli
 
     assert "resources" not in cli.VERBS
+
+
+# ---------------------------------------------------------------------------
+# 7. Scoped Popen fallback & non-double-run tests (agy, holder, start_tests)
+# ---------------------------------------------------------------------------
+
+
+def _wait_for_file(path: Path, timeout_s: float = 5.0) -> str:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if path.is_file() and path.read_text(encoding="utf-8").strip():
+            return path.read_text(encoding="utf-8")
+        time.sleep(0.02)
+    raise AssertionError(f"timed out waiting for {path}")
+
+
+def test_agy_spawn_systemd_run_scope_failed_and_file_not_found_fallback(
+    cluster_home, tmp_path, monkeypatch
+):
+    fake_bin = tmp_path / "bin"
+    _stub(fake_bin / "agy", "exit 0")
+    ran_file = tmp_path / "agy-fallback.log"
+    fake_cluster = _stub(fake_bin / "cluster", f'echo "$@" >> {ran_file}\nexit 0')
+    d = tmp_path / "agy-sess"
+    d.mkdir()
+    launch = {"cluster_home": str(cluster_home), "cluster_bin": fake_cluster}
+
+    # Case 1: systemd-run fails with scope_failed stderr
+    _write_limits(cluster_home, 'memory_max = "4G"\n')
+    _seed_enforced_linux(
+        cluster_home,
+        tmp_path,
+        monkeypatch,
+        systemd_run_body='echo "Failed to connect to bus: No medium found" >&2; exit 1',
+    )
+    monkeypatch.setattr(resources, "_default_run", lambda argv, timeout=None: (0, "", ""))
+    env = {**os.environ, "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}"}
+
+    agy._spawn(d, launch, env)
+    text = _wait_for_file(ran_file)
+    assert len(text.splitlines()) == 1
+    assert f"agy-holder {d}" in text
+
+    # note_unenforced recorded AND subsequent apply() does NOT erase the failure
+    insp = resources.inspect(cluster_home)
+    assert insp["status"] == resources.STATUS_UNENFORCED
+    assert insp["reason"] is not None and "Failed to connect to bus" in insp["reason"]
+    after_tick = resources.apply(cluster_home)
+    assert after_tick["status"] == resources.STATUS_UNENFORCED
+    assert after_tick["reason"] == insp["reason"]
+
+    # Case 2: systemd-run raises FileNotFoundError (disappears between which() and Popen)
+    ran_file.unlink()
+    resources.apply(cluster_home, force=True)
+    real_popen = subprocess.Popen
+    calls: list[list[str]] = []
+
+    def flaky_popen(argv: list[str], **kwargs: Any) -> Any:
+        calls.append(list(argv))
+        if argv[0].endswith("systemd-run"):
+            raise FileNotFoundError("systemd-run gone")
+        return real_popen(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", flaky_popen)
+    agy._spawn(d, launch, env)
+    text2 = _wait_for_file(ran_file)
+    assert len(text2.splitlines()) == 1
+    assert len(calls) == 2
+    assert calls[0][0].endswith("systemd-run")
+    assert calls[1][0] == fake_cluster
+    insp2 = resources.inspect(cluster_home)
+    assert insp2["status"] == resources.STATUS_UNENFORCED
+    assert insp2["reason"] == "systemd-run went away"
+    assert resources.apply(cluster_home)["status"] == resources.STATUS_UNENFORCED
+
+
+def test_holder_spawn_systemd_run_scope_failed_and_file_not_found_fallback(
+    cluster_home, tmp_path, monkeypatch
+):
+    fake_bin = tmp_path / "bin"
+    _stub(fake_bin / "codex", "exit 0")
+    ran_file = tmp_path / "codex-fallback.log"
+    fake_cluster = _stub(fake_bin / "cluster", f'echo "$@" >> {ran_file}\nexit 0')
+    d = tmp_path / "codex-sess"
+    d.mkdir()
+    launch = {"cluster_home": str(cluster_home), "cluster_bin": fake_cluster}
+
+    # Case 1: systemd-run fails with scope_failed stderr
+    _write_limits(cluster_home, "tasks_max = 100\n")
+    _seed_enforced_linux(
+        cluster_home,
+        tmp_path,
+        monkeypatch,
+        systemd_run_body='echo "Failed to start transient scope unit: Unit exists" >&2; exit 1',
+    )
+    monkeypatch.setattr(resources, "_default_run", lambda argv, timeout=None: (0, "", ""))
+    env = {**os.environ, "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}"}
+
+    holder._spawn(d, launch, env, cli="codex", verb="codex-holder")
+    text = _wait_for_file(ran_file)
+    assert len(text.splitlines()) == 1
+    assert f"codex-holder {d}" in text
+
+    insp = resources.inspect(cluster_home)
+    assert insp["status"] == resources.STATUS_UNENFORCED
+    assert insp["reason"] is not None and "Failed to start transient scope unit" in insp["reason"]
+    assert resources.apply(cluster_home)["status"] == resources.STATUS_UNENFORCED
+
+    # Case 2: FileNotFoundError fallback
+    ran_file.unlink()
+    resources.apply(cluster_home, force=True)
+    real_popen = subprocess.Popen
+    calls: list[list[str]] = []
+
+    def flaky_popen(argv: list[str], **kwargs: Any) -> Any:
+        calls.append(list(argv))
+        if argv[0].endswith("systemd-run"):
+            raise FileNotFoundError("systemd-run gone")
+        return real_popen(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", flaky_popen)
+    holder._spawn(d, launch, env, cli="codex", verb="codex-holder")
+    text2 = _wait_for_file(ran_file)
+    assert len(text2.splitlines()) == 1
+    assert len(calls) == 2
+    assert calls[1][0] == fake_cluster
+    assert resources.inspect(cluster_home)["reason"] == "systemd-run went away"
+    assert resources.apply(cluster_home)["status"] == resources.STATUS_UNENFORCED
+
+
+def test_start_tests_systemd_run_scope_failed_and_file_not_found_fallback_hermetic(
+    conn, cluster_home, tmp_path, monkeypatch
+):
+    wt = tmp_path / "verify-wt"
+    wt.mkdir()
+    ctx = _make_queue_ctx(conn, cluster_home, wt)
+    monkeypatch.setattr(qs, "aux_worktree", lambda _ctx, _name, _sha: wt)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/1000")
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+
+    # Case 1: systemd-run fails with scope_failed stderr
+    _write_limits(cluster_home, 'memory_max = "2G"\n')
+    _seed_enforced_linux(
+        cluster_home,
+        tmp_path,
+        monkeypatch,
+        systemd_run_body='echo "Failed to connect to bus: No medium found" >&2; exit 1',
+    )
+    monkeypatch.setattr(resources, "_default_run", lambda argv, timeout=None: (0, "", ""))
+
+    run_count = tmp_path / "test-runs.log"
+    cmd_env = tmp_path / "fallback-env.txt"
+    test_cmd = (
+        f'echo ran >> {run_count}; '
+        f'printf "XDG=%s\\nDBUS=%s\\n" "${{XDG_RUNTIME_DIR-UNSET}}"'
+        f' "${{DBUS_SESSION_BUS_ADDRESS-UNSET}}" > {cmd_env}'
+    )
+    qs.start_tests(ctx, 10, "aaaa1111bbbb2222", test_cmd, deadline=1060.0)
+
+    deadline = time.monotonic() + 10.0
+    result = None
+    while time.monotonic() < deadline:
+        result = qs.poll_tests(ctx, 10, "aaaa1111bbbb2222")
+        if result is not None and result[0] != "pending":
+            break
+        time.sleep(0.02)
+
+    assert result is not None and result[0] == "green", result
+    assert len(run_count.read_text(encoding="utf-8").splitlines()) == 1
+    assert cmd_env.read_text(encoding="utf-8").splitlines() == [
+        "XDG=UNSET",
+        "DBUS=UNSET",
+    ]
+    insp = resources.inspect(cluster_home)
+    assert insp["status"] == resources.STATUS_UNENFORCED
+    assert insp["reason"] is not None and "Failed to connect to bus" in insp["reason"]
+    # Next apply() tick does NOT erase the failure
+    assert resources.apply(cluster_home)["status"] == resources.STATUS_UNENFORCED
+
+    # Case 2: FileNotFoundError fallback keeps hermetic plain_env (no XDG/DBUS)
+    run_count.unlink()
+    cmd_env.unlink()
+    resources.apply(cluster_home, force=True)
+    real_popen = subprocess.Popen
+    popen_envs: list[tuple[list[str], dict[str, str]]] = []
+
+    def flaky_popen(argv: list[str], **kwargs: Any) -> Any:
+        popen_envs.append((list(argv), dict(kwargs["env"])))
+        if argv[0].endswith("systemd-run"):
+            raise FileNotFoundError("systemd-run gone")
+        return real_popen(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", flaky_popen)
+    qs.start_tests(ctx, 11, "cccc3333dddd4444", test_cmd, deadline=1060.0)
+
+    deadline = time.monotonic() + 10.0
+    result2 = None
+    while time.monotonic() < deadline:
+        result2 = qs.poll_tests(ctx, 11, "cccc3333dddd4444")
+        if result2 is not None and result2[0] != "pending":
+            break
+        time.sleep(0.02)
+
+    assert result2 is not None and result2[0] == "green", result2
+    assert len(run_count.read_text(encoding="utf-8").splitlines()) == 1
+    assert len(popen_envs) == 2
+    assert popen_envs[0][0][0].endswith("systemd-run")
+    assert "XDG_RUNTIME_DIR" not in popen_envs[1][1]
+    assert "DBUS_SESSION_BUS_ADDRESS" not in popen_envs[1][1]
+    assert cmd_env.read_text(encoding="utf-8").splitlines() == [
+        "XDG=UNSET",
+        "DBUS=UNSET",
+    ]
+    assert resources.inspect(cluster_home)["reason"] == "systemd-run went away"
+    assert resources.apply(cluster_home)["status"] == resources.STATUS_UNENFORCED
+
+
+def test_start_tests_nonzero_test_exit_is_not_double_run(
+    conn, cluster_home, tmp_path, monkeypatch
+):
+    wt = tmp_path / "verify-wt"
+    wt.mkdir()
+    ctx = _make_queue_ctx(conn, cluster_home, wt)
+    monkeypatch.setattr(qs, "aux_worktree", lambda _ctx, _name, _sha: wt)
+    _write_limits(cluster_home, 'memory_max = "2G"\n')
+    _seed_enforced_linux(cluster_home, tmp_path, monkeypatch)
+    monkeypatch.setattr(resources, "_default_run", lambda argv, timeout=None: (0, "", ""))
+
+    run_count = tmp_path / "nonzero-runs.log"
+    test_cmd = f'echo ran >> {run_count}; echo "assertion failed" >&2; exit 2'
+    qs.start_tests(ctx, 12, "eeee5555ffff6666", test_cmd, deadline=1060.0)
+
+    deadline = time.monotonic() + 10.0
+    result = None
+    while time.monotonic() < deadline:
+        result = qs.poll_tests(ctx, 12, "eeee5555ffff6666")
+        if result is not None and result[0] != "pending":
+            break
+        time.sleep(0.02)
+
+    assert result is not None and result[0] == "red", result
+    assert len(run_count.read_text(encoding="utf-8").splitlines()) == 1
+    assert resources.inspect(cluster_home)["status"] == resources.STATUS_ENFORCED
+
+    # Also verify popen_scoped directly when the scoped process itself exits non-zero
+    # (not matching units.scope_failed) -> NOT double-run and remains enforced
+    direct_runs = tmp_path / "direct-nonzero.log"
+    log_path = tmp_path / "direct.log"
+    proc = resources.popen_scoped(
+        cluster_home,
+        plain_argv=["sh", "-c", f'echo ran >> {direct_runs}; echo "app crash" >&2; exit 3'],
+        plain_env=dict(os.environ),
+        log_path=log_path,
+        log_mode="wb",
+        kind="test",
+        probe_s=1.0,
+    )
+    assert proc.wait(timeout=5.0) == 3
+    assert len(direct_runs.read_text(encoding="utf-8").splitlines()) == 1
+    assert resources.inspect(cluster_home)["status"] == resources.STATUS_ENFORCED
+
+
+def test_claude_bg_success_clears_prior_scope_error_via_note_enforced_scope(
+    fake_claude, cluster_home, tmp_path, monkeypatch
+):
+    _write_limits(cluster_home, 'memory_max = "4G"\n')
+    _seed_enforced_linux(cluster_home, tmp_path, monkeypatch)
+    monkeypatch.setattr(resources, "_default_run", lambda argv, timeout=None: (0, "", ""))
+    monkeypatch.setattr(units, "own_unit", lambda *_a, **_k: None)
+
+    # Apply once, then record a scope_error; force=True isn't needed if a scoped launch succeeds
+    resources.apply(cluster_home)
+    resources.note_unenforced(cluster_home, "systemd-run failed: transient bus hiccup")
+    assert resources.inspect(cluster_home)["status"] == resources.STATUS_UNENFORCED
+
+    # Simulate a scoped launch where workload_scope_prefix is passed through and succeeds
+    sd_run = shutil.which("systemd-run")
+    assert sd_run is not None
+    monkeypatch.setattr(
+        resources,
+        "workload_scope_prefix",
+        lambda *_a, **_k: [
+            sd_run,
+            "--user",
+            "--scope",
+            f"--slice={resources.slice_name(cluster_home)}",
+            "--collect",
+            "--quiet",
+            "--unit=cluster-claude-test",
+            "--",
+        ],
+    )
+    env = harness.scrub_env(dict(os.environ))
+    p = sessions._claude(["--bg", "-n", "k-00000001-lead-lead-9", "--", "hi"],
+                         str(tmp_path), env, cluster_home=cluster_home)
+    assert p.returncode == 0, p.stderr
+    insp = resources.inspect(cluster_home)
+    assert insp["status"] == resources.STATUS_ENFORCED
+    assert insp["enforced"] is True
+    assert insp["reason"] is None
+
+
+def test_status_and_snapshot_stale_boot_marker_leak_no_host_paths(
+    cli, conn, cluster_home, tmp_path, monkeypatch
+):
+    _write_limits(cluster_home)
+    _seed_enforced_linux(cluster_home, tmp_path, monkeypatch, boot_id="boot-old")
+    monkeypatch.setattr(resources, "_default_run", lambda argv, timeout=None: (0, "", ""))
+    assert resources.apply(cluster_home)["status"] == resources.STATUS_ENFORCED
+
+    # Reboot: boot_id changes
+    (tmp_path / "boot_id").write_text("boot-new\n", encoding="utf-8")
+    code, out = cli("status")
+    assert code == 0, out
+    res = out["resources"]
+    assert res["status"] == resources.STATUS_UNENFORCED
+    assert res["enforced"] is False
+    assert res["reason"] is not None and "previous boot" in res["reason"]
+    snap = snapshot.snapshot(conn, time.time(), cluster_home)
+    assert snap["resources"] == res
+    for payload in (json.dumps(out), json.dumps(snap)):
+        for marker in (str(cluster_home), str(cluster_home.resolve()), str(tmp_path)):
+            assert marker not in payload
