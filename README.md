@@ -191,7 +191,29 @@ tasks_max = 2048          # maximum threads/processes (integer >= 1)
   the supervisor.
 - **macOS (unenforced):** Resource limits are parsed and reported, but enforce nothing on
   macOS. Both `cluster status` and `cluster doctor` report them as `"configured, unenforced"`
-  (and `cluster doctor` emits a problem line noting that limits are not enforced).
+  (and `cluster doctor` emits a problem line noting that limits are not enforced). macOS has
+  no native public equivalent to Linux cgroups v2 and no drop-in open-source solution to
+  enforce aggregate per-home caps (`memory_max`, `memory_high`, `memory_swap_max`,
+  `cpu_quota`, `tasks_max`) across native macOS process trees without a custom daemon:
+  - **XNU coalitions (closest kernel concept):** Private entitlement-gated API, unavailable to
+    userland tools or `launchd`.
+  - **`launchd` `SoftResourceLimits`/`HardResourceLimits` and `setrlimit(2)`:** Per-process
+    rather than aggregate across workloads (except `RLIMIT_NPROC`, which is per-UID and would
+    cap the entire user session and supervisor); `RLIMIT_RSS` is advisory only; `RLIMIT_CPU`
+    caps cumulative CPU seconds rather than CPU bandwidth percentage; no swap cap or
+    `memory_high`.
+  - **`taskpolicy -m <MiB>` (jetsam):** Hard memory kill on the direct process only, not
+    inherited by child processes and not aggregated across a process tree; `taskpolicy -b`/`-c`
+    and `launchd` `ProcessType=Background` only lower scheduling/QoS/I/O priority, not numeric
+    caps.
+  - **Open-source host-native tools (e.g. `cpulimit`):** Per-PID `SIGSTOP`/`SIGCONT` polling
+    hacks with no memory, swap, or task-count caps, unsuitable for forking/interactive agent
+    CLIs.
+  - **Escape hatch (Linux VM):** If hard resource limits are needed on a Mac, run the cluster
+    inside a Linux VM/container runtime (e.g. Lima, Colima, Docker/Podman, or Apple
+    Containerization) for real Linux cgroup v2 or VM-level CPU and memory caps — at the cost
+    of running workloads, CLIs, credentials, and `test_cmd` in Linux rather than natively on
+    macOS.
 
 ## Upgrading
 
