@@ -257,6 +257,8 @@ def _claude(args: Sequence[str], cwd: Path | str | None, env: Mapping[str, str],
                                    capture_output=True, text=True, timeout=timeout)
                 if not units.scope_failed(p.returncode, p.stderr):
                     units.note_scoped(Path(ch))
+                    if res_prefix:
+                        resources.note_enforced_scope(ch)
                     return p
                 why = (p.stderr or "").strip().splitlines()[0] if p.stderr.strip() else "failed"
             except FileNotFoundError:

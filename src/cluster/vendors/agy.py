@@ -379,12 +379,20 @@ def _spawn(d: Path, launch: Mapping[str, Any], env: Mapping[str, str]) -> None:
         raise HolderError("cli_missing", "agy is not on PATH")
     (d / "stop").unlink(missing_ok=True)
     ch = launch.get("cluster_home")
-    prefix = resources.workload_scope_prefix(ch, kind="agy") if ch else []
-    with open(d / "holder.log", "ab") as log:
-        subprocess.Popen([*prefix, *cluster_argv(str(launch.get("cluster_bin") or "")),
-                          "agy-holder", str(d)], cwd=str(d), env=dict(env),
-                         stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                         start_new_session=True)
+    plain_argv = [*cluster_argv(str(launch.get("cluster_bin") or "")), "agy-holder", str(d)]
+    plain_env = dict(env)
+    resources.popen_scoped(
+        ch if ch else None,
+        plain_argv=plain_argv,
+        plain_env=plain_env,
+        log_path=d / "holder.log",
+        log_mode="ab",
+        kind="agy",
+        prefix=[] if not ch else None,
+        cwd=str(d),
+        stdin=subprocess.DEVNULL,
+        start_new_session=True,
+    )
 
 
 def _wait(d: Path, ready: Any) -> None:

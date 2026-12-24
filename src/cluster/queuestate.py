@@ -455,28 +455,40 @@ def start_tests(ctx: Ctx, pr: int, sha: str, command: str, deadline: float) -> N
     (scratch / ".config" / "gh").mkdir(parents=True)
     log, exit_file = root / f"pr-{pr}-{sha[:12]}.log", root / f"pr-{pr}-{sha[:12]}.exit"
     exit_file.unlink(missing_ok=True)
-    prefix = resources.workload_scope_prefix(ctx.home, kind="test")
-    popen_env = {**test_env(ctx, scratch), "PWD": str(wt)}
-    if prefix:
-        for var in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
-            if var in os.environ:
-                popen_env[var] = os.environ[var]
-        argv = [
-            *prefix,
-            "sh",
-            "-c",
-            'unset DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR; sh -c "$1"; echo $? > "$2"',
-            "cluster-test",
-            command,
-            str(exit_file),
-        ]
-    else:
-        argv = ["sh", "-c", 'sh -c "$1"; echo $? > "$2"', "cluster-test", command, str(exit_file)]
-    with open(log, "w") as f:
-        proc = subprocess.Popen(
-            argv,
-            cwd=wt, stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-            env=popen_env, start_new_session=True)
+    plain_env = {**test_env(ctx, scratch), "PWD": str(wt)}
+    plain_argv = [
+        "sh",
+        "-c",
+        'sh -c "$1"; echo $? > "$2"',
+        "cluster-test",
+        command,
+        str(exit_file),
+    ]
+    scoped_env = dict(plain_env)
+    for var in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
+        if var in os.environ:
+            scoped_env[var] = os.environ[var]
+    scoped_argv = [
+        "sh",
+        "-c",
+        'unset DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR; sh -c "$1"; echo $? > "$2"',
+        "cluster-test",
+        command,
+        str(exit_file),
+    ]
+    proc = resources.popen_scoped(
+        ctx.home,
+        plain_argv=plain_argv,
+        plain_env=plain_env,
+        scoped_argv=scoped_argv,
+        scoped_env=scoped_env,
+        log_path=log,
+        log_mode="wb",
+        kind="test",
+        cwd=wt,
+        stdin=subprocess.DEVNULL,
+        start_new_session=True,
+    )
     store(ctx.conn, key(ctx.order_id, "tests"),
           {"pr": pr, "sha": sha, "pid": proc.pid, "log": str(log), "exit_file": str(exit_file),
            "deadline": deadline, "started": ctx.now})
