@@ -120,6 +120,7 @@ from . import (
     refusals,
     registry,
     reopen,
+    resources,
     roster,
     sessions,
     subagents,
@@ -339,6 +340,15 @@ class Supervisor:
 
     # -- the tick
 
+    def _apply_resources(self) -> None:
+        """Apply per-home resource limits (`$CLUSTER_HOME/resources.toml`); cached on config
+        hash when unchanged, and never raises so a resource issue cannot crash the loop."""
+        try:
+            resources.apply(self.rt.home)
+        except Exception as exc:  # noqa: BLE001 - a resource issue never crashes the supervisor
+            print(f"cluster supervisor: resources: {type(exc).__name__}: {str(exc)[:300]}",
+                  file=sys.stderr)
+
     def tick(self, conn: sqlite3.Connection, now: float | None = None) -> TickResult:
         ts = db.now() if now is None else now
         #: the tick runs on the wall clock (no caller's fixed time): the inline queue stamps
@@ -347,6 +357,8 @@ class Supervisor:
         result = TickResult(ts)
         self._spent = {}
         self._roster = None
+        if not interrupt.stopping():
+            self._apply_resources()
         for name in STAGES:
             if interrupt.stopping():
                 # stopping: the stage in flight finished, nothing new starts
@@ -1541,6 +1553,7 @@ class Loop:
                              if os.path.isabs(self.sup.rt.cluster_bin) else None)
                 registry.register_service("supervisor", self.sup.rt.home, binary=given_bin)
             self.sup.ensure_selftest()
+            self.sup._apply_resources()
             conn = db.connect()
             with procs.running("supervisor", self.sup.rt.home):
                 while not self.stop.is_set():

@@ -84,6 +84,7 @@ from . import (
     machines,
     orderwait,
     prepush,
+    resources,
     roster,
     transcript,
     units,
@@ -238,22 +239,38 @@ def _claude(args: Sequence[str], cwd: Path | str | None, env: Mapping[str, str],
     if not filtered or shutil.which("claude", path=filtered) is None:
         raise CliMissing("claude is not on PATH")
     argv = ["claude", *args]
-    prefix, unscoped = units.scope_prefix() if "--bg" in head else ([], None)
+    res_prefix: list[str] = []
+    prefix: list[str] = []
+    unscoped: str | None = None
+    if "--bg" in head:
+        res_prefix = resources.workload_scope_prefix(ch, kind="claude")
+        if res_prefix:
+            prefix = res_prefix
+        else:
+            prefix, unscoped = units.scope_prefix()
     if unscoped is not None:
-        _unscoped(unscoped, "systemd-run is not on PATH")
+        _unscoped(unscoped, "systemd-run is not on PATH", home=Path(ch))
     try:
         if prefix:
             try:
                 p = subprocess.run([*prefix, *argv], cwd=cwd, env=run_env,
                                    capture_output=True, text=True, timeout=timeout)
                 if not units.scope_failed(p.returncode, p.stderr):
-                    units.note_scoped()
+                    units.note_scoped(Path(ch))
+                    if res_prefix:
+                        resources.note_enforced_scope(ch)
                     return p
                 why = (p.stderr or "").strip().splitlines()[0] if p.stderr.strip() else "failed"
             except FileNotFoundError:
                 why = "systemd-run went away"
-            # the call runs plain: loudly, a daemon it starts dies with this unit's next stop
-            _unscoped(units.own_unit() or "unknown", f"no scope: {why}")
+            if res_prefix:
+                resources.note_unenforced(ch, f"systemd-run failed: {why}")
+                unit = units.own_unit()
+                if unit is not None:
+                    _unscoped(unit, f"no scope: {why}", home=Path(ch))
+            else:
+                # the call runs plain: loudly, a daemon it starts dies with this unit's next stop
+                _unscoped(units.own_unit() or "unknown", f"no scope: {why}", home=Path(ch))
         return subprocess.run(argv, cwd=cwd, env=run_env, capture_output=True,
                               text=True, timeout=timeout)
     except FileNotFoundError as e:
@@ -262,14 +279,15 @@ def _claude(args: Sequence[str], cwd: Path | str | None, env: Mapping[str, str],
         raise StartFailed(f"claude {' '.join(args[:2])} took over {timeout} s") from e
 
 
-def _unscoped(unit: str, reason: str) -> None:
+def _unscoped(unit: str, reason: str, home: Path | None = None) -> None:
     """A `--bg` call runs without a scope inside `unit`: loudly, never raising. The record
     `cluster doctor` reports (`units.note_unscoped`) and one `claude_unscoped` event"""
-    units.note_unscoped(unit, reason)
+    units.note_unscoped(unit, reason, home=home)
     try:
-        if not (layout.home_dir() / "cluster.db").is_file():
+        db_file = layout.home_dir(home) / "cluster.db"
+        if not db_file.is_file():
             return
-        conn = db.connect()
+        conn = db.connect(db_file)
         try:
             with db.write(conn):
                 events.append(conn, "claude_unscoped", unit=unit, reason=reason[:300])

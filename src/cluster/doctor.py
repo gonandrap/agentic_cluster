@@ -73,6 +73,9 @@ null) and the verb still ends `ok` (exit 0): it ran and reports what it found.
   (`{pid, unit, role}`, role `daemon` or `session`), each killed by that unit's next stop;
   `claude_unscoped` (additive): the last `claude --bg` call a unit made without a scope of
   its own (`{ts, unit, reason}`) or null. A problem line each.
+- `resources` (additive): read-only status of `$CLUSTER_HOME/resources.toml`
+  (`resources.inspect`: `{config_path, configured, status, enforced, backend, slice, limits,
+  reason}`). Emits a problem line when `status` is `"configured, unenforced"` or `"invalid"`.
 - `problems`: one line each for what looks wrong (no store, an unreadable one, an older or
   newer schema, missing indexes, no or unreadable tick, an order waiting on another order
   past `wait_minutes`: which order, its PR, and that the PR's merge clears it; a stall and
@@ -103,6 +106,7 @@ from . import (
     home,
     prepush,
     procs,
+    resources,
     schema,
     stalls,
     units,
@@ -163,6 +167,7 @@ def doctor(now: float | None = None, vendors: bool = True) -> dict[str, Any]:
     problems += _schema_too_new(out, root, ts, live_holders=live_holders,
                                 version=version, commit=commit)
     problems += _claude_cgroups(out, root)
+    problems += _resources(out, root)
     out["vendors"] = vendor_lines(os.environ) if vendors else None
     out["guard_unknown"] = None
     if out["db_exists"] and out["schema_version"]:
@@ -264,6 +269,24 @@ def _claude_cgroups(out: dict[str, Any], root: Path) -> list[str]:
                         f" scope of its own ({rec.get('reason')}): a daemon it started dies"
                         f" with that unit")
     return problems
+
+
+def _resources(out: dict[str, Any], root: Path) -> list[str]:
+    """`resources`: read-only per-home resource limit status (`resources.inspect`); emits a
+    problem line when `configured, unenforced` or `invalid`. Never raises."""
+    try:
+        info = resources.inspect(root)
+    except Exception as exc:  # noqa: BLE001 - a doctor reports what it cannot read
+        out["resources"] = None
+        return [f"resources unreadable: {type(exc).__name__}: {exc}"]
+    out["resources"] = info
+    status = info.get("status")
+    reason = info.get("reason") or "unknown reason"
+    if status == resources.STATUS_UNENFORCED:
+        return [f"resource limits configured, unenforced: {reason}"]
+    if status == resources.STATUS_INVALID:
+        return [f"resources.toml invalid: {reason}"]
+    return []
 
 
 def _hook_fallback(root: Path) -> dict[str, Any]:
@@ -922,6 +945,31 @@ def render(r: dict[str, Any]) -> str:
         else f"{v['cli']} not on PATH" if v["available"]
         else "not available yet" + (f" ({v['cli']} at {v['path']})" if v["found"] else ""))
         for v in r.get("vendors") or []]
+    res = r.get("resources")
+    if isinstance(res, dict) and res.get("status") not in (None, resources.STATUS_UNCONFIGURED):
+        st = res["status"]
+        if st == resources.STATUS_ENFORCED:
+            limits = res.get("limits")
+            lim_str = (", ".join(f"{k}={v}" for k, v in limits.items())
+                       if isinstance(limits, dict) and limits else "")
+            sl = res.get("slice")
+            if sl and lim_str:
+                lines.append(f"resources   enforced ({sl}: {lim_str})")
+            elif sl:
+                lines.append(f"resources   enforced ({sl})")
+            elif lim_str:
+                lines.append(f"resources   enforced ({lim_str})")
+            else:
+                lines.append("resources   enforced")
+        elif st == resources.STATUS_UNENFORCED:
+            reason = res.get("reason")
+            lines.append(f"resources   configured, unenforced ({reason})"
+                         if reason else "resources   configured, unenforced")
+        elif st == resources.STATUS_INVALID:
+            reason = res.get("reason")
+            lines.append(f"resources   invalid ({reason})" if reason else "resources   invalid")
+        else:
+            lines.append(f"resources   {st}")
     for t in r.get("local_tests") or []:
         elapsed = f" {int(t['elapsed_s'])}s" if t.get("elapsed_s") is not None else ""
         lines.append(f"local tests {t['order_id']} PR #{t['pr']} {qs.short(t.get('sha'))}"
