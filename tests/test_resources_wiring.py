@@ -517,6 +517,9 @@ def test_agy_spawn_prepends_prefix_on_linux_and_omits_when_unconfigured_or_macos
     class _RunningProc:
         pid = 12345
 
+        def poll(self) -> int | None:
+            return None
+
         def wait(self, timeout: float | None = None) -> int:
             raise subprocess.TimeoutExpired(cmd="fake", timeout=timeout or 0.0)
 
@@ -525,6 +528,7 @@ def test_agy_spawn_prepends_prefix_on_linux_and_omits_when_unconfigured_or_macos
         return _RunningProc()
 
     monkeypatch.setattr(agy.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(resources, "_still_in_systemd_run", lambda *_a, **_k: False)
 
     # Linux with configured limits -> prefix prepended
     _write_limits(cluster_home, 'memory_max = "4G"\n')
@@ -579,6 +583,9 @@ def test_holder_spawn_prepends_prefix_on_linux_and_omits_when_unconfigured_or_ma
     class _RunningProc:
         pid = 12346
 
+        def poll(self) -> int | None:
+            return None
+
         def wait(self, timeout: float | None = None) -> int:
             raise subprocess.TimeoutExpired(cmd="fake", timeout=timeout or 0.0)
 
@@ -587,6 +594,7 @@ def test_holder_spawn_prepends_prefix_on_linux_and_omits_when_unconfigured_or_ma
         return _RunningProc()
 
     monkeypatch.setattr(holder.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(resources, "_still_in_systemd_run", lambda *_a, **_k: False)
 
     # Linux with configured limits -> prefix prepended with kind="codex"
     _write_limits(cluster_home, "tasks_max = 100\n")
@@ -1024,28 +1032,12 @@ def test_claude_bg_success_clears_prior_scope_error_via_note_enforced_scope(
     monkeypatch.setattr(resources, "_default_run", lambda argv, timeout=None: (0, "", ""))
     monkeypatch.setattr(units, "own_unit", lambda *_a, **_k: None)
 
-    # Apply once, then record a scope_error; force=True isn't needed if a scoped launch succeeds
+    # Apply once, then record a scope_error; the next real workload_scope_prefix() call
+    # retries systemd-run and a succeeding scoped launch clears scope_error automatically
     resources.apply(cluster_home)
     resources.note_unenforced(cluster_home, "systemd-run failed: transient bus hiccup")
     assert resources.inspect(cluster_home)["status"] == resources.STATUS_UNENFORCED
 
-    # Simulate a scoped launch where workload_scope_prefix is passed through and succeeds
-    sd_run = shutil.which("systemd-run")
-    assert sd_run is not None
-    monkeypatch.setattr(
-        resources,
-        "workload_scope_prefix",
-        lambda *_a, **_k: [
-            sd_run,
-            "--user",
-            "--scope",
-            f"--slice={resources.slice_name(cluster_home)}",
-            "--collect",
-            "--quiet",
-            "--unit=cluster-claude-test",
-            "--",
-        ],
-    )
     env = harness.scrub_env(dict(os.environ))
     p = sessions._claude(["--bg", "-n", "k-00000001-lead-lead-9", "--", "hi"],
                          str(tmp_path), env, cluster_home=cluster_home)

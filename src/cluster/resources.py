@@ -46,7 +46,8 @@ DARWIN_UNENFORCED_REASON = "macOS does not support cgroups; limits are configure
 NOT_APPLIED_REASON = "slice limits not yet applied by supervisor"
 DEFAULT_TIMEOUT_S = 10.0
 DEFAULT_BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
-DEFAULT_SCOPE_PROBE_S = 0.5
+DEFAULT_SCOPE_PROBE_S = 3.0
+_SCOPE_PROBE_INTERVAL_S = 0.02
 
 RunCallable = Callable[[Sequence[str], float | None], tuple[int, str, str]]
 
@@ -982,6 +983,43 @@ def _sanitize_kind(kind: str) -> str:
     return cleaned[:32] or "workload"
 
 
+def _check_scope_prereqs(
+    limits: ResourceLimits,
+    *,
+    which: Callable[[str], str | None],
+    cgroup_root: Path,
+    proc_cgroup: Path,
+    uid: int | None,
+) -> str | None:
+    """Verify `systemd-run` and required delegated cgroup v2 controllers for scoping a
+    workload into an already-applied slice. Returns `systemd-run` path or `None`."""
+    systemd_run = which("systemd-run")
+    if not systemd_run:
+        return None
+    ok, delegated, _ = delegated_controllers(
+        cgroup_root=cgroup_root, proc_cgroup=proc_cgroup, uid=uid
+    )
+    if not ok:
+        return None
+    if any(c not in delegated for c in limits.required_controllers()):
+        return None
+    return systemd_run
+
+
+def _build_scope_prefix(systemd_run: str, slice_unit: str, kind: str) -> list[str]:
+    safe_kind = _sanitize_kind(kind)
+    return [
+        systemd_run,
+        "--user",
+        "--scope",
+        f"--slice={slice_unit}",
+        "--collect",
+        "--quiet",
+        f"--unit=cluster-{safe_kind}-{secrets.token_hex(4)}",
+        "--",
+    ]
+
+
 def workload_scope_prefix(
     home: Path | str | None = None,
     *,
@@ -996,7 +1034,19 @@ def workload_scope_prefix(
     uid: int | None = None,
 ) -> list[str]:
     """Return the `systemd-run --user --scope --slice=<slice> ... --` prefix when
-    resource limits are enforced on Linux, or `[]` otherwise."""
+    slice limits are applied on Linux, or `[]` otherwise.
+
+    Still returns the scope prefix when:
+    - limits are enforced (`result["enforced"] is True`), OR
+    - the only reason `apply()` returned unenforced is a recorded `scope_error` while
+      the marker confirms `slice_applied` is True for the current `(config_hash, slice,
+      boot_id, manager_id)` and Linux scope prerequisites hold (so later spawns retry
+      `systemd-run` and clear `scope_error` once a scoped spawn succeeds), OR
+    - `resources.toml` is currently invalid (`ResourceConfigError`), while the marker
+      confirms a slice was already applied in the current `(boot_id, manager_id)` lifetime
+      and Linux scope prerequisites still hold (fail-safe: keep workloads inside the last
+      applied cap instead of running uncapped).
+    """
     result = apply(
         home,
         platform=platform,
@@ -1008,23 +1058,94 @@ def workload_scope_prefix(
         runtime_dir=runtime_dir,
         uid=uid,
     )
-    if not result["enforced"]:
+    if result["enforced"]:
+        systemd_run = which("systemd-run")
+        slice_unit = result["slice"]
+        if not systemd_run or not slice_unit:
+            return []
+        return _build_scope_prefix(systemd_run, slice_unit, kind)
+
+    plat = sys.platform if platform is None else platform
+    if not plat.startswith("linux"):
         return []
-    systemd_run = which("systemd-run")
-    slice_unit = result["slice"]
-    if not systemd_run or not slice_unit:
+
+    resolved_home = _home_dir(home)
+    marker = resolved_home / "run" / STATE_FILE
+    state = _read_state(marker)
+    if (
+        state is None
+        or state.get("slice_applied") is not True
+        or state.get("pending_clear") is True
+    ):
         return []
-    safe_kind = _sanitize_kind(kind)
-    return [
-        systemd_run,
-        "--user",
-        "--scope",
-        f"--slice={slice_unit}",
-        "--collect",
-        "--quiet",
-        f"--unit=cluster-{safe_kind}-{secrets.token_hex(4)}",
-        "--",
-    ]
+
+    live_boot_id, live_manager_id = current_manager_identity(
+        boot_id_path=boot_id_path,
+        runtime_dir=runtime_dir,
+        cgroup_root=cgroup_root,
+        proc_cgroup=proc_cgroup,
+        uid=uid,
+    )
+    if _lifetime_mismatch_reason(state, live_boot_id, live_manager_id) is not None:
+        return []
+
+    status = result["status"]
+    if status == STATUS_UNENFORCED:
+        try:
+            limits = load(resolved_home)
+        except ResourceConfigError:
+            return []
+        if not limits.configured:
+            return []
+        target_slice = slice_name(resolved_home)
+        cfg_hash = limits.config_hash()
+        if state.get("config_hash") != cfg_hash or state.get("slice") != target_slice:
+            return []
+        active_scope_err = _matching_scope_error(
+            state,
+            config_hash=cfg_hash,
+            slice_unit=target_slice,
+            boot_id=live_boot_id,
+            manager_id=live_manager_id,
+        )
+        if active_scope_err is None or result["reason"] != str(active_scope_err["reason"]):
+            return []
+        systemd_run = _check_scope_prereqs(
+            limits,
+            which=which,
+            cgroup_root=cgroup_root,
+            proc_cgroup=proc_cgroup,
+            uid=uid,
+        )
+        if not systemd_run:
+            return []
+        return _build_scope_prefix(systemd_run, target_slice, kind)
+
+    if status == STATUS_INVALID:
+        marker_slice = state.get("slice")
+        if not isinstance(marker_slice, str) or not marker_slice:
+            return []
+        raw_limits = state.get("limits")
+        if not isinstance(raw_limits, Mapping):
+            return []
+        try:
+            marker_limits = parse(raw_limits)
+        except ResourceConfigError:
+            return []
+        if not marker_limits.configured:
+            return []
+        systemd_run = _check_scope_prereqs(
+            marker_limits,
+            which=which,
+            cgroup_root=cgroup_root,
+            proc_cgroup=proc_cgroup,
+            uid=uid,
+        )
+        if not systemd_run:
+            return []
+        return _build_scope_prefix(systemd_run, marker_slice, kind)
+
+    return []
 
 
 def note_unenforced(
@@ -1204,6 +1325,71 @@ def _read_log_since(log_path: Path, offset: int, max_bytes: int = 16384) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
+def _argv_matches_systemd_run(tokens: Sequence[str], systemd_run_exe: str) -> bool:
+    for tok in tokens[:2]:
+        if not tok:
+            continue
+        if systemd_run_exe and tok == systemd_run_exe:
+            return True
+        if os.path.basename(tok) == "systemd-run":
+            return True
+    return False
+
+
+def _still_in_systemd_run(
+    pid: int,
+    systemd_run_exe: str,
+    slice_name: str,
+    *,
+    proc_root: Path = Path("/proc"),
+) -> bool | None:
+    """Check whether `pid` is still executing `systemd-run`.
+
+    Returns `False` once `pid` has entered `slice_name` or exec'd into the target workload,
+    `True` while it is still running `systemd-run`, or `None` if undetermined.
+    """
+    if proc_root.is_dir():
+        proc_dir = proc_root / str(pid)
+        if not proc_dir.is_dir():
+            return None
+        if slice_name:
+            try:
+                cg_text = (proc_dir / "cgroup").read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                cg_text = ""
+            if slice_name in cg_text:
+                return False
+        try:
+            raw_cmd = (proc_dir / "cmdline").read_bytes()
+        except OSError:
+            return None
+        argv = [part.decode("utf-8", errors="replace") for part in raw_cmd.split(b"\x00") if part]
+        if not argv:
+            return None
+        if not _argv_matches_systemd_run(argv[:2], systemd_run_exe):
+            return False
+        return True
+
+    try:
+        res = subprocess.run(
+            ["ps", "-o", "args=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=1.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    output = res.stdout.strip()
+    if not output:
+        return None
+    tokens = output.split()[:2]
+    if not _argv_matches_systemd_run(tokens, systemd_run_exe):
+        return False
+    return True
+
+
 def popen_scoped(
     home: Path | str | None,
     *,
@@ -1292,10 +1478,43 @@ def popen_scoped(
         note_unenforced(home, "systemd-run went away", **id_kwargs)
         return _launch(plain_argv, plain_env)
 
-    timeout = DEFAULT_SCOPE_PROBE_S if probe_s is None else probe_s
-    try:
-        rc = proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
+    timeout = DEFAULT_SCOPE_PROBE_S if probe_s is None else max(0.0, probe_s)
+    systemd_run_exe = resolved_prefix[0]
+    prefix_slice = ""
+    for arg in resolved_prefix[1:]:
+        if arg.startswith("--slice="):
+            prefix_slice = arg.removeprefix("--slice=")
+            break
+
+    deadline = time.monotonic() + timeout
+    rc: int | None = None
+    last_still_in: bool | None = None
+    while True:
+        rc = proc.poll()
+        if rc is not None:
+            break
+        still_in = _still_in_systemd_run(proc.pid, systemd_run_exe, prefix_slice)
+        if still_in is not None:
+            last_still_in = still_in
+        if still_in is False:
+            rc = proc.poll()
+            if rc is not None:
+                break
+            note_enforced_scope(home, **id_kwargs)
+            return proc
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            rc = proc.poll()
+            break
+        try:
+            rc = proc.wait(timeout=min(_SCOPE_PROBE_INTERVAL_S, remaining))
+            break
+        except subprocess.TimeoutExpired:
+            pass
+
+    if rc is None:
+        if last_still_in is True:
+            return proc
         note_enforced_scope(home, **id_kwargs)
         return proc
 
