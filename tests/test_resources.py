@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -1659,6 +1660,414 @@ class TestLifetimeAndErrorPreservation:
         assert r_changed["status"] == resources.STATUS_ENFORCED
         assert len(runner.calls) == 2
         assert resources.inspect(home, **common)["status"] == resources.STATUS_ENFORCED
+
+    def test_transient_scope_error_retries_and_recovers_end_to_end(self, tmp_path: Path):
+        """End-to-end spawn recovery without calling note_enforced_scope() directly:
+        a transient systemd-run failure falls back plain once, subsequent spawns retry
+        the --slice prefix, and a successful scoped spawn restores status='enforced'."""
+        home = tmp_path / "home"
+        home.mkdir()
+        cg_root, proc_cg = _make_cgroup_tree(tmp_path, uid=1000)
+        boot_id_path, runtime_dir = _make_manager_env(tmp_path, boot_id="boot-retry-1")
+        runner = FakeRunner()
+        resources.path(home).write_text('memory_max = "8G"\n', encoding="utf-8")
+
+        sd_run = tmp_path / "sbin" / "systemd-run"
+        sd_run.parent.mkdir(parents=True, exist_ok=True)
+        sd_run.write_text(
+            '#!/bin/sh\necho "Failed to connect to bus: No medium found" >&2\nexit 1\n',
+            encoding="utf-8",
+        )
+        sd_run.chmod(0o755)
+
+        which = _fake_which(
+            {"systemctl": "/usr/bin/systemctl", "systemd-run": str(sd_run)}
+        )
+        common: dict[str, Any] = {
+            "platform": "linux",
+            "which": which,
+            "cgroup_root": cg_root,
+            "proc_cgroup": proc_cg,
+            "boot_id_path": boot_id_path,
+            "runtime_dir": runtime_dir,
+            "uid": 1000,
+        }
+
+        # 1. Apply limits -> enforced
+        applied = resources.apply(home, runner=runner, **common)
+        assert applied["status"] == resources.STATUS_ENFORCED
+        assert applied["enforced"] is True
+        assert resources.inspect(home, **common)["status"] == resources.STATUS_ENFORCED
+
+        # 2. First popen_scoped with failing systemd-run -> falls back plain ONCE
+        runs_log = tmp_path / "runs.log"
+        log1 = tmp_path / "spawn1.log"
+        proc1 = resources.popen_scoped(
+            home,
+            plain_argv=["sh", "-c", f'echo spawn1 >> "{runs_log}"'],
+            plain_env=dict(os.environ),
+            log_path=log1,
+            log_mode="wb",
+            kind="worker",
+            runner=runner,
+            **common,
+        )
+        assert proc1.wait(timeout=5.0) == 0
+        assert runs_log.read_text(encoding="utf-8").splitlines() == ["spawn1"]
+
+        # inspect() and apply() both report configured, unenforced while scope_error is active
+        insp_fail = resources.inspect(home, **common)
+        assert insp_fail["status"] == resources.STATUS_UNENFORCED
+        assert insp_fail["enforced"] is False
+        assert insp_fail["reason"] is not None and "Failed to connect to bus" in insp_fail["reason"]
+        assert (
+            resources.apply(home, runner=runner, **common)["status"]
+            == resources.STATUS_UNENFORCED
+        )
+
+        # workload_scope_prefix() STILL returns --slice=<slice> so the next spawn retries
+        expected_slice = resources.slice_name(home)
+        retry_prefix = resources.workload_scope_prefix(home, kind="worker", runner=runner, **common)
+        assert retry_prefix[:4] == [str(sd_run), "--user", "--scope", f"--slice={expected_slice}"]
+
+        # 3. Replace systemd-run with a working stub that logs its args and execs the target
+        sd_args_log = tmp_path / "sd-args.log"
+        sd_run.write_text(
+            f'#!/bin/sh\necho "$@" >> "{sd_args_log}"\n'
+            'while [ "$1" != "--" ]; do shift; done; shift; exec "$@"\n',
+            encoding="utf-8",
+        )
+        sd_run.chmod(0o755)
+
+        log2 = tmp_path / "spawn2.log"
+        proc2 = resources.popen_scoped(
+            home,
+            plain_argv=["sh", "-c", f'echo spawn2 >> "{runs_log}"'],
+            plain_env=dict(os.environ),
+            log_path=log2,
+            log_mode="wb",
+            kind="worker",
+            runner=runner,
+            **common,
+        )
+        assert proc2.wait(timeout=5.0) == 0
+        assert runs_log.read_text(encoding="utf-8").splitlines() == ["spawn1", "spawn2"]
+        sd_lines = sd_args_log.read_text(encoding="utf-8").splitlines()
+        assert len(sd_lines) == 1
+        assert f"--slice={expected_slice}" in sd_lines[0]
+
+        # Successful scoped spawn automatically clears scope_error and restores enforced
+        insp_recovered = resources.inspect(home, **common)
+        assert insp_recovered["status"] == resources.STATUS_ENFORCED
+        assert insp_recovered["enforced"] is True
+        assert insp_recovered["reason"] is None
+        assert resources.apply(home, runner=runner, **common)["status"] == resources.STATUS_ENFORCED
+
+    def test_invalid_config_fails_safe_while_slice_applied_and_drops_on_lifetime_change(
+        self, tmp_path: Path
+    ):
+        """A typo in resources.toml makes apply()/inspect() report 'invalid' while keeping
+        new workloads inside the already-applied slice until boot_id or manager_id changes."""
+        home = tmp_path / "home"
+        home.mkdir()
+        cg_root, proc_cg = _make_cgroup_tree(tmp_path, uid=1000)
+        boot_id_path, runtime_dir = _make_manager_env(tmp_path, boot_id="boot-typo-1")
+        runner = FakeRunner()
+        resources.path(home).write_text(
+            'memory_max = "8G"\ncpu_quota = "200%"\n', encoding="utf-8"
+        )
+
+        common: dict[str, Any] = {
+            "platform": "linux",
+            "which": _fake_which(),
+            "cgroup_root": cg_root,
+            "proc_cgroup": proc_cg,
+            "boot_id_path": boot_id_path,
+            "runtime_dir": runtime_dir,
+            "uid": 1000,
+        }
+
+        # Apply valid limits
+        r_ok = resources.apply(home, runner=runner, **common)
+        assert r_ok["status"] == resources.STATUS_ENFORCED
+        expected_slice = resources.slice_name(home)
+        marker_before = json.loads(resources.state_path(home).read_text(encoding="utf-8"))
+        assert marker_before["slice_applied"] is True
+
+        # Introduce a typo into resources.toml
+        resources.path(home).write_text("memory_max = [unclosed\n", encoding="utf-8")
+
+        # apply() and inspect() both report invalid and preserve the marker
+        r_inv = resources.apply(home, runner=runner, **common)
+        assert r_inv["status"] == resources.STATUS_INVALID
+        assert r_inv["enforced"] is False
+        assert r_inv["reason"] is not None
+        insp_inv = resources.inspect(home, **common)
+        assert insp_inv["status"] == resources.STATUS_INVALID
+        assert insp_inv["enforced"] is False
+        marker_after = json.loads(resources.state_path(home).read_text(encoding="utf-8"))
+        assert marker_after == marker_before
+
+        # workload_scope_prefix() still returns --slice=<slice> for the already-applied slice
+        prefix = resources.workload_scope_prefix(home, kind="test", runner=runner, **common)
+        assert prefix[:4] == [
+            "/usr/bin/systemd-run",
+            "--user",
+            "--scope",
+            f"--slice={expected_slice}",
+        ]
+        assert prefix[-1] == "--"
+
+        # note_enforced_scope() must never cause inspect()/apply() to report enforced while invalid
+        resources.note_enforced_scope(
+            home,
+            boot_id_path=boot_id_path,
+            runtime_dir=runtime_dir,
+            cgroup_root=cg_root,
+            proc_cgroup=proc_cg,
+            uid=1000,
+        )
+        assert resources.inspect(home, **common)["status"] == resources.STATUS_INVALID
+        assert resources.apply(home, runner=runner, **common)["status"] == resources.STATUS_INVALID
+
+        # If delegated controllers for the marker's limits disappear, prefix becomes []
+        cg_limited, proc_limited = _make_cgroup_tree(
+            tmp_path / "limited", uid=1000, user_controllers="memory\n"
+        )
+        assert (
+            resources.workload_scope_prefix(
+                home,
+                kind="test",
+                platform="linux",
+                which=_fake_which(),
+                runner=runner,
+                cgroup_root=cg_limited,
+                proc_cgroup=proc_limited,
+                boot_id_path=boot_id_path,
+                runtime_dir=runtime_dir,
+                uid=1000,
+            )
+            == []
+        )
+
+        # On macOS, invalid config never returns a Linux prefix even if marker exists
+        assert (
+            resources.workload_scope_prefix(
+                home, kind="test", platform="darwin", which=_fake_which(), runner=runner
+            )
+            == []
+        )
+
+        # Once manager_id changes (user-manager restarted), runtime slice is gone -> []
+        _recreate_manager_socket(runtime_dir)
+        assert resources.workload_scope_prefix(home, kind="test", runner=runner, **common) == []
+
+        # Re-apply under new manager_id, re-introduce typo, then change boot_id -> []
+        resources.path(home).write_text('memory_max = "4G"\n', encoding="utf-8")
+        assert resources.apply(home, runner=runner, **common)["status"] == resources.STATUS_ENFORCED
+        resources.path(home).write_text("tasks_max = -1\n", encoding="utf-8")
+        assert (
+            resources.workload_scope_prefix(home, kind="test", runner=runner, **common)[:4]
+            == [
+                "/usr/bin/systemd-run",
+                "--user",
+                "--scope",
+                f"--slice={expected_slice}",
+            ]
+        )
+        boot_id_path.write_text("boot-typo-2\n", encoding="utf-8")
+        assert resources.workload_scope_prefix(home, kind="test", runner=runner, **common) == []
+
+
+class TestStillInSystemdRunAndSlowProbe:
+    def test_still_in_systemd_run_proc_checks(self, tmp_path: Path):
+        fake_proc = tmp_path / "proc"
+        pid_dir = fake_proc / "4242"
+        pid_dir.mkdir(parents=True)
+        sd_exe = "/usr/bin/systemd-run"
+        sl = "cluster-deadbeef.slice"
+
+        # Missing pid directory -> None
+        assert resources._still_in_systemd_run(9999, sd_exe, sl, proc_root=fake_proc) is None
+
+        # Entered the slice in cgroup -> False even if cmdline still mentions systemd-run
+        (pid_dir / "cgroup").write_text(
+            f"0::/user.slice/user-1000.slice/user@1000.service/{sl}/cluster-test-1234.scope\n",
+            encoding="utf-8",
+        )
+        (pid_dir / "cmdline").write_bytes(b"/usr/bin/systemd-run\x00--user\x00")
+        assert resources._still_in_systemd_run(4242, sd_exe, sl, proc_root=fake_proc) is False
+
+        # Not yet in slice, still executing systemd-run binary -> True
+        (pid_dir / "cgroup").write_text(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/cluster-supervisor.service\n",
+            encoding="utf-8",
+        )
+        assert resources._still_in_systemd_run(4242, sd_exe, sl, proc_root=fake_proc) is True
+
+        # Shell wrapper stub executing systemd-run script in argv[1] -> True
+        (pid_dir / "cmdline").write_bytes(b"/bin/sh\x00/tmp/sbin/systemd-run\x00--user\x00")
+        assert (
+            resources._still_in_systemd_run(
+                4242, "/tmp/sbin/systemd-run", sl, proc_root=fake_proc
+            )
+            is True
+        )
+
+        # Exec completed into workload (neither exe nor 'systemd-run' in argv[:2]) -> False
+        (pid_dir / "cmdline").write_bytes(b"sh\x00-c\x00echo systemd-run\x00")
+        assert resources._still_in_systemd_run(4242, sd_exe, sl, proc_root=fake_proc) is False
+
+        # Empty cmdline (zombie/exiting) -> None
+        (pid_dir / "cmdline").write_bytes(b"")
+        assert resources._still_in_systemd_run(4242, sd_exe, sl, proc_root=fake_proc) is None
+
+    def test_still_in_systemd_run_ps_fallback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        missing_proc = tmp_path / "no-proc"
+        sd_exe = "/tmp/sbin/systemd-run"
+        sl = "cluster-deadbeef.slice"
+
+        def _fake_ps(rc: int, out: str):
+            def _run(*_args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+                return subprocess.CompletedProcess(
+                    args=["ps"], returncode=rc, stdout=out, stderr=""
+                )
+            return _run
+
+        monkeypatch.setattr(subprocess, "run", _fake_ps(0, f"/bin/sh {sd_exe} --user --scope\n"))
+        assert resources._still_in_systemd_run(123, sd_exe, sl, proc_root=missing_proc) is True
+
+        monkeypatch.setattr(subprocess, "run", _fake_ps(0, "python3 -m cluster.worker\n"))
+        assert resources._still_in_systemd_run(123, sd_exe, sl, proc_root=missing_proc) is False
+
+        monkeypatch.setattr(subprocess, "run", _fake_ps(1, ""))
+        assert resources._still_in_systemd_run(123, sd_exe, sl, proc_root=missing_proc) is None
+
+    def test_popen_scoped_catches_slow_systemd_run_failure_and_avoids_premature_enforced(
+        self, tmp_path: Path
+    ):
+        """A systemd-run failure slower than 0.5 s (0.7 s) is still caught and falls back
+        once; a hanging systemd-run sleeping past probe_s does NOT clear scope_error; and
+        a healthy exec returns quickly without waiting for DEFAULT_SCOPE_PROBE_S."""
+        home = tmp_path / "home"
+        home.mkdir()
+        cg_root, proc_cg = _make_cgroup_tree(tmp_path, uid=1000)
+        boot_id_path, runtime_dir = _make_manager_env(tmp_path, boot_id="boot-slow-1")
+        runner = FakeRunner()
+        resources.path(home).write_text('memory_max = "4G"\n', encoding="utf-8")
+
+        sd_run = tmp_path / "sbin" / "systemd-run"
+        sd_run.parent.mkdir(parents=True, exist_ok=True)
+        which = _fake_which(
+            {"systemctl": "/usr/bin/systemctl", "systemd-run": str(sd_run)}
+        )
+        common: dict[str, Any] = {
+            "platform": "linux",
+            "which": which,
+            "cgroup_root": cg_root,
+            "proc_cgroup": proc_cg,
+            "boot_id_path": boot_id_path,
+            "runtime_dir": runtime_dir,
+            "uid": 1000,
+        }
+
+        assert resources.apply(home, runner=runner, **common)["status"] == resources.STATUS_ENFORCED
+
+        # Case 1: slow systemd-run fails after 0.7 s (> old 0.5 s probe)
+        sd_run.write_text(
+            "#!/bin/sh\n"
+            "sleep 0.7\n"
+            'echo "Failed to connect to bus: No medium found" >&2\n'
+            "exit 1\n",
+            encoding="utf-8",
+        )
+        sd_run.chmod(0o755)
+
+        runs_log = tmp_path / "slow-runs.log"
+        proc_fb = resources.popen_scoped(
+            home,
+            plain_argv=["sh", "-c", f'echo fallback >> "{runs_log}"'],
+            plain_env=dict(os.environ),
+            log_path=tmp_path / "slow-fail.log",
+            log_mode="wb",
+            kind="test",
+            runner=runner,
+            **common,
+        )
+        assert proc_fb.wait(timeout=5.0) == 0
+        assert runs_log.read_text(encoding="utf-8").splitlines() == ["fallback"]
+        insp_fail = resources.inspect(home, **common)
+        assert insp_fail["status"] == resources.STATUS_UNENFORCED
+        assert insp_fail["reason"] is not None and "Failed to connect to bus" in insp_fail["reason"]
+
+        # Case 2: hanging systemd-run sleeps past probe_s without execing ->
+        # MUST NOT clear the existing scope_error or report enforced
+        sd_run.write_text("#!/bin/sh\nsleep 5\n", encoding="utf-8")
+        sd_run.chmod(0o755)
+
+        proc_hang = resources.popen_scoped(
+            home,
+            plain_argv=["sh", "-c", "sleep 5"],
+            plain_env=dict(os.environ),
+            log_path=tmp_path / "slow-hang.log",
+            log_mode="wb",
+            kind="test",
+            probe_s=0.2,
+            runner=runner,
+            **common,
+        )
+        try:
+            insp_still_unenforced = resources.inspect(home, **common)
+            assert insp_still_unenforced["status"] == resources.STATUS_UNENFORCED
+            assert insp_still_unenforced["enforced"] is False
+            assert (
+                insp_still_unenforced["reason"] is not None
+                and "Failed to connect to bus" in insp_still_unenforced["reason"]
+            )
+        finally:
+            proc_hang.terminate()
+            try:
+                proc_hang.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc_hang.kill()
+                proc_hang.wait(timeout=2.0)
+
+        # Case 3: healthy systemd-run that execs a long-running workload returns quickly
+        # (well under probe_s) and clears scope_error
+        sd_run.write_text(
+            '#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done; shift; exec "$@"\n',
+            encoding="utf-8",
+        )
+        sd_run.chmod(0o755)
+
+        t0 = time.monotonic()
+        proc_ok = resources.popen_scoped(
+            home,
+            plain_argv=["sleep", "10"],
+            plain_env=dict(os.environ),
+            log_path=tmp_path / "healthy.log",
+            log_mode="wb",
+            kind="test",
+            probe_s=5.0,
+            runner=runner,
+            **common,
+        )
+        elapsed = time.monotonic() - t0
+        try:
+            assert elapsed < 2.5, f"healthy exec probe took too long: {elapsed:.2f}s"
+            insp_ok = resources.inspect(home, **common)
+            assert insp_ok["status"] == resources.STATUS_ENFORCED
+            assert insp_ok["enforced"] is True
+            assert insp_ok["reason"] is None
+        finally:
+            proc_ok.terminate()
+            try:
+                proc_ok.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc_ok.kill()
+                proc_ok.wait(timeout=2.0)
 
 
 def test_default_run_handles_timeout_and_oserror():
