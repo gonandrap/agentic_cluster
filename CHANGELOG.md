@@ -24,6 +24,8 @@ renames that section; nothing else is written at release time.
 - The client loop releases an experiment's held arms all together or not at all. One with more
   arms than `cap` is never released by the loop: raise `cap` or run `cluster exp release`.
 - An experiment's ready arms count as one PR toward `max_ready`.
+- `cluster status`, `cluster inbox` and the UI show a session's `cluster` command that Claude Code's
+  own permission check refused (`denied_calls`, reason `harness_permission_denied`).
 
 ## [0.2.0] - 2026-12-19
 

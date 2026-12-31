@@ -441,6 +441,16 @@ code.cmd { display: inline-block; user-select: all; background: var(--panel);
       paths.length ? el("div", {cls: "muted mono"}, "shared paths: " + paths.join(", ")) : null);
   }
 
+  function deniedCallsView(calls) {
+    return el("div", {cls: "wait-callout"},
+      el("strong", {text: "Calls the harness refused"}),
+      el("ul", null, calls.map(function (d) {
+        return el("li", null, badge("failed", d.reason), " ", el("code", {text: "cluster " + d.verb}),
+          " (" + d.chars + " characters) from the " + d.role + " ", el("code", {text: d.session_id}), ", ", rel(d.at),
+          el("div", {cls: "muted", text: d.hint}));
+      })));
+  }
+
   function clusterView(c, project) {
     var key = project + "/" + c.order_id;
     var all = c.sessions.slice();
@@ -464,6 +474,7 @@ code.cmd { display: inline-block; user-select: all; background: var(--panel);
     d.appendChild(el("summary", null,
       el("h3", null, c.title + " ", badge(c.state), c.reason ? el("span", {cls: "muted", text: " " + c.reason}) : null,
          waitBadge,
+         c.denied_calls ? [" ", badge("failed", "call refused")] : null,
          stalled ? [" ", badge("stalled")] : null, mine ? [" ", badge("failed", "question for you")] : null),
       el("div", {cls: "meta"},
         el("span", null, el("code", {text: c.order_id})),
@@ -481,6 +492,7 @@ code.cmd { display: inline-block; user-select: all; background: var(--panel);
         })) : null)));
     var body = el("div", {cls: "body"});
     if (c.order_wait) add(body, orderWaitView(c.order_wait));
+    if (c.denied_calls) add(body, deniedCallsView(c.denied_calls));
     var sess = table(SESSION_HEAD, sessionRows(all));
     var tasks = table(TASK_HEAD, taskRows(c.tasks));
     if (!sess && !tasks) add(body, el("p", {cls: "muted", text: "No sessions or tasks yet."}));

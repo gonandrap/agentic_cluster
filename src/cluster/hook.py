@@ -30,7 +30,9 @@ flags the settings file's `env` supplies it. Never by anything a tool call's com
   failed commit is recognisable).
 - **Stop**, **StopFailure** record the turn's end (`last_turn_at`) and the transcript's path
   when first seen; the session goes `working` to `idle` (a `parked` one stays parked). They
-  write no usage: the sessions step's `record_usage` is the only writer of those columns.
+  write no usage: the sessions step's `record_usage` is the only writer of those columns. Then,
+  in a Claude Code session with an unconsumed verb record, they look in the transcript's end for
+  a call the harness permission check refused (`denials`): one `verb_denied` event per call.
 
 A PreToolUse run has a hard deadline (`guards.HOOK_DEADLINE_S`, read when the run starts): a
 watchdog thread sleeps it out and, if the run has not finished, writes the refusal
@@ -294,6 +296,7 @@ def run(argv: Sequence[str], raw: str, env: Mapping[str, str], out: IO[str], err
             first = post_tool_use(payload, env, out)
         elif event in (STOP, STOP_FAILURE):
             first = stop_event(payload, env)
+            _check_denied(payload, env, err)
         elif event == SUBAGENT_STOP:
             subagent_stop_event(payload, env)
             first = None
@@ -728,6 +731,29 @@ def stop_event(payload: dict[str, Any], env: Mapping[str, str]) -> guards.Contex
     finally:
         conn.close()
     return ctx if first else None
+
+
+def _check_denied(payload: dict[str, Any], env: Mapping[str, str], err: IO[str]) -> None:
+    """After the turn's end is recorded: the session's calls the harness permission check
+    refused (`denials`). A failure is one line and costs nothing else of the event: the
+    supervisor looks again"""
+    if is_child_payload(payload):
+        return
+    try:
+        from . import denials
+
+        ctx = guards.context(env, payload.get("cwd"), is_child=False)
+        conn = _connect(ctx.cluster_home, REFUSAL_BUSY_MS)
+        try:
+            if _session(conn, ctx, payload) is None:
+                return
+            given = payload.get("transcript_path")
+            denials.check(conn, ctx.session, given if isinstance(given, str)
+                          and given.startswith("/") else None)
+        finally:
+            conn.close()
+    except Exception as e:  # noqa: BLE001 - Stop never blocks (3.7)
+        err.write(f"cluster hook: refused calls not checked: {type(e).__name__}: {e}\n")
 
 
 def subagent_stop_event(payload: dict[str, Any], env: Mapping[str, str]) -> None:

@@ -12,6 +12,7 @@ from typing import Any
 from . import (
     CONTRACT,
     db,
+    denials,
     graph,
     home,
     leadview,
@@ -167,6 +168,11 @@ def _cluster(conn: sqlite3.Connection, o: sqlite3.Row,
     refused = refusals.view(conn, o)
     if refused is not None:
         out["refused"] = refused
+    # additive: only while a session verb the harness permission check refused has not been
+    # applied since (`denials`)
+    denied = denials.view(conn, o)
+    if denied:
+        out["denied_calls"] = denied
     if o["state"] == "held" and held_why and oid in held_why:
         out["held_why"] = held_why[oid]
     # additive: only on an order held at `finishing` by edges to other orders

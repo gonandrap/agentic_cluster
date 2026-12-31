@@ -95,6 +95,7 @@ setImmediate(() => {
     });
     const out = {
       conn: textOf(byId.conn).trim(),
+      text: textOf(byId.root),
       tables: parsed,
     };
     process.stdout.write(JSON.stringify(out));
@@ -219,6 +220,20 @@ def test_page_preserves_security_and_zero_dependency_invariants():
 
 
 # -- live DOM rendering across vendors & edge cases
+
+
+def test_a_call_the_harness_refused_shows_on_its_cluster():
+    snap = _make_snapshot([])
+    out = _render_snapshot(snap)
+    assert out["conn"] == "" and "call refused" not in out["text"]
+    snap["projects"]["demo"]["clusters"][0]["denied_calls"] = [{
+        "reason": "harness_permission_denied", "verb": "complete", "chars": 20_412,
+        "at": NOW - 60, "session_id": "s-lead", "role": "lead", "hint": "send <b>shorter</b>"}]
+    out = _render_snapshot(snap)
+    assert out["conn"] == ""
+    for part in ("call refused", "harness_permission_denied", "cluster complete",
+                 "20412 characters", "s-lead", "send <b>shorter</b>"):
+        assert part in out["text"], part
 
 
 def test_renders_claude_and_agy_sessions_consistently():

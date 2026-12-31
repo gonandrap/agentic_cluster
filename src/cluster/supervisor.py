@@ -103,6 +103,7 @@ from . import (
     cleanup,
     clones,
     db,
+    denials,
     events,
     gitcmd,
     graph,
@@ -1243,6 +1244,12 @@ class Supervisor:
             try:
                 u = sessions.record_usage(conn, sid, home=self.rt.home)
                 done["usage"] = u is not None
+                # the Stop hook's check again: the transcript may have lagged behind it, and a
+                # session that ended mid-turn had no Stop
+                denied = denials.check(conn, sid, tail_bytes=denials.SUPERVISOR_TAIL_BYTES,
+                                       now=now)
+                if denied:
+                    done["denied"] = denied
             except Busy:  # the mark stays unset: the next tick counts it again
                 out[sid] = {"usage_busy": True}
                 continue
