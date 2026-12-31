@@ -1047,7 +1047,7 @@ def test_role_verbs_are_the_shared_table():
 
     assert guards.ROLE_VERBS is roleverbs.ROLE_VERBS
     assert guards.RECORDED_VERBS == frozenset(roleverbs.VERB_ROLES)
-    assert roleverbs.ROLE_VERBS["reviewer"] == {"review", "judge", "learning"}
+    assert roleverbs.ROLE_VERBS["reviewer"] == {"review", "judge", "learning", "draft"}
 
 
 # -- child subagent restrictions (S8, S9, S12)
@@ -1066,6 +1066,8 @@ CHILD_REFUSED_COMMANDS = [
     "cluster answer q-1 'yes'",
     "cluster escalate q-1",
     "cluster withdraw q-1",
+    "cluster draft 'part'",
+    "cluster draft --show",
 ]
 
 

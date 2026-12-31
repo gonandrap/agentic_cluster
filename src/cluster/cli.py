@@ -41,6 +41,7 @@ GROUPS: dict[str, dict[str, str]] = {
         "wait": "block until events for this lead exist",
         "complete": "declare the order complete",
         "learning": "emit a learning",
+        "draft": "<part> | --show | --clear: long text in parts, for a verb's --draft",
     },
     "Worker and reviewer verbs (2.3)": {
         "delivered": "report a PR into the cluster branch",
@@ -94,6 +95,7 @@ HANDLERS: dict[str, tuple[str, int]] = {
     "wait": ("cluster.session_verbs:run", 10),
     "complete": ("cluster.session_verbs:run", 10),
     "learning": ("cluster.session_verbs:run", 10),
+    "draft": ("cluster.session_verbs:run", 10),
     "delivered": ("cluster.session_verbs:run", 10),
     "review": ("cluster.session_verbs:run", 10),
     "judge": ("cluster.session_verbs:run", 15),
