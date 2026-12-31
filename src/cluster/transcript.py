@@ -25,6 +25,8 @@ to it), so a shrink is handled as above whatever its cause.
 """
 
 import json
+import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -324,6 +326,52 @@ def background_pending(path: Path | str | None, *,
             if _prompt_kind(obj) == "notification" and launched:
                 launched.pop(0)
     return len(launched)
+
+
+#: Claude Code's result for a call its permission check refused. The auto mode classifier, a
+#: hook, a user's refusal and an interrupt each word theirs otherwise
+_DENIED = re.compile(r"Permission to use \S+ (?:with command\b.*?)?has been denied", re.DOTALL)
+
+
+def _result_text(content: Any) -> str:
+    if isinstance(content, list):
+        return "\n".join(str(b.get("text") or "") for b in content if isinstance(b, dict))
+    return content if isinstance(content, str) else ""
+
+
+def denied_calls(path: Path | str, calls: Mapping[str, str], *, tail_bytes: int) -> set[str]:
+    """Which of `calls` (tool_use_id -> its command) the last `tail_bytes` of the transcript at
+    `path` show refused by the permission check: a tool result of that id, an error, whose text
+    is the refusal. The command is taken out of the text first, so its own words never count.
+    A missing or unreadable file, a line cut short, or any other result: not refused"""
+    try:
+        with open(path, "rb") as f:
+            size = f.seek(0, 2)
+            f.seek(max(0, size - tail_bytes))
+            data = f.read(tail_bytes)
+    except OSError:
+        return set()
+    ids = [use_id.encode() for use_id in calls]
+    found: set[str] = set()
+    for line in data.splitlines():
+        if not any(raw in line for raw in ids):
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        msg = obj.get("message") if isinstance(obj, dict) else None
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if not isinstance(content, list) or obj.get("type") != "user":
+            continue
+        for b in content:
+            if not isinstance(b, dict) or b.get("type") != "tool_result":
+                continue
+            use_id = b.get("tool_use_id")
+            if isinstance(use_id, str) and use_id in calls and b.get("is_error") is True and (
+                    _DENIED.match(_result_text(b.get("content")).replace(calls[use_id], ""))):
+                found.add(use_id)
+    return found
 
 #: This module's last line: a copy cut short (an upgrade replacing the package) lacks it,
 #: and the PreToolUse hook then allows nothing (`hook.complete`)
