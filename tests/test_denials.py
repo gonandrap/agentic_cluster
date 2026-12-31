@@ -121,7 +121,9 @@ def test_a_refused_complete_is_recorded_once_and_shown(world, cli, cluster_home,
     assert d == {"reason": "harness_permission_denied", "verb": "complete",
                  "chars": len(command), "at": row["created_at"], "session_id": w.LEAD,
                  "role": "lead", "hint": denials.HINTS["complete"]}
-    assert "shorter parts" in d["hint"] and "allow rule does not help" in d["hint"]
+    # one call: a second `complete` is refused and only the applied summary reaches the PR
+    assert "one complete with the whole summary" in d["hint"] and "not split" in d["hint"]
+    assert "parts" not in d["hint"] and "allow rule does not help" in d["hint"]
     assert "\n" not in d["hint"]
     [i] = inbox.inbox(world)["denied_calls"]
     assert i == {"order_id": w.ORDER, "project": "p", "title": "t", **d}
@@ -146,7 +148,7 @@ def test_the_text_status_names_the_reason(world, tx, stop, capsys):
     capsys.readouterr()
     assert cli_main(["status", "--order", w.ORDER]) == 0
     text = capsys.readouterr().out
-    assert "harness_permission_denied" in text and "shorter parts" in text
+    assert "harness_permission_denied" in text and "one complete with the whole summary" in text
 
 
 def test_the_refusal_as_text_blocks_and_without_a_command(world, tx, stop):
