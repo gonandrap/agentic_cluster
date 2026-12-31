@@ -196,7 +196,7 @@ def read_one(conn: sqlite3.Connection, caller: Caller, message_id: int,
 def send_verb(verb: str, argv: list[str], env: Mapping[str, str] | None = None) -> int:
     """`cluster send`: the client's `send <order_id> <text> --command-id <id>`, or from a
     session (by its verb record) `send <task_id|session_id|lead> <text>`"""
-    from . import session_verbs
+    from . import drafts, session_verbs
 
     environ = os.environ if env is None else env
     as_json = "--json" in argv
@@ -204,9 +204,10 @@ def send_verb(verb: str, argv: list[str], env: Mapping[str, str] | None = None) 
     p.add_argument("--json", action="store_true")
     p.add_argument("--command-id")
     p.add_argument("target")
-    p.add_argument("text")
+    session_verbs.text_argument(p, session_verbs.drafted(argv))
     try:
         ns = p.parse_args(argv)
+        session_verbs.check_text(ns)
     except session_verbs.ArgsError as exc:
         boundary.emit({"ok": False, "error": "bad_args", "detail": str(exc)}, as_json)
         return boundary.BAD_ARGS
@@ -221,14 +222,21 @@ def send_verb(verb: str, argv: list[str], env: Mapping[str, str] | None = None) 
             caller = session_verbs.authenticate(conn, verb, argv, environ, client_ok=True,
                                                 now=now)
             if caller.is_client:
+                if ns.draft:
+                    raise VerbError("bad_args", detail=session_verbs.NO_CLIENT_DRAFT)
                 if not ns.command_id:
                     raise VerbError("bad_args", detail="the client's send needs --command-id")
                 by_client = True
                 return client_send(conn, ns.target, ns.text, ns.command_id, now)
-            return session_verbs.apply(conn, caller, "send", {"target": ns.target,
-                                                              "text": ns.text},
-                                       lambda: send(conn, caller, ns.target, ns.text, now),
-                                       now)
+
+            def effect(text: str) -> drafts.Effect:
+                return "send", {"target": ns.target, "text": text}, \
+                    lambda: send(conn, caller, ns.target, text, now)
+
+            if ns.draft:
+                return drafts.run(conn, caller, "text", effect, now)
+            name, args, fn = effect(ns.text)
+            return session_verbs.apply(conn, caller, name, args, fn, now)
         finally:
             conn.close()
 

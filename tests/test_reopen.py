@@ -208,6 +208,16 @@ def test_reopen_reads_its_text_from_a_file(w, tmp_path: Path):
     assert (reopen.record(w.conn, t1) or {}).get("text") == "From a file"
 
 
+def test_reopen_takes_its_text_from_the_leads_draft(w):
+    lead, t1, _t2, _worker1 = _two_merged(w)
+    for part in ("From", "a draft"):
+        assert w.as_(lead, "draft", part)[0] == 0
+    code, out = w.as_(lead, "task", "reopen", t1, "--draft")
+    assert code == 0, out
+    assert (reopen.record(w.conn, t1) or {}).get("text") == "From\na draft"
+    assert w.as_(lead, "draft", "--show")[1]["parts"] == 0
+
+
 # -- review fixes ------------------------------------------------------------------------------
 
 

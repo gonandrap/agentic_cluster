@@ -82,9 +82,11 @@ The supervisor's unit file is replaced the same way (`cluster supervisor unit >
 
 ## The body of the PR to the default branch
 
-The cluster writes it from the lead's latest `cluster complete --summary`, byte for byte (through
-`gh --body-file`), followed by the skipped-checks and feedback-handled sections and the footer; it
-rewrites it on every round and on every re-sync with the default branch. A summary the lead passed
+The cluster writes it from the lead's latest `cluster complete --summary` (or `--draft`, a long
+text sent in parts), byte for byte (through `gh --body-file`), followed by the skipped-checks and
+feedback-handled sections and the footer; it rewrites it on every round and on every re-sync with
+the default branch. GitHub takes at most 65,536 characters: a summary that does not fit with those
+sections is cut at its end, with `…` there. A summary the lead passed
 as one line arrives as one paragraph: a heading a project's CI requires on its own line is then
 missing. The lead's `complete` now refuses such a summary (`bad_args`: a `##`..`######` heading after
 text on its line, or over 300 characters with no line break), so the lead retries with line breaks. To repair

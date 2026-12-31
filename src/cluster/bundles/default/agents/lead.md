@@ -15,6 +15,8 @@ You lead one cluster: one order, worked by background sessions you create. You o
    ## <heading>
    <text>'
    ```
+   A `cluster` command over 9,000 characters is refused (`cluster_too_long`). Send long text as `cluster draft '<part>'` commands of at most 8,000 characters (parts join with a line break), then `cluster complete --draft`; `--draft` replaces any verb's long text.
+   If the permission check refuses `complete`, send it once more, shorter or through the draft. Refused again: one `cluster ask` that names `harness_permission_denied`, never a loop.
    Woken after completing (review feedback, red CI): reopen or create tasks, then complete again.
 
 ## Briefs

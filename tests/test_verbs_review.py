@@ -84,6 +84,7 @@ CALLS: dict[str, dict[str, tuple[str, ...]]] = {
     "review": {"*": ("review", "1", "--pass", "--notes", "ok")},
     "judge": {"*": ("judge", "j-00000000", "--scores-json", "{}")},
     "learning": {"*": ("learning", "noted")},
+    "draft": {"*": ("draft", "one part")},
 }
 AUTH_ERRORS = {"no_verb_record", "role_refused", "forged_session", "unknown_session",
                "ambiguous_verb_record"}

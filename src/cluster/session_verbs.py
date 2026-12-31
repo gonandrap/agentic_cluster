@@ -29,6 +29,12 @@ no command; the asker's read of an answer and `inbox --id` are its delivery.
 | `review <n> --pass/--fail --notes [--findings N]` | reviewer (assigned) | verdict, `reviewed` |
 | `judge <id> --scores-file/--scores-json` | reviewer (assigned) | `experiment_judged` |
 | `learning <text>` | all | `learning` event |
+| `draft <part>` / `--show` / `--clear` | all | one part added to the caller's own draft |
+
+A long text goes in parts: `draft <part>` several times, then the verb with `--draft` in place
+of its text (`complete`, `task new`, `task send`, `task reopen`, `send`, `ask`, `answer`,
+`review`). The verb stores the joined text as its inline form does, and empties the draft when
+it is applied (`drafts`).
 """
 
 import argparse
@@ -47,6 +53,7 @@ from . import (
     client_commands,
     db,
     delivery,
+    drafts,
     events,
     idempotency,
     identity,
@@ -62,6 +69,10 @@ from .roleverbs import VERB_ROLES
 #: Verbs with a client form: no verb record and no session environment is the client
 CLIENT_FORMS = ("answer", "withdraw")
 MAX_LEARNING = 2000
+DRAFT_HELP = "take the text from your draft (cluster draft '<part>')"
+NO_CLIENT_DRAFT = "only a session has a draft: give the text"
+#: The argument `--draft` fills, as parsed and as stored; every other verb's is `text`
+DRAFT_FIELDS = {"complete": "summary", "review": "notes", "task new": "brief"}
 
 
 class ArgsError(Exception):
@@ -125,7 +136,48 @@ def _seconds(value: str) -> float:
     return n
 
 
-def _parser(verb: str) -> Parser:
+def drafted(argv: Sequence[str]) -> bool:
+    """The call names `--draft`: `text_argument` then asks for no text"""
+    return "--draft" in (argv[:argv.index("--")] if "--" in argv else argv)
+
+
+def text_argument(p: argparse.ArgumentParser, draft: bool) -> None:
+    """A verb's positional text, or `--draft` in its place. The text is optional only in a
+    call that names `--draft`: an optional positional takes nothing, and the text is then
+    refused, where an option stands before it (`answer <qid> --project p <text>`)"""
+    if draft:
+        p.add_argument("text", nargs="?")
+    else:
+        p.add_argument("text")
+    p.add_argument("--draft", action="store_true", help=DRAFT_HELP)
+
+
+def check_text(ns: argparse.Namespace) -> None:
+    """Not both a text and `--draft` (`text_argument`)"""
+    if getattr(ns, "draft", False) and getattr(ns, "text", None) is not None:
+        raise ArgsError("give the text or --draft, not both")
+
+
+def _text_option(p: argparse.ArgumentParser, *names: str) -> None:
+    """A verb's text option (`--summary`, ...), or `--draft` in its place: exactly one"""
+    g = p.add_mutually_exclusive_group(required=True)
+    for name in names:
+        g.add_argument(name, help="read the text from this file" if name.endswith("-file")
+                       else None)
+    g.add_argument("--draft", action="store_true", help=DRAFT_HELP)
+
+
+def _draft_argv(argv: list[str]) -> list[str]:
+    """A part is any text, a Markdown list (`- one`) or `-h ...` included: an argument that
+    starts with a dash and holds white space is never an option, so it goes behind `--`"""
+    if "--" in argv:
+        return argv
+    texts = [a for a in argv if a.startswith("-") and any(c.isspace() for c in a)]
+    return [*(a for a in argv if a not in texts), "--", *texts] if texts else argv
+
+
+def _parser(verb: str, draft: bool = False) -> Parser:
+    """`draft`: the call names `--draft` (`text_argument`)"""
     p = Parser(prog=f"cluster {verb}")
     p.add_argument("--json", action="store_true")
     if verb == "task":
@@ -133,23 +185,21 @@ def _parser(verb: str) -> Parser:
         new = sub.add_parser("new")
         new.add_argument("--json", action="store_true")
         new.add_argument("--title", required=True)
-        new.add_argument("--brief", required=True)
+        _text_option(new, "--brief")
         new.add_argument("--depends-on", action="append")
         new.add_argument("--model")
         new.add_argument("--effort")
         send = sub.add_parser("send")
         send.add_argument("--json", action="store_true")
         send.add_argument("task_id")
-        send.add_argument("text")
+        text_argument(send, draft)
         cancel = sub.add_parser("cancel")
         cancel.add_argument("--json", action="store_true")
         cancel.add_argument("task_id")
         reopen = sub.add_parser("reopen")
         reopen.add_argument("--json", action="store_true")
         reopen.add_argument("task_id")
-        what = reopen.add_mutually_exclusive_group(required=True)
-        what.add_argument("--text")
-        what.add_argument("--text-file", help="read the text from this file")
+        _text_option(reopen, "--text", "--text-file")
     elif verb == "edge":
         sub = p.add_subparsers(dest="sub", required=True, parser_class=Parser)
         add = sub.add_parser("add")
@@ -161,7 +211,7 @@ def _parser(verb: str) -> Parser:
         drop.add_argument("edge_id")
         drop.add_argument("--reason", required=True)
     elif verb == "complete":
-        p.add_argument("--summary", required=True)
+        _text_option(p, "--summary")
         p.add_argument("--feedback-handled",
                        help="one line per client feedback this round: what was done")
     elif verb in ("claim", "escalate"):
@@ -178,12 +228,12 @@ def _parser(verb: str) -> Parser:
         p.add_argument("--id", dest="message_id", type=_positive)
     elif verb == "answer":
         p.add_argument("question_id")
-        p.add_argument("text")
+        text_argument(p, draft)
         p.add_argument("--command-id")
         p.add_argument("--project",
                        help="refuse (wrong_project) a question of another project's order")
     elif verb == "ask":
-        p.add_argument("text")
+        text_argument(p, draft)
     elif verb == "wait":
         p.add_argument("--timeout", type=_seconds)
     elif verb == "delivered":
@@ -193,7 +243,7 @@ def _parser(verb: str) -> Parser:
         g = p.add_mutually_exclusive_group(required=True)
         g.add_argument("--pass", dest="verdict", action="store_const", const="pass")
         g.add_argument("--fail", dest="verdict", action="store_const", const="fail")
-        p.add_argument("--notes", required=True)
+        _text_option(p, "--notes")
         p.add_argument("--findings", type=_count,
                        help="how many real defects the verdict names (0 on a clean pass)")
     elif verb == "judge":
@@ -203,6 +253,12 @@ def _parser(verb: str) -> Parser:
         g.add_argument("--scores-json", help="inline JSON judgement payload")
     elif verb == "learning":
         p.add_argument("text")
+    elif verb == "draft":
+        g = p.add_mutually_exclusive_group(required=True)
+        g.add_argument("text", nargs="?", help="one part, kept as it is; the parts are joined "
+                                               "with one newline")
+        g.add_argument("--show", action="store_true", help="print the draft and its length")
+        g.add_argument("--clear", action="store_true", help="empty the draft")
     return p
 
 
@@ -286,6 +342,10 @@ def _effect(conn: sqlite3.Connection, caller: Caller, verb: str, ns: argparse.Na
             lambda: exp_judge.submit_judgement(conn, c, ns.judgement_id, payload, now)
     if verb == "learning":
         return "learning", {"text": ns.text}, lambda: _learning(conn, c, ns.text, now)
+    if verb == "draft":
+        if ns.clear:
+            return "draft", {"clear": True}, drafts.clear
+        return "draft", {"text": ns.text}, lambda: drafts.append(conn, c, ns.text)
     raise AssertionError(verb)
 
 
@@ -328,7 +388,9 @@ def execute(verb: str, argv: list[str], env: Mapping[str, str],
     """Authenticate, check the role, apply; returns the verb's one object (raises VerbError).
     `emit` prints a wait's digest before its marks commit"""
     try:
-        ns = _parser(verb).parse_args(argv)
+        ns = _parser(verb, drafted(argv)).parse_args(
+            _draft_argv(argv) if verb == "draft" else argv)
+        check_text(ns)
     except ArgsError as exc:
         _discard(verb, argv)
         raise VerbError("bad_args", detail=str(exc)) from None
@@ -340,6 +402,8 @@ def execute(verb: str, argv: list[str], env: Mapping[str, str],
         now = db.now()
         caller = authenticate(conn, verb, argv, env, client_ok=verb in CLIENT_FORMS, now=now)
         if caller.is_client:
+            if getattr(ns, "draft", False):
+                raise VerbError("bad_args", detail=NO_CLIENT_DRAFT)
             return _client(conn, verb, ns, now)
         if verb == "wait":
             conn.close()
@@ -363,6 +427,17 @@ def execute(verb: str, argv: list[str], env: Mapping[str, str],
                          now)
         if verb == "answer":
             client_commands.project_guard(conn, ns.question_id, ns.project)
+        if verb == "draft" and ns.show:
+            with db.read(conn):
+                return drafts.show(conn, caller)
+        if getattr(ns, "draft", False):
+            field = DRAFT_FIELDS.get(f"{verb} {ns.sub}" if verb == "task" else verb, "text")
+
+            def effect(text: str) -> drafts.Effect:
+                setattr(ns, field, text)
+                return _effect(conn, caller, verb, ns, now, env=env)
+
+            return drafts.run(conn, caller, field, effect, now)
         name, args, fn = _effect(conn, caller, verb, ns, now, env=env)
         return apply(conn, caller, name, args, fn, now)
     finally:
