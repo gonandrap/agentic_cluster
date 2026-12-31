@@ -53,11 +53,11 @@ UNSTORED = ("wait", "inbox", "question show")
 
 CAUSE = ("Claude Code's permission check refused the call before it ran: the text is probably"
          " too long or quotes a command a deny rule names")
-#: Never "in parts": the first `complete` applied ends the lead's work and its summary alone is
-#: the PR's text, so the rest would be lost
-HINTS = {"complete": CAUSE + ". The lead should send one complete with the whole summary, shorter"
-                             " or reworded, not split over several calls; changing an allow rule"
-                             " does not help"}
+#: Never several `complete` calls: the first one applied ends the lead's work and its summary
+#: alone is the PR's text, so the rest would be lost. A draft is one `complete` (`drafts`)
+HINTS = {"complete": CAUSE + ". The lead should send one complete with the whole summary, shorter,"
+                             " reworded or through `cluster draft` and --draft, not split over"
+                             " several complete calls; changing an allow rule does not help"}
 HINT = CAUSE + ". Send it again shorter or reworded; changing an allow rule does not help"
 
 

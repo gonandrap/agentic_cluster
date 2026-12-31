@@ -12,7 +12,7 @@ import verbworld as w
 from supfix import make
 from test_supervisor import running
 
-from cluster import db, denials, hook, inbox, layout, machines, transcript
+from cluster import db, denials, guards, hook, inbox, layout, machines, transcript
 from cluster.cli import main as cli_main
 from cluster.ui import snapshot
 
@@ -100,7 +100,9 @@ def end_tasks(conn) -> None:
 def test_a_refused_complete_is_recorded_once_and_shown(world, cli, cluster_home, tmp_path, tx,
                                                        stop):
     """The whole path: PreToolUse allows the call and records it, the harness refuses it"""
-    command = f"cluster complete --summary {shlex.quote('SECRET ' + 's' * 19_993)}"
+    head = "cluster complete --summary 'SECRET "
+    # the longest command the guard lets through: a longer one is `cluster_too_long`
+    command = head + "s" * (guards.MAX_CLUSTER_COMMAND - len(head) - 1) + "'"
     layout.clone_dir(w.CID, cluster_home).mkdir(parents=True)
     assert run_hook(cluster_home, tmp_path, "PreToolUse", tool_name="Bash",
                     tool_input={"command": command}, tool_use_id="toolu_A") == (0, "")
@@ -113,7 +115,7 @@ def test_a_refused_complete_is_recorded_once_and_shown(world, cli, cluster_home,
     assert ev == {"reason": "harness_permission_denied", "session_id": w.LEAD, "role": "lead",
                   "verb": "complete", "chars": len(command), "tool_use_id": "toolu_A",
                   "called_at": row["created_at"]}
-    assert ev["chars"] > 20_000
+    assert ev["chars"] == guards.MAX_CLUSTER_COMMAND
     order = world.execute("SELECT * FROM events WHERE type = ?", (denials.EVENT,)).fetchone()
     assert (order["order_id"], order["project"]) == (w.ORDER, "p")
 
@@ -124,6 +126,7 @@ def test_a_refused_complete_is_recorded_once_and_shown(world, cli, cluster_home,
     # one call: a second `complete` is refused and only the applied summary reaches the PR
     assert "one complete with the whole summary" in d["hint"] and "not split" in d["hint"]
     assert "parts" not in d["hint"] and "allow rule does not help" in d["hint"]
+    assert "through `cluster draft` and --draft" in d["hint"]
     assert "\n" not in d["hint"]
     [i] = inbox.inbox(world)["denied_calls"]
     assert i == {"order_id": w.ORDER, "project": "p", "title": "t", **d}
