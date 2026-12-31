@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 import verbworld as w
 from supfix import make
+from test_draft import VERBS as DRAFT_VERBS
 from test_supervisor import running
 
 from cluster import db, denials, guards, hook, inbox, layout, machines, transcript
@@ -124,9 +125,9 @@ def test_a_refused_complete_is_recorded_once_and_shown(world, cli, cluster_home,
                  "chars": len(command), "at": row["created_at"], "session_id": w.LEAD,
                  "role": "lead", "hint": denials.HINTS["complete"]}
     # one call: a second `complete` is refused and only the applied summary reaches the PR
-    assert "one complete with the whole summary" in d["hint"] and "not split" in d["hint"]
-    assert "parts" not in d["hint"] and "allow rule does not help" in d["hint"]
-    assert "through `cluster draft` and --draft" in d["hint"]
+    assert ("send the whole summary with `cluster draft '<part>'`, in parts of at most 8,000"
+            " characters, then run `cluster complete --draft` once, never one complete per part;"
+            " changing an allow rule does not help") in d["hint"]
     assert "\n" not in d["hint"]
     [i] = inbox.inbox(world)["denied_calls"]
     assert i == {"order_id": w.ORDER, "project": "p", "title": "t", **d}
@@ -151,7 +152,25 @@ def test_the_text_status_names_the_reason(world, tx, stop, capsys):
     capsys.readouterr()
     assert cli_main(["status", "--order", w.ORDER]) == 0
     text = capsys.readouterr().out
-    assert "harness_permission_denied" in text and "one complete with the whole summary" in text
+    assert "harness_permission_denied" in text and "`cluster complete --draft` once" in text
+
+
+def test_the_hint_names_the_draft_for_each_verb_that_takes_it(world, cli, tx, stop):
+    """And only for those: `learning` has no `--draft`"""
+    calls = {verb: (sid, call, option) for sid, verb, call, option, _ in DRAFT_VERBS}
+    assert set(denials.HINTS) == set(calls)
+    calls["learning"] = (w.LEAD, ("learning",), None)
+    for sid, call, option in calls.values():
+        use = w.record(world, sid, *call, *([option] if option else []), "x")
+        add(tx, result_line(use, refusal("x")))
+    for sid in {sid for sid, _, _ in calls.values()}:
+        denials.check(world, sid, tx)
+    hints = {d["verb"]: d["hint"] for d in shown(cli)}
+    assert set(hints) == set(calls)
+    for verb, hint in hints.items():
+        named = "`cluster draft '<part>'`" in hint and "--draft" in hint and "once" in hint
+        assert named == (verb != "learning"), verb
+        assert "allow rule does not help" in hint and "\n" not in hint
 
 
 def test_the_refusal_as_text_blocks_and_without_a_command(world, tx, stop):

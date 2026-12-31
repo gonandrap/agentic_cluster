@@ -53,12 +53,18 @@ UNSTORED = ("wait", "inbox", "question show")
 
 CAUSE = ("Claude Code's permission check refused the call before it ran: the text is probably"
          " too long or quotes a command a deny rule names")
+NO_RULE = "; changing an allow rule does not help"
+PARTS = "with `cluster draft '<part>'`, in parts of at most 8,000 characters, then run"
+#: The other verbs that take `--draft` (`session_verbs`): the same way out as for `complete`
+DRAFT_VERBS = ("task new", "task send", "task reopen", "send", "ask", "answer", "review")
+DRAFT_HINT = f"{CAUSE}. Send the whole text {PARTS} the verb once with --draft{NO_RULE}"
 #: Never several `complete` calls: the first one applied ends the lead's work and its summary
 #: alone is the PR's text, so the rest would be lost. A draft is one `complete` (`drafts`)
-HINTS = {"complete": CAUSE + ". The lead should send one complete with the whole summary, shorter,"
-                             " reworded or through `cluster draft` and --draft, not split over"
-                             " several complete calls; changing an allow rule does not help"}
-HINT = CAUSE + ". Send it again shorter or reworded; changing an allow rule does not help"
+HINTS = {"complete": f"{CAUSE}. The lead should send the whole summary {PARTS}"
+                     f" `cluster complete --draft` once, never one complete per part{NO_RULE}",
+         **dict.fromkeys(DRAFT_VERBS, DRAFT_HINT)}
+#: A verb without `--draft`
+HINT = f"{CAUSE}. Send it again shorter or reworded{NO_RULE}"
 
 
 def verb_of(command: str) -> str | None:

@@ -291,8 +291,9 @@ was not paused or held in place, `paused_s` the rest since `since`. One source w
 waiting_on, detail}` (3.10 "Stalls": the same as `cluster doctor`'s `stalls`). A cluster one of whose
 session verbs the harness permission check refused (3.7) carries, additive, `denied_calls: [{reason:
 "harness_permission_denied", verb, chars, at, session_id, role, hint}]`, the latest refusal of each
-verb, `hint` one line on what to do; an entry goes when a later call of that verb by one of the
-order's sessions is applied, and an ended order shows none. `clusters` holds the project's non-terminal orders; `--order` shows that one, terminal or
+verb, `hint` one line on what to do (for a verb that takes `--draft`: the whole text in
+`cluster draft` parts, then the verb once with `--draft`; 2.2); an entry goes when a later call of
+that verb by one of the order's sessions is applied, and an ended order shows none. `clusters` holds the project's non-terminal orders; `--order` shows that one, terminal or
 not. One read snapshot. A session object: `{session_id, role, state, start_context,
 last_wake_calls, last_wake_reads, usage, cache_hit_rate, resumes, resume_cache_writes,
 vendor}`. A vendor that reports usage once per turn, never per model call
