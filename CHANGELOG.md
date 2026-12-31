@@ -18,6 +18,8 @@ renames that section; nothing else is written at release time.
 - `cluster exp judge --permutations <k>` (1 to 10): k blind passes under different label orders,
   with a consensus and a position-bias flag. It costs about k times one pass.
 - `local_tests` in experiment spec files: runs every arm's `test_cmd` on the supervisor's machine.
+- `cluster draft` and `--draft`: a session sends a long summary, brief, message, question, answer or
+  review in parts; a Claude session's `cluster` command over 9,000 characters is refused by name.
 
 ### Changed
 

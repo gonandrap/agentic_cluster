@@ -192,8 +192,13 @@ RECORDED_VERBS = frozenset(roleverbs.VERB_ROLES)
 #: Mutating cluster lifecycle verbs a child subagent may never invoke (S8)
 CHILD_REFUSED_VERBS = frozenset({
     "delivered", "ask", "send", "complete", "review", "judge",
-    "task", "edge", "claim", "answer", "escalate", "withdraw",
+    "task", "edge", "claim", "answer", "escalate", "withdraw", "draft",
 })
+#: The longest `cluster` command (the whole command, in characters) a Claude session may run
+#: (`cluster_too_long`). Claude Code's own permission check can refuse a Bash command over
+#: about 10,000 characters without saying why (docs/probes/2026-12-31-long-cluster-commands.md):
+#: this limit stays below that and names the way out
+MAX_CLUSTER_COMMAND = 9_000
 #: Subagent-spawning tools refused to child subagents (max_depth = 1, S12)
 SUBAGENT_SPAWN_TOOLS = frozenset({"Agent", "invoke_subagent", "define_subagent"})
 
@@ -278,6 +283,10 @@ RULES: dict[str, str] = {
     "role_no_pr_write": "this role opens, edits and reviews no PRs",
     "judge_blind": "a blind judge session may not query GitHub or network remotes",
     "cluster_not_simple": "a cluster command must be one simple command",
+    "cluster_too_long": "Claude Code's own permission check can refuse a cluster command "
+                        "this long: send the text with `cluster draft '<part>'`, in parts of "
+                        "at most 8,000 characters, then run the verb with --draft in place "
+                        "of the text",
     "cluster_role": "this role may not call that verb",
     "subagent_verb_refused": "a subagent may not invoke mutating cluster lifecycle verbs",
     "subagent_depth_exceeded": "a subagent may not spawn nested subagents (max_depth = 1)",
@@ -416,6 +425,8 @@ class Context:
     is_child: bool = False
     #: True when this reviewer session is an isolated blind experiment judge (E10)
     is_judge: bool = False
+    #: The session's vendor CLI (`CLUSTER_VENDOR`; a Claude session's hook has none)
+    vendor: str = "claude"
 
     @property
     def variables(self) -> dict[str, str]:
@@ -558,7 +569,8 @@ def context(env: Mapping[str, str], cwd: Any = None, *, is_child: bool = False) 
         vendor_logins=tuple(_norm(f) for f in vendor_logins), shell_vars=shell_vars,
         shell_unknown=shell_unknown, patch_programs=patch_programs,
         tree_tops=tree_tops, agy_cli="agy" in found,
-        saved_output=saved, is_child=is_child, is_judge=is_judge)
+        saved_output=saved, is_child=is_child, is_judge=is_judge,
+        vendor=env.get("CLUSTER_VENDOR") or "claude")
 
 
 #: A cluster id, session id, experiment id and judgement id as `ids.new_id` / `expfile` mint them
@@ -6104,11 +6116,13 @@ def _check_command(command: str, ctx: Context, bash: bool) -> Decision:
     if verb in SESSION_READS:
         if ctx.is_judge:
             return Decision(Refusal("judge_blind", f"cluster {verb}"))
-        return Decision()
-    if ctx.is_child and verb in CHILD_REFUSED_VERBS:
+    elif ctx.is_child and verb in CHILD_REFUSED_VERBS:
         return Decision(Refusal("subagent_verb_refused", f"subagent may not call {verb}"))
-    if verb not in ROLE_VERBS[ctx.role]:
+    elif verb not in ROLE_VERBS[ctx.role]:
         return Decision(Refusal("cluster_role", f"{ctx.role} may not call {verb}"))
+    if ctx.vendor == "claude" and len(command) > MAX_CLUSTER_COMMAND:
+        return Decision(Refusal("cluster_too_long", f"{len(command)} characters, the limit is "
+                                                    f"{MAX_CLUSTER_COMMAND}"))
     return Decision(verb=verb if verb in RECORDED_VERBS else None)
 
 

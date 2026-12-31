@@ -19,7 +19,8 @@ UPDATE = os.environ.get("UPDATE_GOLDEN") == "1"
 #: "A few hundred words" each: the start-context targets are 18K (lead) and 20K (worker)
 # lead and worker carry the reopen rules (design 3.11) on top of their first budget
 #: raised by 15 (lead, worker) and 5 (integrator) for naming who decided a question
-WORD_LIMITS = {"lead": 535, "worker": 450, "reviewer": 400, "integrator": 405}
+#: raised by 65 (lead) for long text in parts and a refused `complete`
+WORD_LIMITS = {"lead": 600, "worker": 450, "reviewer": 400, "integrator": 405}
 
 HOME = "/home/u"
 CLUSTER_HOME = "/home/u/.cluster"
@@ -412,6 +413,24 @@ def test_install_agents_writes_loadable_definitions(tmp_path):
         meta, body = harness.parse_agent(path.read_text())
         assert meta["name"] == f"cluster-{role}"
         assert body == bundle.agents[role].prompt
+
+
+def test_the_installed_lead_definition_is_the_bundles_file_byte_for_byte(tmp_path):
+    """`.claude/agents/cluster-lead.md` in a clone and the bundle's `lead.md` say the same"""
+    [path] = harness.install_agents(harness.load_default(), tmp_path, ["lead"])
+    assert path == tmp_path / ".claude" / "agents" / "cluster-lead.md"
+    source = harness.DEFAULT_BUNDLE_DIR / "agents" / "lead.md"
+    assert path.read_bytes() == source.read_bytes()
+
+
+def test_the_lead_is_told_the_command_limit_and_the_way_out():
+    from cluster import guards
+
+    prompt = harness.load_default().agents["lead"].prompt
+    for words in (f"over {guards.MAX_CLUSTER_COMMAND:,} characters", "cluster_too_long",
+                  "cluster draft '<part>'", "at most 8,000 characters",
+                  "cluster complete --draft", "harness_permission_denied"):
+        assert words in prompt, words
 
 
 def test_add_installs_immutably_and_ref_errors(tmp_path):

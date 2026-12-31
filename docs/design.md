@@ -118,6 +118,19 @@ A single simple command from a session's Bash tool; identity and role come from 
 | `cluster delivered --pr <n>` | worker, integrator | S | PR base `cluster/<id>` and head the caller's branch, checked through `gh`; task `in_queue`. |
 | `cluster review <pr> --pass\|--fail --notes <text> [--findings N]` | reviewer | S | Only from that PR's assigned reviewer, once per assignment. `--findings`: how many real defects the notes name (a non-negative integer; the reviewer's role text asks for it). Emits `reviewed`; the result carries its `round`. |
 | `cluster learning <text>` | all | S | Emits `learning`. |
+| `cluster draft <part>` / `--show` / `--clear` | all | S (`--show`: read) | Adds one part to the caller's own draft, prints it with its length, or empties it. Returns `parts` and `characters`. |
+
+**Long text goes in parts.** Claude Code's permission check can refuse a long Bash command
+(docs/probes/2026-12-31-long-cluster-commands.md), so the guard refuses a Claude session's
+`cluster` command over 9,000 characters (`cluster_too_long`, 3.7). The session sends the text as
+`cluster draft '<part>'` commands, kept verbatim and joined with one newline (at most 64 KiB in
+all), then runs the verb with `--draft` in place of its text: `complete` (`--summary`), `task new`
+(`--brief`), `task send`, `task reopen`, `send`, `ask`, `answer`, `review` (`--notes`). Exactly one
+of the two forms is given; an empty draft is `bad_args`. The verb's own limits still apply. The
+verb's `commands` row stores the joined text as the inline form does. The draft has no table: it is
+the session's applied `draft` commands after its last command whose result carries `draft_emptied`
+(`draft --clear`, or an applied verb that used `--draft`). So it empties in the transaction that
+applies the verb, stays whole when the verb is refused, and a retried tool call adds no part twice.
 
 ### 2.3 Events
 
@@ -1168,6 +1181,8 @@ exits 2 on any exception (fail closed). Refused, with `guard_refused` recorded b
   `.git/config`, `.git/hooks/`, `~/.claude/projects` (lead), or `$CLUSTER_HOME` outside the
   session's own worktree. Lead and reviewer: any Edit or Write.
 - A `cluster` command that is not a single simple command, or whose role does not match.
+- In a Claude session, a `cluster` command over 9,000 characters (`cluster_too_long`): the refusal
+  gives its length, the limit and the way out (`cluster draft`, then `--draft`; 2.2).
 
 **Verb records.** For an allowed `cluster` command PreToolUse then writes `verb_calls`
 (`tool_use_id`, Claude `session_id`, `CLUSTER_SESSION` from the hook's own environment, command);

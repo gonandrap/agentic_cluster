@@ -23,6 +23,7 @@ VERB_ROLES: dict[str, tuple[str, ...]] = {
     "review": ("reviewer",),
     "judge": ("reviewer",),
     "learning": ALL_ROLES,
+    "draft": ALL_ROLES,
 }
 
 #: role -> the verbs it may call
