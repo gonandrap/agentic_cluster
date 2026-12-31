@@ -165,7 +165,7 @@ def test_the_hint_names_the_draft_for_each_verb_that_takes_it(world, cli, tx, st
         add(tx, result_line(use, refusal("x")))
     for sid in {sid for sid, _, _ in calls.values()}:
         denials.check(world, sid, tx)
-    hints = {d["verb"]: d["hint"] for d in shown(cli)}
+    hints = {d["verb"]: d["hint"] for d in shown(cli) or []}
     assert set(hints) == set(calls)
     for verb, hint in hints.items():
         named = "`cluster draft '<part>'`" in hint and "--draft" in hint and "once" in hint
