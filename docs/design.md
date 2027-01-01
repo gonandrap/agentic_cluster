@@ -92,7 +92,7 @@ will). So `pause` then `resume` is accepted at once, and nothing after a pending
 | `report` | `--order <id>` | read | One order's review-efficiency telemetry (2.5): a table per PR and a table per round, then the order's totals; `--json` prints the same data as `{ok, order_id, title, state, main_pr, prs, rounds, totals}`, plus, additive, `sessions`, `waiting` (the wait on other orders under way, as `status`'s, or null), `order_waits` (the ended ones: `{since, until, waited_s, paused_s, edges, on, reason}`; one that cleared but whose end the queue has not recorded yet is listed as ended when it cleared) and `waited_on_orders_s` (their sum plus the one under way: its own number, never folded into the review durations; paused time never counts), `client_lead`, `client_lead_project` and `prices` (2.5 "Client lead", "Estimated dollars"), and `cost` (the order's cost object, 2.5 "Order cost"). Works for finished and cleaned-up orders. Per PR: wait (opened -> first review start), review time (sum over its reviews of verdict - start), repair (the review repair: sum over its failed reviews of verdict -> next review start), all three gross (paused time included, their meaning unchanged), and, additive, the review time and review repair net of paused time with the paused part apart; per round and order those summed, and the first-pass rate; `cost.phases` splits the order's life into phases net of pauses, the CI repair of the PR to the default branch among them (2.5 "Order phases"); `--help` defines each. Additive, read-only: `--orders --since <iso\|duration> [--until <iso\|duration>] [--project p]` lists every order pushed in [since, until) as `{ok, since, until, project, prices, orders: [cost object], reconciliation}` (2.5 "Order cost"); without `--json` a table, one row per order. `--since`/`--until`/`--project` without `--orders`, `--orders` without `--since`, an unreadable time or `--until` before `--since` are `bad_args`. Additive: `phase_aggregates` (2.5 "Order phases"), printed after the table. |
 | `doctor` | `[--json]` | read | A read-only look at this home: `home`, the store's `schema_version` (and the one this code runs), `indexes` (expected and missing), the installed `version` and `commit` (when installed from git), the supervisor's last tick (`meta.as_of`) and the client loop's (`client/tick.json`, or an older loop's `client/state.json`), each with its age, `order_waits` (orders held at `finishing` by another order for the client's `wait_minutes`, default 15, or longer: as `inbox`'s `waiting`), additive `stalls` (orders `running` or `finishing`, not paused nor held in place, with no progress for the client's `stall_minutes`, default 30, of unpaused time: `{order_id, project, title, state, since, minutes, waiting_on, detail}`, 3.10 "Stalls"; null without a readable store), additive `owner_waits` (orders in `ready_for_main` whose PR to the default branch waits on the owner's merge, not a stall nor a problem: `{order_id, project, title, main_pr, url, since, minutes}`, `since` when it entered the state, `minutes` unpaused; null without a readable store), additive `processes` (the live `supervisor run`, `client run` and `ui` processes of this home, `{kind, pid, version, commit, started_at, stale}`, 3.2 "Which code runs"; one problem line per `stale` one, which runs other code than the installed package), additive `guard_unknown` (orders whose push guard could not look `guard_unknown_after` ticks in a row, 3.2: `{order_id, count, since, detail}`, a problem line each; null without a readable store), additive `gh_reads` (the supervisor's GitHub reads of the last hour by state and trigger) and `final_read_failing` (orders whose read of the PR to the default branch has failed in a row for an hour: `{order_id, pr, state, since, fails, error}`, a problem line each until a read answers; null without a readable store), and `problems` (one line per such wait too: the blocking order, its PR, and that the PR's merge clears it; one `stalled: ...` line per stall, naming what it waits on). The store is opened read-only (`mode=ro`), never created or migrated; as any reader of a WAL store, SQLite may create its `-wal`/`-shm` files. A corrupt or locked store, a bad `as_of`, a missing home or unreadable client state are `problems` lines, never a crash: it exits 0 (ran, reports what it found). |
 | `events` | `--after <id> [--limit n] \| --tail <n>` `[--project p] [--order id]` | read | Events in id order. `--project` / `--order`: only matching events; when fewer than `--limit` matched, `next_after` is the newest id looked at. `--tail n`: the last n matching events, oldest first, and `next_after` = the newest event id (continue with `--after`). |
-| `inbox` | `[--project p] [--order id]` | read | Client-owned open questions, `ready_for_main`, `failed`, `stalled`, `learning` without a `learn_cmd`; every row carries its `project`. Additive: `held` (each held order and why, as `status`'s `held_why`), `paused` (live orders a pause holds, as `status`'s `pause`), `waiting` (orders held at `finishing` by another order for `wait_minutes` or longer, docs/client.md: `{order_id, project, title, minutes}` plus `status`'s `waiting`, `detail` naming the blocking order, its PR and what clears it), `stalled` rows with `reason: reopen_idle` or `worker_idle` (3.11), `review_stuck` (`pr, head_sha, redrives, minutes`) or `turn_error` (`redrives, error`) (3.10), a stalled session's row with `minutes` (silent that long, unpaused time only), `stalls` (as `doctor`'s), `client_loop` (the thin client's last tick and the settings it runs with, `wait_minutes` and `stall_minutes` among them) and `loop_down` when that tick is too old (docs/client.md). The flags narrow every list. Step 13. |
+| `inbox` | `[--project p] [--order id]` | read | Client-owned open questions, `ready_for_main`, `failed`, `stalled`, `learning` without a `learn_cmd`; every row carries its `project`. Additive: `held` (each held order and why, as `status`'s `held_why`), `paused` (live orders a pause holds, as `status`'s `pause`), `waiting` (orders held at `finishing` by another order for `wait_minutes` or longer, docs/client.md: `{order_id, project, title, minutes}` plus `status`'s `waiting`, `detail` naming the blocking order, its PR and what clears it), `stalled` rows with `reason: reopen_idle` or `worker_idle` (3.11), `review_stuck` (`pr, head_sha, redrives, minutes`) or `turn_error` (`redrives, error`) (3.10), a stalled session's row with `minutes` (silent that long, unpaused time only), `stalls` (as `doctor`'s), `denied_calls` (`{order_id, project, title}` plus each of `status`'s `denied_calls`), `client_loop` (the thin client's last tick and the settings it runs with, `wait_minutes` and `stall_minutes` among them) and `loop_down` when that tick is too old (docs/client.md). The flags narrow every list. Step 13. |
 
 ### 2.2 Session verbs
 
@@ -118,6 +118,19 @@ A single simple command from a session's Bash tool; identity and role come from 
 | `cluster delivered --pr <n>` | worker, integrator | S | PR base `cluster/<id>` and head the caller's branch, checked through `gh`; task `in_queue`. |
 | `cluster review <pr> --pass\|--fail --notes <text> [--findings N]` | reviewer | S | Only from that PR's assigned reviewer, once per assignment. `--findings`: how many real defects the notes name (a non-negative integer; the reviewer's role text asks for it). Emits `reviewed`; the result carries its `round`. |
 | `cluster learning <text>` | all | S | Emits `learning`. |
+| `cluster draft <part>` / `--show` / `--clear` | all | S (`--show`: read) | Adds one part to the caller's own draft, prints it with its length, or empties it. Returns `parts` and `characters`. |
+
+**Long text goes in parts.** Claude Code's permission check can refuse a long Bash command
+(docs/probes/2026-12-31-long-cluster-commands.md), so the guard refuses a Claude session's
+`cluster` command over 9,000 characters (`cluster_too_long`, 3.7). The session sends the text as
+`cluster draft '<part>'` commands, kept verbatim and joined with one newline (at most 64 KiB in
+all), then runs the verb with `--draft` in place of its text: `complete` (`--summary`), `task new`
+(`--brief`), `task send`, `task reopen`, `send`, `ask`, `answer`, `review` (`--notes`). Exactly one
+of the two forms is given; an empty draft is `bad_args`. The verb's own limits still apply. The
+verb's `commands` row stores the joined text as the inline form does. The draft has no table: it is
+the session's applied `draft` commands after its last command whose result carries `draft_emptied`
+(`draft --clear`, or an applied verb that used `--draft`). So it empties in the transaction that
+applies the verb, stays whole when the verb is refused, and a retried tool call adds no part twice.
 
 ### 2.3 Events
 
@@ -154,6 +167,7 @@ Envelope: `id, ts, contract, type, project, order_id, cluster_id`.
 | `reviewed` | `task_id, pr, round` (1 for the PR's first verdict, then 2, ...), `verdict` (`pass`, `fail`), `findings` (null when not given), `reviewer_session_id, started_at` (the reviewer session's start); the event's `ts` is the verdict's time |
 | `client_feedback` | `kind` (`review`: `state`, the order's state when applied; `follow_up`: `question_id`, additive `lead_message_id` as `answered`'s), `command_id, text` (first 500 characters), `chars` |
 | `guard_refused` | `session_id, tool, rule` (no command text) |
+| `verb_denied` | additive (3.7 "Refused by the harness"): `reason` (`harness_permission_denied`), `session_id, role, verb, chars` (the command's length; no command text), `tool_use_id, called_at`: a session verb the hook allowed and Claude Code's permission check refused, so it never ran; once per call. The event's `ts` is when it was found |
 | `guard_unavailable` | `cluster_bin, case, exit, stderr`: the periodic hook self-test failed; the order paused (`guard_unavailable`) |
 | `guard_unknown` | additive (3.2): `count, since, detail`: the push guard could not read the clone's git config (its `git` killed or timed out) `count` ticks in a row, `Config.guard_unknown_after` (default 5); once per streak; nothing held, nothing let through |
 | `learning` | `session_id, text` |
@@ -274,7 +288,12 @@ was not paused or held in place, `paused_s` the rest since `since`. One source w
 (`graph._waits`); it never changes when an edge is drawn or satisfied. A `running` or
 `finishing` cluster, not paused nor held in place, with no progress for the client's
 `stall_minutes` (default 30) of unpaused time carries, additive, `stalled: {since, minutes,
-waiting_on, detail}` (3.10 "Stalls": the same as `cluster doctor`'s `stalls`). `clusters` holds the project's non-terminal orders; `--order` shows that one, terminal or
+waiting_on, detail}` (3.10 "Stalls": the same as `cluster doctor`'s `stalls`). A cluster one of whose
+session verbs the harness permission check refused (3.7) carries, additive, `denied_calls: [{reason:
+"harness_permission_denied", verb, chars, at, session_id, role, hint}]`, the latest refusal of each
+verb, `hint` one line on what to do (for a verb that takes `--draft`: the whole text in
+`cluster draft` parts, then the verb once with `--draft`; 2.2); an entry goes when a later call of
+that verb by one of the order's sessions is applied, and an ended order shows none. `clusters` holds the project's non-terminal orders; `--order` shows that one, terminal or
 not. One read snapshot. A session object: `{session_id, role, state, start_context,
 last_wake_calls, last_wake_reads, usage, cache_hit_rate, resumes, resume_cache_writes,
 vendor}`. A vendor that reports usage once per turn, never per model call
@@ -1163,6 +1182,8 @@ exits 2 on any exception (fail closed). Refused, with `guard_refused` recorded b
   `.git/config`, `.git/hooks/`, `~/.claude/projects` (lead), or `$CLUSTER_HOME` outside the
   session's own worktree. Lead and reviewer: any Edit or Write.
 - A `cluster` command that is not a single simple command, or whose role does not match.
+- In a Claude session, a `cluster` command over 9,000 characters (`cluster_too_long`): the refusal
+  gives its length, the limit and the way out (`cluster draft`, then `--draft`; 2.2).
 
 **Verb records.** For an allowed `cluster` command PreToolUse then writes `verb_calls`
 (`tool_use_id`, Claude `session_id`, `CLUSTER_SESSION` from the hook's own environment, command);
@@ -1188,6 +1209,21 @@ by the exact command text within the 30 s window, and a call from outside every 
 directory falls back to the old rule (every matching record of the window counts).
 
 PostToolUse (paths, mail, the transcript's path), Stop (turn end, usage) and StopFailure never block; failures are logged.
+
+**Refused by the harness.** Claude Code's own permission check can refuse a `cluster` command that
+PreToolUse allowed (seen on a long `complete` whose quoted text has a line starting with a command
+a deny rule names); the verb never runs. No hook event reports a deny-rule refusal: by the hooks
+reference `PermissionDenied` is the auto mode classifier's only, and `PostToolUseFailure` does not
+fire for a permission denial. So `denials.check` needs two facts: the call's `verb_calls` row is
+unconsumed, and the session's transcript holds that `tool_use_id`'s result, an error that is the
+harness's refusal text. A row alone (a call still running, killed or interrupted), any other result,
+or a transcript missing or cut short records nothing. It runs at Stop and StopFailure and, because
+the transcript is written asynchronously and a session that ends mid-turn has no Stop, again when
+the supervisor counts the turn's usage (3.4). It reads the transcript only when the session has such a row from
+the last 24 h (at most 20, newest first), and only its end: 1 MiB in the hook, 16 MiB in the
+supervisor. Each refused call gives one `verb_denied` event; `denied_calls` (2.5) shows it until a
+later call of that verb by the order is applied. No state changes and no question is asked. Claude
+sessions only: codex and agy sessions are never looked at.
 
 **Pre-push hooks.** The clone's hook refuses any remote ref but `refs/heads/work/<cluster_id>/*`. The
 supervisor pushes with `-c core.hooksPath=$CLUSTER_HOME/hooks/supervisor`, whose hook refuses a

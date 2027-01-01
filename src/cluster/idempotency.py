@@ -80,7 +80,20 @@ def record_command(conn: sqlite3.Connection, *, command_id: str, verb: str, mode
 def run(conn: sqlite3.Connection, *, command_id: str, verb: str, mode: str,
         args: dict[str, Any], order_id: str | None, apply: Callable[[], dict[str, Any]],
         issuer: str = "client", now: float | None = None) -> dict[str, Any]:
+    """Run one keyed command whose arguments are known before its write (`run_prepared`)"""
+    return run_prepared(conn, command_id=command_id, mode=mode, order_id=order_id,
+                        prepare=lambda _row: (verb, args, apply), issuer=issuer, now=now)
+
+
+def run_prepared(conn: sqlite3.Connection, *, command_id: str, mode: str, order_id: str | None,
+                 prepare: Callable[[sqlite3.Row | None],
+                                   tuple[str, dict[str, Any], Callable[[], dict[str, Any]]]],
+                 issuer: str = "client", now: float | None = None) -> dict[str, Any]:
     """Run one keyed command in one write transaction.
+
+    `prepare` gives the verb, its arguments and `apply` inside that write, from the row an
+    earlier attempt under this id stored (None: the first attempt), so arguments may be read
+    from the store (a session's draft). A `VerbError` it raises stores nothing.
 
     `apply` validates (mode A) or validates and applies (mode S). It returns the outcome, or
     raises `VerbError`, whose writes are rolled back. An outcome with `ok: false` keeps the
@@ -88,10 +101,11 @@ def run(conn: sqlite3.Connection, *, command_id: str, verb: str, mode: str,
     Either way the outcome is stored under the key and a refusal is raised to the caller.
     """
     ts = db.now() if now is None else now
-    digest = command_hash(verb, args)
     with db.write(conn):
         row = conn.execute("SELECT * FROM commands WHERE command_id = ?",
                            (command_id,)).fetchone()
+        verb, args, apply = prepare(row)
+        digest = command_hash(verb, args)
         if row is not None:
             if row["args_hash"] != digest:
                 raise VerbError("command_id_reused", command_id=command_id)

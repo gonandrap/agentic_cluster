@@ -13,8 +13,9 @@ row carries its `project`. Additive: `held` (each held order and why it waits, `
 `paused` (orders a pause holds, with who lifts it), `waiting` (orders held at `finishing` by
 another order for `wait_minutes` or longer, `graph.long_waits`: the blocking order, its PR
 to the default branch and what clears it), `stalls` (live orders with no progress for
-`stall_minutes` of unpaused time and what each waits on, `stalls.stalls`) and `client_loop`
-(the thin client's last tick);
+`stall_minutes` of unpaused time and what each waits on, `stalls.stalls`), `denied_calls`
+(session verbs the harness permission check refused, not applied since, `denials`) and
+`client_loop` (the thin client's last tick);
 `loop_down` says so in words when that tick is too old. `--project` / `--order` narrow every
 list to one project or one order. One read snapshot; never settings, env, prompts or
 transcript text.
@@ -25,7 +26,19 @@ import sqlite3
 import tomllib
 from typing import Any
 
-from . import CONTRACT, boundary, db, graph, home, orderwait, redrive, reopen, stalls, whyheld
+from . import (
+    CONTRACT,
+    boundary,
+    db,
+    denials,
+    graph,
+    home,
+    orderwait,
+    redrive,
+    reopen,
+    stalls,
+    whyheld,
+)
 from .client_verbs import ArgsError, Parser
 from .errors import VerbError
 from .status import LIVE
@@ -114,6 +127,17 @@ def _paused(conn: sqlite3.Connection, project: str | None,
     return out
 
 
+def _denied(conn: sqlite3.Connection, project: str | None,
+            order_id: str | None) -> list[dict[str, Any]]:
+    """Session verbs of live orders the harness permission check refused, not applied since"""
+    where, args = _scope(project, order_id)
+    rows = conn.execute("SELECT * FROM orders o WHERE order_id IN"
+                        " (SELECT order_id FROM events WHERE type = ?)" + where
+                        + " ORDER BY created_at, rowid", (denials.EVENT, *args)).fetchall()
+    return [{"order_id": o["order_id"], "project": o["project"], "title": o["title"], **d}
+            for o in rows for d in denials.view(conn, o)]
+
+
 def inbox(conn: sqlite3.Connection, with_learnings: bool | None = None,
           project: str | None = None, order_id: str | None = None) -> dict[str, Any]:
     show_learnings = (not _learn_cmd_set()) if with_learnings is None else with_learnings
@@ -177,6 +201,7 @@ def inbox(conn: sqlite3.Connection, with_learnings: bool | None = None,
                                            order_id=order_id),
                "stalls": stalls.stalls(conn, stalls.threshold_s(loop), project=project,
                                        order_id=order_id, now=now),
+               "denied_calls": _denied(conn, project, order_id),
                "client_loop": loop}
         if loop["down"]:
             out["loop_down"] = loop["detail"]

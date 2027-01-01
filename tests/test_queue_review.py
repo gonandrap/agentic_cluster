@@ -311,6 +311,28 @@ def test_a_gh_error_inside_tick_is_recorded_and_told_once(w, monkeypatch):
     assert len([m for m in w.messages() if "Bad credentials" in m]) == 1
 
 
+@pytest.mark.parametrize("over", [False, True], ids=["whole", "cut"])
+def test_a_long_summary_reaches_the_final_pr_body_whole_up_to_githubs_limit(w, over):
+    """20,000 characters arrive whole, and so does the longest that fits with the footer; one
+    more is cut at the end, `…` in its place, the footer kept"""
+    w.work("t-00000001", {"one.txt": "1\n"})
+    w.drive(w.integrated("t-00000001"))
+    complete(w, summary="## A\n" + "text\n" * 4_000)
+    w.tick()
+    main = w.order()["main_pr"]
+    body = w.pr(main)["body"]
+    summary, mark, footer = body.partition("\n\n---\nOpened by the cluster")
+    assert summary == "## A\n" + "text\n" * 4_000 and len(summary) > 20_000
+    room = queue.BODY_MAX - len(mark + footer)
+    text = "s" * (room + over)
+    with db.write(w.conn):
+        w.conn.execute("UPDATE commands SET args = ? WHERE verb = 'complete'",
+                       (json.dumps({"summary": text}),))
+    _, sent = queue._main_pr_text(_ctx(w))
+    assert len(sent) == queue.BODY_MAX and sent.endswith(mark + footer)
+    assert sent[:room] == (text if not over else text[:room - 1] + "…")
+
+
 def test_the_final_pr_text_goes_by_file_within_githubs_limits(w):
     w.work("t-00000001", {"one.txt": "1\n"})
     w.drive(w.integrated("t-00000001"))
